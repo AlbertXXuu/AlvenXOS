@@ -1,0 +1,299 @@
+//! 阶段 8: a tiny synthetic `procfs`.
+//!
+//! The runner has no VFS-level procfs: paths are resolved by [`crate::memfs`]
+//! and file contents come from the ext4 image or the RAM overlay. `/proc` is
+//! therefore *synthesized on demand* from the caller's PCB, right where the
+//! syscalls already hold it:
+//!
+//! | path | content |
+//! |------|---------|
+//! | `/proc/self/exe` | `readlink()` target -- handled in `sys_readlinkat` |
+//! | `/proc/self/cmdline` | `argv`, NUL separated (Linux format) |
+//! | `/proc/self/comm` | the program name, one line |
+//! | `/proc/self/stat` | the 52 fields of `proc(5)`, mostly zeros |
+//! | `/proc/self/status` | the `key:<tab>value` lines programs usually grep |
+//! | `/proc/meminfo` | system-wide memory figures (from the allocator) |
+//! | `/proc`, `/proc/self`, `/proc/thread-self`, `/proc/<tgid>` | directories |
+//!
+//! Only the **calling** process is visible (`self`, `thread-self` and its own
+//! `tgid`); a path naming another PID is reported as "not found" instead of
+//! exposing another process' bookkeeping. Everything is read-only.
+//!
+//! The helpers take the already-locked [`ProcessControlBlock`] on purpose: the
+//! syscall layer holds that lock anyway, and taking it again here would
+//! deadlock against a non-reentrant mutex.
+
+extern crate alloc;
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use axstd::sync::MutexGuard;
+
+use crate::process::ProcessControlBlock;
+
+/// What a `/proc` path names.
+pub struct ProcEntry {
+    /// `true` for `/proc`, `/proc/self`, ... , `false` for the files.
+    pub is_dir: bool,
+    /// File size in bytes (`512` for a directory, like the other pseudo dirs).
+    pub size: u64,
+}
+
+/// Splits a `/proc` path into (name, is_thread_self), or `None` when the path
+/// does not name the calling process.
+///
+/// `"self"` means the process (`tgid`), `"thread-self"` the calling thread, and
+/// a numeric component is accepted only when it is our own `tgid`.
+fn split<'a>(
+    guard: &MutexGuard<'_, ProcessControlBlock>,
+    path: &'a str,
+) -> Option<(&'a str, bool)> {
+    let rest = path.strip_prefix("/proc/")?;
+    // `/proc/self` has no trailing component: `name` is empty, which the callers
+    // treat as "the directory itself".
+    let (dir, name) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, ""),
+    };
+    let (own, is_thread) = match dir {
+        "self" => (true, false),
+        "thread-self" => (true, true),
+        other => (other.parse::<usize>().ok() == Some(guard.tgid), false),
+    };
+    if !own {
+        return None;
+    }
+    Some((name, is_thread))
+}
+
+/// The program name as `/proc/<pid>/comm` reports it: the basename of the
+/// executable, at most 15 characters (like Linux' `TASK_COMM_LEN - 1`).
+fn comm_of(guard: &MutexGuard<'_, ProcessControlBlock>) -> String {
+    let exe = guard.exe_path.lock().clone();
+    let base = exe.rsplit('/').next().unwrap_or(&exe);
+    let mut name = String::from(base);
+    if name.len() > 15 {
+        name.truncate(15);
+    }
+    name
+}
+
+/// `true` when `path` is the `/proc/<self>/exe` magic symlink of the caller.
+///
+/// The link target is the executable path, which the syscall layer already
+/// reports (`exe_path` on the PCB), so this module itself never serves it.
+pub fn is_self_exe(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> bool {
+    matches!(split(guard, path), Some(("exe", _)))
+}
+
+/// Looks up `path`, reporting whether it is a directory and how big it is.
+///
+/// `None` means "not a file this module serves"; the caller then falls back to
+/// [`crate::memfs`].
+pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option<ProcEntry> {
+    if path == "/proc" {
+        return Some(ProcEntry { is_dir: true, size: 512 });
+    }
+    // `/proc/meminfo` is system-wide, not per process: it has to be handled
+    // before `split()`, which only understands `/proc/<pid>/<name>`.
+    if path == "/proc/meminfo" {
+        return Some(ProcEntry {
+            is_dir: false,
+            size: meminfo().len() as u64,
+        });
+    }
+    let (name, _) = split(guard, path)?;
+    if name.is_empty() {
+        // "/proc/self", "/proc/thread-self", "/proc/<tgid>".
+        return Some(ProcEntry { is_dir: true, size: 512 });
+    }
+    if name.contains('/') {
+        return None;
+    }
+    match name {
+        "cmdline" | "comm" | "stat" | "status" => Some(ProcEntry {
+            is_dir: false,
+            size: content(guard, path).map(|c| c.len() as u64).unwrap_or(0),
+        }),
+        _ => None,
+    }
+}
+
+/// Directory listing for the synthetic `/proc` directories.
+pub fn entries(
+    guard: &MutexGuard<'_, ProcessControlBlock>,
+    path: &str,
+) -> Option<Vec<(String, bool)>> {
+    if path == "/proc" {
+        let mut names = alloc::vec![
+            (String::from("self"), true),
+            (String::from("thread-self"), true),
+        ];
+        // Linux lists every PID; only our own exists here.
+        names.push((guard.tgid.to_string(), true));
+        // System-wide files live next to the PID entries.
+        names.push((String::from("meminfo"), false));
+        return Some(names);
+    }
+    let (name, _) = split(guard, path)?;
+    if !name.is_empty() {
+        return None;
+    }
+    Some(alloc::vec![
+        (String::from("cmdline"), false),
+        (String::from("comm"), false),
+        // `exe` is a magic symlink; `readlink()` resolves it to the program path.
+        (String::from("exe"), false),
+        (String::from("stat"), false),
+        (String::from("status"), false),
+    ])
+}
+
+/// Contents of a synthetic `/proc` file.
+pub fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option<Vec<u8>> {
+    // System-wide file, not tied to a process (see `lookup()`).
+    if path == "/proc/meminfo" {
+        return Some(meminfo());
+    }
+    let (name, is_thread) = split(guard, path)?;
+    // `/proc/self` is the process, `/proc/thread-self` the calling thread: they
+    // only differ in the PID field (a thread's TID instead of the TGID).
+    let pid = if is_thread { guard.pid } else { guard.tgid };
+    let comm = comm_of(guard);
+    let threads = guard.thread_group.lock().threads.len().max(1);
+    let mut out = String::new();
+    match name {
+        "cmdline" => {
+            let mut bytes = Vec::new();
+            for arg in guard.argv.lock().iter() {
+                bytes.extend_from_slice(arg.as_bytes());
+                bytes.push(0);
+            }
+            // An empty command line still has to be a readable (empty) file.
+            if bytes.is_empty() {
+                bytes.push(0);
+            }
+            return Some(bytes);
+        }
+        "comm" => {
+            out.push_str(&comm);
+            out.push('\n');
+        }
+        "stat" => {
+            // proc(5): `pid (comm) state ppid pgrp session ...`, 52 fields in
+            // total. Everything except the identity fields is reported as zero:
+            // the runner keeps no per-process accounting (yet).
+            let ppid = guard.ppid;
+            let (pgrp, sid) = {
+                let group = guard.thread_group.lock();
+                (group.pgid, group.sid)
+            };
+            let vsize = guard
+                .mmap_top
+                .as_usize()
+                .saturating_sub(0x1_0000)
+                .max(4096);
+            let rss = vsize / 4096;
+            out.push_str(&alloc::format!(
+                "{pid} ({comm}) R {ppid} {pgrp} {sid} 0 -1 0 0 0 0 0 0 0 0 0 \
+                 20 0 {threads} 0 0 {vsize} {rss} 18446744073709551615 \
+                 0x10000 {heap} {stack} 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 \
+                 {heap} {brk} {heap} {args} {args} {args} {args} 0 0",
+                pid = pid,
+                comm = comm,
+                ppid = ppid,
+                pgrp = pgrp,
+                sid = sid,
+                threads = threads,
+                vsize = vsize,
+                rss = rss,
+                heap = guard.heap_base.as_usize(),
+                brk = guard.brk.as_usize(),
+                stack = guard.user_stack_base.as_usize(),
+                args = guard.user_stack_base.as_usize() + 0x1000,
+            ));
+            out.push('\n');
+        }
+        "status" => {
+            let ppid = guard.ppid;
+            let (pgrp, sid) = {
+                let group = guard.thread_group.lock();
+                (group.pgid, group.sid)
+            };
+            let vsize_kb = guard
+                .mmap_top
+                .as_usize()
+                .saturating_sub(0x1_0000)
+                .max(4096)
+                / 1024;
+            out.push_str(&alloc::format!(
+                "Name:\t{comm}\n\
+                 State:\tR (running)\n\
+                 Tgid:\t{tgid}\n\
+                 Pid:\t{pid}\n\
+                 PPid:\t{ppid}\n\
+                 Pgid:\t{pgrp}\n\
+                 Sid:\t{sid}\n\
+                 Uid:\t0\t0\t0\t0\n\
+                 Gid:\t0\t0\t0\t0\n\
+                 FDSize:\t1024\n\
+                 Threads:\t{threads}\n\
+                 VmSize:\t{vsize_kb} kB\n\
+                 VmRSS:\t{vsize_kb} kB\n",
+                comm = comm,
+                tgid = guard.tgid,
+                pid = pid,
+                ppid = ppid,
+                pgrp = pgrp,
+                sid = sid,
+                threads = threads,
+                vsize_kb = vsize_kb,
+            ));
+        }
+        _ => return None,
+    }
+    Some(out.into_bytes())
+}
+
+/// Contents of `/proc/meminfo`.
+///
+/// LTP's memory helpers read `MemAvailable` (falling back to `MemFree` +
+/// `Cached`) and give up with `TBROK` when the file is missing, which is what
+/// made e.g. `fork01` fail. The numbers are the global allocator's: the kernel
+/// keeps no page cache, so `Cached`/`Buffers`/swap stay at zero.
+fn meminfo() -> Vec<u8> {
+    let ga = axalloc::global_allocator();
+    let free_kb = ga.available_bytes() / 1024;
+    let total_kb = (ga.available_bytes() + ga.used_bytes()) / 1024;
+    alloc::format!(
+        "MemTotal:       {total_kb} kB\n\
+         MemFree:        {free_kb} kB\n\
+         MemAvailable:   {free_kb} kB\n\
+         Buffers:        0 kB\n\
+         Cached:         0 kB\n\
+         SwapCached:     0 kB\n\
+         Active:         0 kB\n\
+         Inactive:       0 kB\n\
+         SwapTotal:      0 kB\n\
+         SwapFree:       0 kB\n\
+         Dirty:          0 kB\n\
+         Writeback:      0 kB\n\
+         AnonPages:      0 kB\n\
+         Mapped:         0 kB\n\
+         Shmem:          0 kB\n\
+         Slab:           0 kB\n\
+         SReclaimable:   0 kB\n\
+         SUnreclaim:     0 kB\n\
+         PageTables:     0 kB\n\
+         CommitLimit:    {total_kb} kB\n\
+         Committed_AS:   0 kB\n\
+         VmallocTotal:   0 kB\n\
+         VmallocUsed:    0 kB\n\
+         HugePages_Total:       0\n\
+         HugePages_Free:        0\n\
+         Hugepagesize:          0 kB\n"
+    )
+    .into_bytes()
+}
+

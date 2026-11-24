@@ -1,0 +1,43 @@
+# ===== Rust 构建产物 =====
+target/
+**/target/
+
+# ===== 磁盘镜像 / 二进制 =====
+*.img
+*.img.bak
+sdcard*
+boot.img
+*.crate
+*.elf
+*.bin
+QEMU_EFI.fd
+qemu.dtb
+
+# ===== 构建产物（内核镜像）=====
+kernel-rv*
+kernel-la*
+
+# ===== 已禁用 / 不再使用的大目录（本仓库不纳入）=====
+# xcore / xmodules 的依赖已在 Cargo.toml 中注释禁用，改为基于 arceos 模块实现
+xcore/
+xmodules/
+# lwext4_rust(axfs-ng) 未启用，根文件系统只读走 compat/ext4_view
+lwext4_rust/
+# arceos 中的 axfs-ng 模块同样未启用（不在 workspace members 中）
+arceos/modules/axfs-ng/
+# cargo vendor 目录，本仓库直接使用 crates.io 缓存
+vendor/
+# rCore 教程原始用户态程序，本工程不使用
+user/
+
+# ===== 外部测试集 =====
+testsuits-for-oskernel/
+
+# ===== 日志 / 临时文件 =====
+*.log
+qemu_out*.txt
+*.bak
+
+# ===== 系统文件 =====
+.DS_Store
+Thumbs.db
