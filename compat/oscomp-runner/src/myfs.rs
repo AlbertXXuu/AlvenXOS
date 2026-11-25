@@ -1,120 +1,62 @@
 extern crate alloc;
 
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::sync::Arc;
 use axfs_vfs::VfsOps;
 use axstd::os::arceos::api::fs::{AxDisk, MyFileSystemIf};
-use axstd::sync::Mutex;
-use core::error::Error;
-use core::fmt::{self, Display, Formatter};
+use core::option::Option::{self, Some, None};
+use lazyinit::LazyInit;
 
-use crate::ext4_vfs::Ext4FileSystem;
-
-/// Adapter from ArceOS `AxDisk` to the `Ext4Read` trait used by `ext4_view`.
-struct DiskReader {
-    disk: Arc<Mutex<AxDisk>>,
-    cache_start: u64,
-    cache: Vec<u8>,
-    disk_size: u64,
-    misses: usize,
-}
-
-// ext4_view issues 32 KiB reads. Match that size: larger requests spend
-// more time in the virtio path without helping the common sequential case.
-const READAHEAD_BYTES: usize = 32 * 1024;
-
-#[derive(Debug)]
-struct DiskIoError;
-
-impl Display for DiskIoError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("block device I/O error")
-    }
-}
-
-impl Error for DiskIoError {}
-
-impl ext4_view::Ext4Read for DiskReader {
-    fn read(
-        &mut self,
-        start_byte: u64,
-        dst: &mut [u8],
-    ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-        let need = dst.len();
-        if need == 0 {
-            return Ok(());
-        }
-
-        // Serve from the readahead cache when possible. ext4_view asks for
-        // one filesystem block at a time; without this, a contiguous 1.7MB
-        // binary becomes hundreds of virtio requests.
-        if start_byte >= self.cache_start
-            && start_byte + need as u64 <= self.cache_start + self.cache.len() as u64
-        {
-            let off = (start_byte - self.cache_start) as usize;
-            dst.copy_from_slice(&self.cache[off..off + need]);
-            return Ok(());
-        }
-
-        self.misses += 1;
-        if self.misses <= 40 {
-            println!(
-                "[disk] miss #{} start={} need={} cache={}..{}",
-                self.misses, start_byte, need,
-                self.cache_start, self.cache_start + self.cache.len() as u64
-            );
-        }
-
-        let available = self.disk_size.saturating_sub(start_byte) as usize;
-        let want = core::cmp::min(core::cmp::max(READAHEAD_BYTES, need), available);
-        if want < need {
-            return Err(Box::new(DiskIoError));
-        }
-
-        let mut buf = vec![0u8; want];
-        let mut done = 0;
-        while done < want {
-            let n = self
-                .disk
-                .lock()
-                .read_at(start_byte + done as u64, &mut buf[done..])
-                .map_err(|_| Box::new(DiskIoError) as Box<dyn Error + Send + Sync>)?;
-            if n == 0 {
-                return Err(Box::new(DiskIoError));
-            }
-            done += n;
-        }
-
-        dst.copy_from_slice(&buf[..need]);
-        self.cache_start = start_byte;
-        self.cache = buf;
-        Ok(())
-    }
-}
+// Global axfs-ng filesystem instance
+static AXFS_NG_FS: LazyInit<axfs_ng_vfs::Filesystem<axsync::RawMutex>> = LazyInit::new();
 
 struct CompatFs;
+
+/// Initialize axfs-ng filesystem with ext4
+pub fn init_axfs_ng(disk: axdriver::AxBlockDevice) {
+    println!("[myfs] Initializing axfs-ng with ext4 support...");
+
+    // Use the fs module's new_default function (will use ext4 with the compatible lwext4_rust)
+    match axfs_ng::fs::new_default::<axsync::RawMutex>(disk) {
+        Ok(fs) => {
+            println!("[myfs] ? axfs-ng initialized successfully with ext4!");
+            AXFS_NG_FS.init_once(fs);
+        }
+        Err(e) => {
+            println!("[myfs] ? Failed to initialize axfs-ng: {:?}", e);
+        }
+    }
+}
+
+/// Get the global axfs-ng filesystem instance
+pub fn get_axfs_ng() -> Option<&'static axfs_ng_vfs::Filesystem<axsync::RawMutex>> {
+    if AXFS_NG_FS.is_inited() {
+        Some(&*AXFS_NG_FS)
+    } else {
+        None
+    }
+}
+
+/// Create a FsContext for axfs-ng filesystem operations
+pub fn create_axfs_context() -> Option<axfs_ng::FsContext<axsync::RawMutex>> {
+    use axfs_ng_vfs::Mountpoint;
+
+    get_axfs_ng().map(|fs| {
+        // Create a root mountpoint and get its location
+        let mountpoint = Mountpoint::new_root(fs);
+        let root_location = mountpoint.root_location();
+        axfs_ng::FsContext::new(root_location)
+    })
+}
 
 #[crate_interface::impl_interface]
 impl MyFileSystemIf for CompatFs {
     fn new_myfs(disk: AxDisk) -> Arc<dyn VfsOps> {
-        println!("[myfs] mounting ext4 (read-only) via ext4_view...");
-        let disk_size = disk.size();
-        let reader = DiskReader {
-            disk: Arc::new(Mutex::new(disk)),
-            cache_start: 0,
-            cache: Vec::new(),
-            disk_size,
-            misses: 0,
-        };
+        let block_dev = disk.into_block_device();
+        axtask::spawn(move || {
+            init_axfs_ng(block_dev);
+        });
 
-        match ext4_view::Ext4::load(Box::new(reader)) {
-            Ok(ext4) => {
-                println!("[myfs] ext4 mounted successfully");
-                Arc::new(Ext4FileSystem::new(ext4))
-            }
-            Err(e) => {
-                println!("[myfs] failed to mount ext4: {:?}; falling back to ramfs", e);
-                Arc::new(axfs_ramfs::RamFileSystem::new())
-            }
-        }
+        // Test binaries are read from ext4 while processes use ramfs for scratch files.
+        Arc::new(axfs_ramfs::RamFileSystem::new())
     }
 }

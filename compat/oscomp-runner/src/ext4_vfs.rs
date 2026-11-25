@@ -3,14 +3,12 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use axfs_vfs::{VfsDirEntry, VfsError, VfsNodeAttr, VfsNodeOps, VfsNodePerm, VfsNodeRef, VfsNodeType, VfsOps, VfsResult};
 use axstd::sync::Mutex;
 use ext4_view::FileType;
-use lazyinit::LazyInit;
 
 const BLOCK_SIZE: u64 = 512;
 
@@ -18,27 +16,6 @@ const BLOCK_SIZE: u64 = 512;
 /// We use a static because Ext4 (which uses Rc internally) is not Send+Sync,
 /// so we cannot store it inside VfsNodeRef objects.
 static EXT4_FS: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-
-/// Directories that only exist as mount points ("/dev", "/tmp", "/proc", ...).
-///
-/// `axfs::root::RootDirectory::mount` calls `create(path, Dir)` and then
-/// `lookup(path)` on the main filesystem, but the contest image is mounted
-/// read-only and may not contain those directories. Remember every directory
-/// that was "created" this way and let `lookup` hand back a virtual (empty)
-/// directory node for it.
-///
-/// Anything else that is missing must report `NotFound`: treating every
-/// missing path as a directory makes `stat()` of a nonexistent file claim
-/// "it is a directory", which makes `open(path, O_CREAT | O_RDWR)` fail with
-/// `EISDIR` (this broke the oscomp `close`/`unlink`/`openat`/`mmap` tests).
-static VIRTUAL_DIRS: LazyInit<Mutex<BTreeSet<String>>> = LazyInit::new();
-
-fn virtual_dirs() -> &'static Mutex<BTreeSet<String>> {
-    if !VIRTUAL_DIRS.is_inited() {
-        VIRTUAL_DIRS.init_once(Mutex::new(BTreeSet::new()));
-    }
-    &VIRTUAL_DIRS
-}
 
 /// ext4 filesystem adapter implementing VfsOps.
 pub struct Ext4FileSystem {
@@ -189,10 +166,11 @@ impl VfsNodeOps for Ext4DirNode {
                 }
             }
             Err(_) => {
-                // Only the mount points that the boot code "created" through
-                // `create(path, Dir)` above are allowed to materialize out of
-                // thin air; every other missing path is genuinely absent.
-                if rest.is_none() && virtual_dirs().lock().contains(&child_path) {
+                // Path does not exist in ext4. This can happen for mount
+                // point directories (e.g., /dev, /tmp) that were "created"
+                // by our create() stub. Return a virtual Ext4DirNode so
+                // that the mount subsystem can proceed.
+                if rest.is_none() {
                     Ok(Arc::new(Ext4DirNode {
                         path: child_path,
                     }))
@@ -212,13 +190,6 @@ impl VfsNodeOps for Ext4DirNode {
             // Allow directory creation for mount points regardless of
             // whether the directory exists in ext4. The mount subsystem
             // needs this to succeed so it can overlay virtual filesystems.
-            // Remember the path so that the subsequent `lookup` succeeds.
-            // `RootDirectory::mount` passes the full path ("/dev"), while
-            // `join_path` already handles a relative name ("dev"); trim the
-            // leading '/' so we do not end up recording "//dev".
-            virtual_dirs()
-                .lock()
-                .insert(join_path(&self.path, path.trim_start_matches('/')));
             return Ok(());
         }
         Err(VfsError::Unsupported)

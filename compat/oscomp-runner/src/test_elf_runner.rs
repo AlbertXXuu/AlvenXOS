@@ -3,8 +3,7 @@
 
 extern crate alloc;
 use alloc::string::ToString;
-use alloc::string::String;
-use alloc::format;
+use axerrno::{AxError, AxResult, LinuxError};
 
 /// Run a single ELF test binary and return its exit code.
 ///
@@ -17,18 +16,18 @@ use alloc::format;
 ///
 /// Only available on RISC-V (requires trap module).
 #[cfg(target_arch = "riscv64")]
-pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: &str) -> i32 {
+pub fn run_elf_test(
+    elf_data: &[u8],
+    path: &str,
+    test_name: &str,
+    extra_args: &[&str],
+    required_output: Option<&str>,
+) -> i32 {
     use crate::process::{self, ProcessState, layout};
     use crate::trap::TrapContext;
     use alloc::sync::Arc;
     use axstd::sync::Mutex;
     use memory_addr::VirtAddr;
-
-    // 阶段 4：init 必须存在并先占住 PID 1，否则第一个测试进程会变成"伪
-    // init"。main() 启动时已经创建过它，这里只是防御性再确认一次（幂等）。
-    if let Err(e) = process::ensure_init_process() {
-        axlog::warn!("[run_elf_test] cannot ensure init process: {:?}", e);
-    }
 
     // Allocate a new PID
     let pid = process::process_manager().lock().alloc_pid();
@@ -46,28 +45,12 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
     // Map trampoline code into user address space
     crate::trap::map_trampoline_to_user(&mut aspace);
 
-    // Build argv/envp and the real Linux initial stack (with auxv).
-    let mut argv: alloc::vec::Vec<String> = alloc::vec![test_name.to_string()];
-    for a in extra_args {
-        argv.push(String::from(*a));
-    }
-    let envp: alloc::vec::Vec<String> = alloc::vec![
-        String::from("PATH=/bin:/usr/bin:/sbin:/usr/sbin"),
-        // 动态链接的测试程序（LTP / netperf …）的 `libc.so.6` 由用户态
-        // `ld.so` 自己加载：它只搜索 `DT_RUNPATH`、`/etc/ld.so.cache` 和默认
-        // 目录，而竞赛镜像把库放在 `/glibc/lib`（以及 musl 的 `/musl/lib`）。
-        // 没有这个变量时 ld.so 找不到 libc，程序会以退出码 127 结束。
-        String::from("LD_LIBRARY_PATH=/glibc/lib:/musl/lib"),
-        String::from("HOME=/"),
-        String::from("TERM=console"),
-        String::from("USER=root"),
-    ];
-    let (entry_point, user_sp, heap_base) = match crate::syscall::setup_initial_elf(
-        &mut aspace,
+    // Load the ELF
+    let (entry_point, _stack_top, heap_base) = match crate::elf_loader::load_elf(
         elf_data,
-        &argv,
-        &envp,
-        test_name,
+        &mut aspace,
+        layout::user_stack_top(),
+        layout::USER_STACK_SIZE,
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -77,12 +60,6 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
     };
 
     let page_table_root = aspace.page_table_root().as_usize() as u64;
-
-    // TEMP-DBG: 打印初始 entry/sp，确认 brk 的 sp 为什么会跑到 trap_ctx 页
-    axlog::warn!(
-        "[dbg] test={} entry={:#x} sp={:#x} heap={:#x}",
-        test_name, entry_point.as_usize(), user_sp.as_usize(), heap_base.as_usize()
-    );
 
     use axhal::paging::MappingFlags;
 
@@ -97,9 +74,8 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
         return 1;
     }
 
-
     // Map sigreturn trampoline page
-    if aspace.map_alloc(layout::sigtrampoline(), 4096, MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER, true).is_err() {
+    if aspace.map_alloc(layout::sigtrampoline(), 4096, MappingFlags::READ | MappingFlags::EXECUTE, true).is_err() {
         return 1;
     }
     let sigreturn_code: [u8; 8] = [
@@ -110,36 +86,39 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
         return 1;
     }
 
+    let argv: alloc::vec::Vec<_> = core::iter::once(test_name).chain(extra_args.iter().copied()).collect();
+    let Ok(stack_pointer) = crate::elf_loader::setup_initial_stack(
+        &aspace, layout::user_stack_top(), layout::USER_STACK_SIZE, &argv, &[],
+    ) else {
+        return 1;
+    };
 
-
-    // Set up the trap context with the real initial stack pointer.
-    let trap_ctx = TrapContext::app_init_context(
+    let mut trap_ctx_mod = TrapContext::app_init_context(
         entry_point.as_usize(),
-        user_sp.as_usize(),
+        stack_pointer,
         axmm::kernel_page_table_root().as_usize(),
         0,
         crate::trap::trap_handler as usize,
     );
+    trap_ctx_mod.x[10] = argv.len();
+    trap_ctx_mod.x[11] = stack_pointer + core::mem::size_of::<usize>();
     if aspace.write(layout::trap_context_base(), unsafe {
         core::slice::from_raw_parts(
-            &trap_ctx as *const _ as *const u8,
+            &trap_ctx_mod as *const _ as *const u8,
             core::mem::size_of::<TrapContext>(),
         )
     }).is_err() {
         return 1;
     }
 
-
-
     // Create the PCB
+    let cpu_times = Arc::new(process::CpuTimes::default());
     let pcb = Arc::new(Mutex::new(process::ProcessControlBlock {
         pid,
-        // A test is its own process: it leads its own thread group.
-        tgid: pid,
-        ppid: process::INIT_PID, // init process: parent & reaper of every test
+        ppid: 1, // init process
         state: ProcessState::Ready,
         exit_code: 0,
-        exit_signal: 0,
+        cpu_times: cpu_times.clone(),
         aspace: Arc::new(Mutex::new(aspace)),
         user_stack_base: VirtAddr::from_usize(
             layout::user_stack_top().as_usize() - layout::USER_STACK_SIZE
@@ -147,23 +126,18 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
         user_stack_size: layout::USER_STACK_SIZE,
         heap_base,
         brk: heap_base,
-        mmap_top: heap_base,
-        // 阶段 6：no tid word to clear until the test calls
-        // `set_tid_address()`/`clone(CLONE_CHILD_CLEARTID)`.
-        clear_child_tid: 0,
         fd_table: Arc::new(Mutex::new(process::FdTable::new())),
-        cwd: Arc::new(Mutex::new(alloc::string::String::from(cwd))),
-        exe_path: Arc::new(Mutex::new(alloc::format!("/{}", test_name))),
-        argv: Arc::new(Mutex::new(argv.clone())),
+        cwd: Arc::new(Mutex::new(path.rsplit_once('/').map_or("/", |(dir, _)| {
+            if dir.is_empty() { "/" } else { dir }
+        }).to_string())),
         children: Arc::new(Mutex::new(alloc::vec::Vec::new())),
-        thread_group: Arc::new(Mutex::new(process::ThreadGroup::new(pid))),
+        trap_ctx_vaddr: layout::trap_context_base(),
         page_table_root: Arc::new(Mutex::new(page_table_root)),
         signal_actions: Arc::new(Mutex::new([process::SigAction::default(); process::MAX_SIGNUM])),
         signal_mask: Arc::new(Mutex::new(axtask::SigSet::new())),
         pending_signals: Arc::new(Mutex::new(axtask::SigSet::new())),
         sig_stack: Arc::new(Mutex::new(process::SigStackInfo::default())),
-        wait_queue: Arc::new(axtask::WaitQueue::new()),
-        capture_output: false,
+        capture_output: true,
         output_buf: Arc::new(Mutex::new(alloc::vec::Vec::new())),
     }));
 
@@ -172,38 +146,31 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
     // Create and spawn the kernel task
     let task_name = alloc::format!("test-{}", test_name);
     let mut task = axtask::TaskInner::new(
-        move || crate::trap::trap_return(),
+        move || {
+            crate::trap::trap_return();
+        },
         task_name,
         axconfig::TASK_STACK_SIZE,
     );
-    task.init_task_ext(crate::TaskExtImpl::new(pid, true));
+    task.init_task_ext(crate::TaskExtImpl { pid, is_user: true, cpu_times });
     axtask::spawn_task(task);
 
-    // Wait for the test to complete by *blocking* on the PCB's wait queue
-    // instead of spinning on `yield_now()`: `process::on_process_exit()` (via
-    // `process::mark_exited()`) notifies this queue when the test process exits.
-    //
-    // The timeout is only a safety net for a hanging test (e.g. an endless
-    // loop); it relies on the timer interrupt to wake this task up.
-    let timeout = core::time::Duration::from_secs(30);
-    let wait_queue = pcb.lock().wait_queue.clone();
-    let timed_out = wait_queue.wait_timeout_until(timeout, || {
-        // 阶段 5：测试进程可能开了线程。只有 leader 退出**且**线程组已清空，
-        // 这个测试才算真正跑完（`exit_group()` 会立刻清空列表，所以 libc 的
-        // `exit()` 不会因此多等）。
-        let guard = pcb.lock();
-        guard.state == ProcessState::Exited && guard.thread_group.lock().is_empty()
-    });
+    axlog::info!("[run_elf_test] task spawned for pid={}, waiting for completion...", pid);
 
-    let exit_code = if timed_out {
+    // Use elapsed time so the timeout does not depend on how fast QEMU yields.
+    let timeout = core::time::Duration::from_secs(15);
+    let started = axhal::time::monotonic_time();
+    let exit_code = loop {
         let pcb_guard = pcb.lock();
-        axlog::error!(
-            "Test {} timed out after {:?} (state={:?}, exit_code={})",
-            test_name, timeout, pcb_guard.state, pcb_guard.exit_code
-        );
-        -1 // timeout
-    } else {
-        pcb.lock().exit_code
+        if pcb_guard.state == ProcessState::Exited {
+            break pcb_guard.exit_code;
+        }
+        drop(pcb_guard);
+        if axhal::time::monotonic_time().saturating_sub(started) >= timeout {
+            axlog::error!("Test {} (pid {}) timed out after {:?}", test_name, pid, timeout);
+            break -1;
+        }
+        axtask::sleep(core::time::Duration::from_millis(1));
     };
 
     // Output captured stdout/stderr
@@ -218,39 +185,20 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
         }
     }
 
-    // Reap the finished test together with its zombie descendants: without
-    // this every test would leave a PCB (plus its address space and fd table)
-    // in the process manager.
-    //
-    // 阶段 4：`reap_zombie_tree(pid)` 只覆盖"测试自己的僵尸子孙"；被
-    // `process::on_process_exit()` 过继给 init 的孤儿（父进程先死、或被提前
-    // 回收的测试进程留下的子进程）是 init 的孩子，由
-    // `reap_zombie_children_of(INIT_PID)` 回收；`reap_orphan_zombies()` 兜底
-    // 处理 init 都不存在时的极端情况。
-    let reaped = {
-        let mut pm = process::process_manager().lock();
-        pm.reap_zombie_tree(pid)
-            + pm.reap_zombie_children_of(process::INIT_PID)
-            + pm.reap_orphan_zombies()
-    };
-    crate::trace_log!(
-        "run_elf_test: pid{} exit_code={}, reaped {} pcb(s), {} left in table",
-        pid,
-        exit_code,
-        reaped,
-        process::process_manager().lock().count()
-    );
-
+    if exit_code == 0
+        && let Some(required) = required_output
+        && !output.split(|&byte| byte == b'\n').any(|line| line.trim_ascii() == required.as_bytes())
+    {
+        axlog::error!("Test {} exited without printing {:?}", test_name, required);
+        return 1;
+    }
     exit_code
 }
 
 /// Fallback for non-RISC-V: run_elf_test returns -1 (not supported)
 #[cfg(not(target_arch = "riscv64"))]
 pub fn run_elf_test(
-    _elf_data: &[u8],
-    _test_name: &str,
-    _extra_args: &[&str],
-    _cwd: &str,
+    _elf_data: &[u8], _path: &str, _test_name: &str, _extra_args: &[&str], _required_output: Option<&str>,
 ) -> i32 {
     -1
 }
@@ -290,18 +238,79 @@ pub fn run_elf_from_path(path: &str, args: &[&str]) -> i32 {
     
     axlog::info!("[run_elf_from_path] Running {} with {} args", test_name, args.len());
     println!("[run_elf_from_path] Running test {}", test_name);
-    let cwd = match path.rfind('/') {
-        Some(0) | None => "/",
-        Some(i) => &path[..i],
-    };
-    run_elf_test(&elf_data, test_name, args, cwd)
+    run_elf_test(&elf_data, path, test_name, args, None)
 }
 
-/// Read a file through the mounted root filesystem.
-///
-/// The root filesystem is the read-only `ext4_view` adapter in `myfs.rs`.
-/// `axstd::fs::read` returns the whole file and is sufficient for loading
-/// test ELF binaries.
-fn read_file_chunked(path: &str) -> Result<alloc::vec::Vec<u8>, String> {
-    axstd::fs::read(path).map_err(|e| format!("Failed to read {}: {:?}", path, e))
+/// Read a file from the ext4 test disk or the root filesystem.
+pub(crate) fn read_file_chunked(path: &str) -> AxResult<alloc::vec::Vec<u8>> {
+    if let Some(ctx) = crate::myfs::create_axfs_context() {
+        let location = match ctx.resolve(path) {
+            Ok(loc) => loc,
+            Err(LinuxError::ENOENT) => return read_file_fallback(path),
+            Err(err) => return Err(err.into()),
+        };
+        let file = location.entry().as_file()?;
+        let size = usize::try_from(location.len()?).map_err(|_| AxError::NoMemory)?;
+        let mut buffer = alloc::vec::Vec::new();
+        buffer.try_reserve_exact(size).map_err(|_| AxError::NoMemory)?;
+        buffer.resize(size, 0);
+        let mut offset = 0;
+        while offset < size {
+            let count = file.read_at(&mut buffer[offset..], offset as u64)?;
+            if count == 0 {
+                break;
+            }
+            offset += count;
+        }
+        buffer.truncate(offset);
+        return Ok(buffer);
+    }
+    read_file_fallback(path)
+}
+
+/// Read a file from the root filesystem in chunks.
+fn read_file_fallback(path: &str) -> AxResult<alloc::vec::Vec<u8>> {
+
+    use axstd::fs::File;
+    use axstd::io::Read;
+
+    // Open the file
+    let mut file = File::open(path)?;
+
+    // Get file size
+    let size = usize::try_from(file.metadata()?.len()).map_err(|_| AxError::NoMemory)?;
+
+    println!("[read_file_chunked] File size: {} bytes", size);
+
+    // Allocate buffer
+    let mut buffer = alloc::vec::Vec::new();
+    buffer.try_reserve_exact(size).map_err(|_| AxError::NoMemory)?;
+    buffer.resize(size, 0);
+
+    // Read in chunks of 64KB to avoid blocking
+    const CHUNK_SIZE: usize = 65536; // 64KB chunks
+    let mut total_read = 0;
+
+    while total_read < size {
+        let chunk_size = core::cmp::min(CHUNK_SIZE, size - total_read);
+        let chunk = &mut buffer[total_read..total_read + chunk_size];
+
+        match file.read(chunk) {
+            Ok(0) => break, // EOF
+            Ok(n) => {
+                total_read += n;
+                if total_read % (CHUNK_SIZE * 4) == 0 {
+                    println!("[read_file_chunked] Progress: {} / {} bytes", total_read, size);
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    if total_read != size {
+        buffer.truncate(total_read);
+    }
+
+    println!("[read_file_chunked] Read complete: {} bytes", total_read);
+    Ok(buffer)
 }

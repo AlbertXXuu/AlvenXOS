@@ -14,12 +14,6 @@ pub struct TrapContext {
 }
 
 impl TrapContext {
-    /// A zero-filled trap context (see the RISC-V version for details).
-    pub fn zeroed() -> Self {
-        // SAFETY: all fields are integers; all-zero is a valid value.
-        unsafe { core::mem::zeroed() }
-    }
-
     pub fn set_sp(&mut self, sp: usize) {
         self.x[2] = sp;
     }

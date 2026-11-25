@@ -16,9 +16,9 @@ axstd = { path = "../../arceos/ulib/axstd", features = [
     "net",
 ] }
 
-# Root filesystem is ext4_view (read-only). Do not pull in axfs-ng/lwext4
-# here: the git revision is not available in offline builds, and the
-# competition runner only needs a stable read path to the rootfs.
+# axfs-ng dependencies with ext4 enabled (using compatible lwext4_rust from git)
+axfs-ng = { path = "../../arceos/modules/axfs-ng", features = ["ext4"] }
+axfs-ng-vfs = { path = "../../arceos/crates/axfs-ng-vfs" }
 axdriver = { path = "../../arceos/modules/axdriver", features = ["dyn", "block"] }
 
 # xcore and xmodules - DISABLED for simplified migration

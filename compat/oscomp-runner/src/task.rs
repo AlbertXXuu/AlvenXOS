@@ -12,7 +12,7 @@ use axerrno::AxResult;
 use memory_addr::VirtAddr;
 
 use axtask::TaskExtRef;
-use crate::process::{self, Pid, ProcessControlBlock, layout};
+use crate::process::{self, Pid, ProcessControlBlock, ProcessState, layout};
 use crate::trap::TrapContext;
 
 // ============================================================
@@ -88,57 +88,6 @@ pub fn current_pid() -> Pid {
     axtask::TaskExtRef::<crate::TaskExtImpl>::task_ext(&*task).pid
 }
 
-/// Get the TID (thread ID) of the current task.
-///
-/// 阶段 5：每个线程都有自己的 PCB，所以 `tid` 就是该 PCB 的 `pid`；进程级的
-/// 标识请用 [`current_tgid`]。
-pub fn current_tid() -> Pid {
-    let task = axtask::current();
-    axtask::TaskExtRef::<crate::TaskExtImpl>::task_ext(&*task).tid
-}
-
-/// Get the TGID (thread-group ID, i.e. the PID of the process) of the current
-/// task.
-///
-/// `getpid()` reports this value; for an ordinary single-threaded process it
-/// equals [`current_pid`]. Must not be called from a kernel task without a PCB
-/// (it panics, exactly like [`current_pcb`]).
-pub fn current_tgid() -> Pid {
-    current_pcb().lock().tgid
-}
-
-/// Get the PID of the current task, or `None` if the current kernel task is
-/// not bound to any process (e.g. `idle`, the test runner task, `gc`).
-pub fn try_current_pid() -> Option<Pid> {
-    let task = axtask::current();
-    task_pid(&task)
-}
-
-/// The PID bound to `task`, or `None` for kernel tasks without a process.
-fn task_pid(task: &axtask::TaskInner) -> Option<Pid> {
-    // SAFETY: `task_ext_ptr()` only reads a pointer; it is null when no task
-    // extension has been installed for this task.
-    let ptr = unsafe { task.task_ext_ptr() };
-    if ptr.is_null() {
-        None
-    } else {
-        Some(axtask::TaskExtRef::<crate::TaskExtImpl>::task_ext(task).pid)
-    }
-}
-
-/// Task switch hook registered by `main()`: prints `from_pid -> to_pid`.
-///
-/// It is called by `axtask` right before every real context switch. Kernel
-/// tasks without a process are shown by name (`idle`/`test_runner`/`gc`/...).
-pub fn log_task_switch(prev: &axtask::TaskInner, next: &axtask::TaskInner) {
-    match (task_pid(prev), task_pid(next)) {
-        (Some(from), Some(to)) => crate::trace_log!("switch: pid{} -> pid{}", from, to),
-        (Some(from), None) => crate::trace_log!("switch: pid{} -> {}", from, next.name()),
-        (None, Some(to)) => crate::trace_log!("switch: {} -> pid{}", prev.name(), to),
-        (None, None) => crate::trace_log!("switch: {} -> {}", prev.name(), next.name()),
-    }
-}
-
 /// Get the PCB of the current process.
 pub fn current_pcb() -> Arc<axstd::sync::Mutex<ProcessControlBlock>> {
     let pid = current_pid();
@@ -146,127 +95,46 @@ pub fn current_pcb() -> Arc<axstd::sync::Mutex<ProcessControlBlock>> {
         .expect("Current process not found in process manager")
 }
 
-/// Raw pointer to the task extension of the current task.
+/// Read a copy of the current process's saved trap context.
 ///
-/// The extension is a stable heap allocation owned by the task (`axtask`
-/// allocates it separately from the `TaskInner`), so the pointer stays valid
-/// for the entire life of the task, including across task switches.
-///
-/// # Panics
-///
-/// Panics if the current kernel task has no task extension (e.g. the `idle`
-/// task or the runner's own kernel task), which would be a programming error:
-/// trap handling is only reachable from user-mode tasks.
-fn current_task_ext_ptr() -> *mut crate::TaskExtImpl {
-    let task = axtask::current();
-    // SAFETY: `task_ext_ptr()` only reads the extension pointer out of the
-    // task control block; it is null when no extension has been installed.
-    let ptr = unsafe { task.task_ext_ptr() } as *mut crate::TaskExtImpl;
-    assert!(!ptr.is_null(), "current task has no task extension");
-    ptr
-}
+/// The caller owns this copy even if a syscall switches to another task.
+pub fn current_trap_cx() -> TrapContext {
+    let pcb = current_pcb();
+    let pcb_guard = pcb.lock();
+    let aspace = pcb_guard.aspace.lock();
 
-/// View a `TrapContext` as a mutable byte slice (for `AddrSpace::read`).
-///
-/// # Safety
-///
-/// `cx` must be valid for writes of `size_of::<TrapContext>()` bytes and must
-/// not be aliased for the duration of the returned slice.
-unsafe fn trap_cx_as_bytes_mut(cx: &mut TrapContext) -> &mut [u8] {
-    // SAFETY: `TrapContext` is `#[repr(C)]`, hence contiguous.
-    unsafe {
+    let mut cx = core::mem::MaybeUninit::<TrapContext>::zeroed();
+    // TrapContext is an aligned record of machine words. Read all of them
+    // before treating the copy as an initialized context.
+    let bytes = unsafe {
         core::slice::from_raw_parts_mut(
-            cx as *mut TrapContext as *mut u8,
+            cx.as_mut_ptr().cast::<u8>(),
             core::mem::size_of::<TrapContext>(),
         )
-    }
+    };
+    aspace.read(pcb_guard.trap_ctx_vaddr, bytes).unwrap();
+    unsafe { cx.assume_init() }
 }
 
-/// View a `TrapContext` as a byte slice (for `AddrSpace::write`).
-fn trap_cx_as_bytes(cx: &TrapContext) -> &[u8] {
-    // SAFETY: `TrapContext` is `#[repr(C)]`, hence contiguous.
-    unsafe {
+/// Write a trap context to the current process's trap context page.
+pub fn write_current_trap_cx(cx: &TrapContext) {
+    let pcb = current_pcb();
+    let pcb_guard = pcb.lock();
+    let aspace = pcb_guard.aspace.lock();
+
+    let bytes = unsafe {
         core::slice::from_raw_parts(
-            cx as *const TrapContext as *const u8,
+            core::ptr::from_ref(cx).cast::<u8>(),
             core::mem::size_of::<TrapContext>(),
         )
-    }
-}
-
-/// Get the trap context of the current task, loading it from its user page.
-///
-/// The context is cached inside this task's own `TaskExtImpl`, so a syscall
-/// that blocks and switches to another task can never clobber it (this was the
-/// root cause of the sporadic corruption when the cache was a global buffer).
-///
-/// After modifying the returned context, call `write_current_trap_cx()`
-/// to persist the changes back to the user trap-context page.
-pub fn current_trap_cx() -> &'static mut TrapContext {
-    let ext = current_task_ext_ptr();
-    // SAFETY: the extension is a stable heap allocation owned by this task and
-    // this is single-core, so nothing else can alias this task's cache here.
-    let va = unsafe { (*ext).trap_ctx_vaddr };
-    let aspace = {
-        let pcb = current_pcb();
-        let pcb_guard = pcb.lock();
-        pcb_guard.aspace.clone()
     };
-    let aspace = aspace.lock();
-    // SAFETY: as above; `ext` remains valid across the read.
-    unsafe {
-        aspace
-            .read(va, trap_cx_as_bytes_mut(&mut (*ext).trap_cx))
-            .unwrap();
-        &mut (*ext).trap_cx
-    }
+    let _ = aspace.write(pcb_guard.trap_ctx_vaddr, bytes);
 }
 
-/// Return the trap context currently cached by the trap handler.
-///
-/// Unlike `current_trap_cx()`, this does not re-read the stale user page, so
-/// fork/clone observe `sepc` after the `ecall` and the current syscall
-/// argument registers.
-pub fn current_trap_cx_cached() -> &'static TrapContext {
-    let ext = current_task_ext_ptr();
-    // SAFETY: see `current_task_ext_ptr()`.
-    unsafe { &(*ext).trap_cx }
-}
-
-/// Write the current task's cached trap context back to its user page.
-///
-/// Must be called after modifying the context returned by `current_trap_cx()`
-/// so that `trap_return()` -> `__restore` picks up the changes.
-pub fn write_current_trap_cx() {
-    let ext = current_task_ext_ptr();
-    // SAFETY: see `current_task_ext_ptr()`.
-    let va = unsafe { (*ext).trap_ctx_vaddr };
-    let aspace = {
-        let pcb = current_pcb();
-        let pcb_guard = pcb.lock();
-        pcb_guard.aspace.clone()
-    };
-    let mut aspace = aspace.lock();
-    // SAFETY: see `current_task_ext_ptr()`.
-    unsafe {
-        let _ = aspace.write(va, trap_cx_as_bytes(&(*ext).trap_cx));
-    }
-}
-
-/// Get the user-space virtual address of the current task's trap context page.
+/// Get the user-space virtual address of the current trap context.
 pub fn current_trap_cx_user_va() -> usize {
-    let ext = current_task_ext_ptr();
-    // SAFETY: see `current_task_ext_ptr()`.
-    unsafe { (*ext).trap_ctx_vaddr.as_usize() }
-}
-
-/// Point the current task at the trap-context page located at `vaddr`.
-///
-/// Used by `execve` (the new address space maps the page at the default
-/// location again) and by `clone` for `CLONE_THREAD` (one page per thread).
-pub fn set_current_trap_ctx_vaddr(vaddr: VirtAddr) {
-    let ext = current_task_ext_ptr();
-    // SAFETY: see `current_task_ext_ptr()`.
-    unsafe { (*ext).trap_ctx_vaddr = vaddr };
+    let pcb = current_pcb();
+    pcb.lock().trap_ctx_vaddr.as_usize()
 }
 
 /// Get the current user page table token (satp value).
@@ -307,46 +175,6 @@ pub fn send_signal_to(pid: Pid, signum: usize) -> bool {
     } else {
         false
     }
-}
-
-/// Send a signal to every thread of the thread group `tgid` (组播).
-///
-/// 阶段 5：Linux 把信号分成"进程定向"和"线程定向"两种。`kill()` 是前者：
-/// 内核把它挂到进程上，由任意一个没屏蔽它的线程取走。本实现的
-/// `pending_signals` 是按线程（按 PCB）存的，所以进程定向投递就实现为向组内
-/// **每个线程广播**一份，保证总有线程会在自己的 trap 返回路径上处理它。
-/// 线程定向投递（`tgkill`/`tkill`）仍然走 [`send_signal_to`]，只投给指定 TID。
-///
-/// Returns `true` if the group had at least one thread.
-pub fn send_signal_to_group(tgid: Pid, signum: usize) -> bool {
-    if signum == 0 || signum > 64 { return false; }
-    let threads = process::process_manager().lock().threads_of(tgid);
-    if threads.is_empty() {
-        return false;
-    }
-    for (tid, pcb) in &threads {
-        let pcb_guard = pcb.lock();
-        let mut pending = pcb_guard.pending_signals.lock();
-        pending.add(signum as i32);
-        axlog::debug!(
-            "Signal {} broadcast to tid {} of group {}, pending={:#x}",
-            signum, tid, tgid, pending.bits()
-        );
-    }
-    true
-}
-
-/// `Some(exit_code)` when `exit_group()` doomed the current thread group.
-///
-/// Checked by the trap handler before returning to user mode: once the group is
-/// marked, no thread of it may execute user code again (Linux uses an internal
-/// `SIGKILL` for this). A thread that is blocked inside a syscall only notices
-/// when it gets back to the trap handler -- that is the documented limitation of
-/// this simplified `exit_group`.
-pub fn pending_group_exit_code() -> Option<i32> {
-    let pcb = current_pcb();
-    let group = pcb.lock().thread_group.clone();
-    group.lock().exit_requested()
 }
 
 /// Check if the current process has any deliverable (pending & unblocked) signals.
@@ -531,7 +359,7 @@ pub fn deliver_signal(trap_cx: &mut TrapContext) -> bool {
     let sigframe_top = sigframe_top & !0xf; // align
 
     // Save the original trap context to the signal frame on the user stack
-    let mut aspace = pcb_guard.aspace.lock();
+    let aspace = pcb_guard.aspace.lock();
     let sigframe_vaddr = VirtAddr::from_usize(sigframe_top);
 
     // Write original trap context
@@ -651,16 +479,13 @@ pub fn do_sigreturn(trap_cx: &mut TrapContext) {
 /// and restores the original context. The trap context is also written back to
 /// the trap context page so that trap_return picks it up.
 pub fn do_sigreturn_syscall() {
-    // Each task has its own trap-context page; grab the address before taking
-    // any lock so the value cannot change underneath us.
-    let trap_ctx_va = VirtAddr::from_usize(current_trap_cx_user_va());
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
 
     // Read the current trap context from the trap context page
     let mut trap_cx_buf = alloc::vec![0u8; core::mem::size_of::<TrapContext>()];
-    let mut aspace = pcb_guard.aspace.lock();
-    if aspace.read(trap_ctx_va, &mut trap_cx_buf).is_err() {
+    let aspace = pcb_guard.aspace.lock();
+    if aspace.read(pcb_guard.trap_ctx_vaddr, &mut trap_cx_buf).is_err() {
         axlog::warn!("Failed to read trap context for sigreturn");
         return;
     }
@@ -704,7 +529,7 @@ pub fn do_sigreturn_syscall() {
     trap_cx.sepc = saved_cx.sepc;
 
     // Write the restored trap context back to the trap context page
-    let _ = aspace.write(trap_ctx_va, &trap_cx_buf);
+    let _ = aspace.write(pcb_guard.trap_ctx_vaddr, &trap_cx_buf);
 
     axlog::debug!("sigreturn_syscall: restored context for pid {}, pc={:#x}", current_pid(), trap_cx.sepc);
 }
@@ -713,159 +538,24 @@ pub fn do_sigreturn_syscall() {
 // Process lifecycle
 // ============================================================
 
-/// Clear the exiting thread's `clear_child_tid` word and wake its futex.
-///
-/// 阶段 6：this is the kernel half of `pthread_join()`. `pthread_create()` hands
-/// the kernel the address of its "tid" word with `clone(CLONE_CHILD_CLEARTID)`,
-/// a single-threaded program does the same with `set_tid_address()`, and the
-/// joiner sleeps in `futex(addr, FUTEX_WAIT, tid)`. Completing the handshake
-/// means storing `0` into that word and then waking a waiter there -- exactly
-/// what Linux does in `mm_release()` -> `exit_clear_child_tid()`.
-///
-/// Called on **every** exit path (`exit`, `exit_group`, fatal signal) *before*
-/// the PCB is marked as exited, so a joiner woken by [`process::mark_exited`]
-/// (or by the last thread of its group dying) never observes a stale TID.
-///
-/// The address is user-controlled, so a failed store is only logged and never
-/// fatal: an exiting thread must not be able to panic the kernel with a bogus
-/// pointer (Linux ignores `put_user()` failures here as well). The pointer is
-/// consumed on the way out, so a second exit hook cannot clear/wake twice.
-pub fn clear_child_tid(pcb: &Arc<axstd::sync::Mutex<ProcessControlBlock>>) {
-    let (tid, addr, aspace) = {
-        let mut guard = pcb.lock();
-        let addr = guard.clear_child_tid;
-        guard.clear_child_tid = 0;
-        (guard.pid, addr, guard.aspace.clone())
-    };
-    if addr == 0 {
-        return;
-    }
-
-    // The word lives in the (shared) address space: write it with the aspace
-    // lock only, no PCB lock is held here.
-    let written = aspace
-        .lock()
-        .write(VirtAddr::from_usize(addr), &0u32.to_le_bytes())
-        .is_ok();
-    if !written {
-        axlog::warn!(
-            "[kernel] tid{} exit: cannot clear child tid word at {:#x}",
-            tid,
-            addr
-        );
-        return;
-    }
-
-    // Wake everybody waiting on the tid word: extra wakeups are harmless (the
-    // waiters re-check the word), a missed one would hang `pthread_join()`.
-    let woken = crate::syscall::futex_wake(&aspace, addr, usize::MAX);
-    crate::trace_log!(
-        "exit: tid{} cleared child tid word at {:#x}, woke {} waiter(s)",
-        tid,
-        addr,
-        woken
-    );
-}
-
-/// Exit the current **thread** with a normal exit status and schedule the next
-/// task.
-///
-/// 阶段 5：退出的是调用者这一个线程。PCB 被标记为僵尸（对线程来说就是它自己
-/// 那一个 PCB），父进程挂着的等待队列被唤醒，遗留的孩子过继给 init，回收器
-/// 顺手清理（见 [`process::on_process_exit`]）。线程的 PCB 会立刻被回收
-/// （线程不可被 `wait4()`）；leader 的 PCB 则留到最后一个线程退出，再由父进程
-/// 的 `wait4()` / 回收器释放。
-///
-/// 阶段 6：退出前先做 `clear_child_tid` 握手（清 tid 字 + 唤醒 futex），这样
-/// 卡在 `pthread_join()` 里的线程才能被叫醒。
-///
-/// 要结束整个进程请用 `exit_group()`（`sys_exit_group`）。
+/// Exit the current process and schedule the next one.
 pub fn exit_current_and_run_next(exit_code: i32) -> ! {
     let pid = current_pid();
     axlog::info!("exit_current_and_run_next: pid={}, exit_code={}", pid, exit_code);
-    crate::trace_log!(
-        "exit_current_and_run_next: pid{} tid{} code={}",
-        pid,
-        current_tid(),
-        exit_code
-    );
 
+    // Mark the process as exited
     let pcb = current_pcb();
-    clear_child_tid(&pcb);
-    process::on_process_exit(&pcb, exit_code, 0);
+    {
+        let mut pcb_guard = pcb.lock();
+        pcb_guard.state = ProcessState::Exited;
+        pcb_guard.exit_code = exit_code;
+    }
 
     // Exit the kernel task
     axtask::exit(exit_code);
 }
 
-/// Exit the current **thread** because a fatal signal killed it.
-///
-/// The `wait` status reported to the parent then has `WIFSIGNALED()` set and
-/// `WTERMSIG()` equal to `signum` (see [`process::encode_wait_status`]); the
-/// exit code keeps the `128 + signum` convention used by the test runner.
-///
-/// 阶段 5：致命信号只杀收到信号的那个线程（与 Linux 一致：信号是投递给某个
-/// 线程的），整个进程是否随之结束由线程组里还有没有活着的线程决定。
-///
-/// 阶段 6：与正常退出一样先做 `clear_child_tid` 握手再发布退出状态，否则
-/// `pthread_join()` 会永远等一个已经被信号杀掉的线程。
-pub fn exit_current_and_run_next_by_signal(signum: usize) -> ! {
-    let pid = current_pid();
-    let exit_code = 128 + signum as i32;
-    axlog::warn!(
-        "[kernel] pid {} terminated by signal {} (exit_code={})",
-        pid, signum, exit_code
-    );
-    crate::trace_log!(
-        "exit_by_signal: pid{} tid{} sig={}",
-        pid,
-        current_tid(),
-        signum
-    );
-
-    let pcb = current_pcb();
-    clear_child_tid(&pcb);
-    process::on_process_exit(&pcb, exit_code, signum);
-
-    axtask::exit(exit_code);
-}
-
-/// 阶段 8: resolves a copy-on-write store fault for the current process.
-///
-/// Called from the trap handler for `EXC_STORE_PAGE_FAULT` before the fault is
-/// turned into a `SIGSEGV`. Returns `true` when `addr` belonged to a page that
-/// `fork()` shared with another address space and now has a private writable
-/// copy, i.e. when the faulting store can simply be retried.
-pub fn handle_cow_write_fault(addr: usize) -> bool {
-    let pcb = current_pcb();
-    let guard = pcb.lock();
-    let mut aspace = guard.aspace.lock();
-    aspace.handle_cow_fault(VirtAddr::from_usize(addr))
-}
-
-/// Resolves a user page fault for the current process by lazily populating the
-/// faulting page.
-///
-/// Anonymous `mmap()` regions and the `brk()` heap are mapped *without*
-/// physical pages (like Linux does), so the first access to a page takes a
-/// fault. `AddrSpace::handle_page_fault` allocates a zeroed frame for it (and
-/// also resolves copy-on-write pages), after which the faulting access can be
-/// retried. Returns `false` when the address is not backed by a writable /
-/// readable area, i.e. when the signal is real.
-pub fn handle_user_page_fault(addr: usize, access: axhal::paging::MappingFlags) -> bool {
-    let pcb = current_pcb();
-    let guard = pcb.lock();
-    let mut aspace = guard.aspace.lock();
-    aspace.handle_page_fault(VirtAddr::from_usize(addr), access)
-}
-
-
+/// Suspend the current process and schedule the next one.
 pub fn suspend_current_and_run_next() {
-    let pid = try_current_pid();
     axtask::yield_now();
-    // 阶段 0：被调度回来后打印一次，配合 `switch: ...` 观察调度往返。
-    match pid {
-        Some(pid) => crate::trace_log!("resume: pid{}", pid),
-        None => crate::trace_log!("resume: kernel task"),
-    }
 }

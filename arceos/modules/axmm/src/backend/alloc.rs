@@ -1,13 +1,11 @@
 use axalloc::global_allocator;
 use axhal::mem::{phys_to_virt, virt_to_phys};
 use axhal::paging::{MappingFlags, PageSize, PageTable};
-use memory_addr::{MemoryAddr, PAGE_SIZE_4K, PageIter4K, PhysAddr, VirtAddr};
+use memory_addr::{PAGE_SIZE_4K, PageIter4K, PhysAddr, VirtAddr};
 
 use super::Backend;
-use crate::cow;
 
-/// Allocates one 4K frame for a user mapping.
-pub(crate) fn alloc_frame(zeroed: bool) -> Option<PhysAddr> {
+fn alloc_frame(zeroed: bool) -> Option<PhysAddr> {
     let vaddr = VirtAddr::from(global_allocator().alloc_pages(1, PAGE_SIZE_4K).ok()?);
     if zeroed {
         unsafe { core::ptr::write_bytes(vaddr.as_mut_ptr(), 0, PAGE_SIZE_4K) };
@@ -16,19 +14,7 @@ pub(crate) fn alloc_frame(zeroed: bool) -> Option<PhysAddr> {
     Some(paddr)
 }
 
-/// Releases one 4K frame of a user mapping.
-///
-/// 阶段 8: with copy-on-write a frame may be mapped by several address spaces
-/// (see [`crate::cow`]); it must only go back to the allocator once the last
-/// one lets go. `put_frame` reports whether somebody else still maps it.
-pub(crate) fn dealloc_frame(frame: PhysAddr) {
-    if cow::put_frame(frame) {
-        debug!(
-            "cow: frame {:#x} still shared, not freed",
-            frame.as_usize()
-        );
-        return;
-    }
+fn dealloc_frame(frame: PhysAddr) {
     let vaddr = phys_to_virt(frame);
     global_allocator().dealloc_pages(vaddr.as_usize(), 1);
 }
@@ -55,30 +41,24 @@ impl Backend {
             populate
         );
         if populate {
-            // Allocate the whole range as one contiguous block. Allocating
-            // one page at a time is extremely slow with the bitmap page
-            // allocator (each allocation scans the bitmap and zeroes a page),
-            // especially for multi-megabyte user stacks.
-            let num_pages = size / PAGE_SIZE_4K;
-            let block_vaddr = match global_allocator().alloc_pages(num_pages, PAGE_SIZE_4K) {
-                Ok(vaddr) => VirtAddr::from_usize(vaddr),
-                Err(_) => return false,
-            };
-            unsafe {
-                core::ptr::write_bytes(block_vaddr.as_mut_ptr(), 0, size);
-            }
-            let block_paddr = virt_to_phys(block_vaddr);
-
+            // allocate all possible physical frames for populated mapping.
             let mut cursor = pt.cursor();
-            for (i, addr) in PageIter4K::new(start, start + size).unwrap().enumerate() {
-                let frame = PhysAddr::from_usize(block_paddr.as_usize() + i * PAGE_SIZE_4K);
-                if cursor.map(addr, frame, PageSize::Size4K, flags).is_err() {
-                    // Mapping failed; roll back previously mapped pages and
-                    // release the contiguous block.
+            for addr in PageIter4K::new(start, start + size).unwrap() {
+                if let Some(frame) = alloc_frame(true)
+                    && cursor.map(addr, frame, PageSize::Size4K, flags).is_err()
+                {
+                    // Mapping failed; roll back any previously mapped pages in this range
+                    // and deallocate their frames to avoid leaks and partial mappings.
                     for rollback_addr in PageIter4K::new(start, addr).unwrap() {
-                        let _ = cursor.unmap(rollback_addr);
+                        if let Ok((mapped_frame, _, page_size)) = cursor.unmap(rollback_addr) {
+                            // We only expect 4K pages here, but avoid touching huge pages.
+                            if !page_size.is_huge() {
+                                dealloc_frame(mapped_frame);
+                            }
+                        }
                     }
-                    global_allocator().dealloc_pages(block_vaddr.as_usize(), num_pages);
+                    // Deallocate the just-allocated frame that failed to map.
+                    dealloc_frame(frame);
                     return false;
                 }
             }

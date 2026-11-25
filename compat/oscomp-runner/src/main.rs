@@ -12,7 +12,6 @@ extern crate axstd;
 mod config;
 mod ext4_vfs;
 mod myfs;
-mod trace;
 
 // RISC-V only modules (trap handling, board, etc.)
 #[cfg(target_arch = "riscv64")]
@@ -35,9 +34,6 @@ mod elf_loader;
 mod syscall;
 mod task;
 mod net;
-mod memfs;
-// 阶段 8: synthetic /proc (`/proc/self/{exe,cmdline,comm,stat,status}`).
-mod procfs;
 
 // Real test runner that loads ELF from ext4 and executes them
 mod test_runner;
@@ -50,52 +46,16 @@ mod test_elf_runner;
 // ============================================================
 
 use axtask::def_task_ext;
-use memory_addr::VirtAddr;
-
 use crate::process::Pid;
-use crate::trap::TrapContext;
+extern crate alloc;
 
 /// Task extension data that associates each kernel task with a process.
 pub struct TaskExtImpl {
-    /// The PID of the PCB bound to this task.
-    ///
-    /// 阶段 5：PCB 是按线程分配的，所以这里就是该线程自己的 TID（`tid`）。
-    /// 进程号（线程组 ID）在 PCB 的 `tgid` 字段上，用
-    /// `crate::task::current_tgid()` 取。
+    /// The PID of the process this task belongs to.
     pub pid: Pid,
-    /// The TID of this kernel task (equals `pid`: one PCB per task/thread).
-    pub tid: Pid,
     /// Whether this task runs in user mode.
     pub is_user: bool,
-    /// User-space virtual address of this task's trap-context page.
-    ///
-    /// Threads of one process share the address space but each has its own
-    /// trap-context page, so this address belongs to the task, not to the PCB.
-    pub trap_ctx_vaddr: VirtAddr,
-    /// Cached copy of this task's trap context.
-    ///
-    /// Filled from the user page when the task enters the trap handler, used
-    /// as the working copy while the trap is handled (which may block and
-    /// switch to other tasks), and written back before returning to user mode.
-    /// Being per-task is what keeps one process's syscall from clobbering
-    /// another's saved registers.
-    pub trap_cx: TrapContext,
-}
-
-impl TaskExtImpl {
-    /// Creates the task extension for a single-task process (`tid == pid`).
-    ///
-    /// The trap-context page is assumed to live at the default location; use
-    /// [`crate::task::set_current_trap_ctx_vaddr`] for per-thread pages.
-    pub fn new(pid: Pid, is_user: bool) -> Self {
-        Self {
-            pid,
-            tid: pid,
-            is_user,
-            trap_ctx_vaddr: crate::process::layout::trap_context_base(),
-            trap_cx: TrapContext::zeroed(),
-        }
-    }
+    pub cpu_times: alloc::sync::Arc<crate::process::CpuTimes>,
 }
 
 def_task_ext!(TaskExtImpl);
@@ -137,13 +97,6 @@ fn main() {
     // Initialize the process manager
     crate::process::process_manager();
 
-    // 阶段 0：注册任务切换钩子（打印 `from_pid -> to_pid`）
-    axtask::set_task_switch_hook(Some(crate::task::log_task_switch));
-    println!(
-        "[TRACE] verbose tracing = {} (switch it in compat/oscomp-runner/src/trace.rs)",
-        crate::trace::verbose()
-    );
-
     // Initialize trap handling (RISC-V only for now)
     #[cfg(target_arch = "riscv64")]
     {
@@ -162,55 +115,27 @@ fn main() {
         crate::timer::set_next_trigger();
     }
 
-    // 阶段 4：先创建 init（PID 1），再跑测试。
-    //
-    // init 是一个内核常驻的 PCB（不挂任务）：它不运行用户程序，但它是所有
-    // 测试进程的父进程，也是孤儿进程的收养者 / 回收者。这样 `pid=1` 才真正
-    // 是 init 而不是"第一个测试进程"，并且父进程先死时子进程仍然有一个活着的
-    // 父进程可以回收它（见 process::on_process_exit）。
-    //
-    // 必须在任何 alloc_pid() 之前调用，否则 PID 1 会被第一个测试进程占掉。
-    match crate::process::ensure_init_process() {
-        Ok(init) => {
-            let p = init.lock();
-            println!(
-                "[init] PID {} ready: ppid={}, exe={}, reaper of orphans",
-                p.pid,
-                p.ppid,
-                &*p.exe_path.lock()
-            );
-        }
-        Err(e) => println!("[init] WARNING: cannot create init: {:?}", e),
-    }
-
     // Run all test suites automatically
     println!("==================================================");
     println!("Starting automatic test suite execution...");
     println!("==================================================");
     
-    println!("Filesystem loaded successfully.");
-    
-    // The root filesystem is mounted by axfs during runtime initialization.
-    // It uses the read-only ext4_view adapter in `myfs.rs`.
-    println!("Filesystem ready (ext4 read-only via ext4_view).");
+    println!("Waiting for ext4 test disk...");
+    for _ in 0..200 {
+        if crate::myfs::get_axfs_ng().is_some() {
+            break;
+        }
+        axtask::yield_now();
+    }
+
+    if crate::myfs::get_axfs_ng().is_some() {
+        println!("ext4 test disk is ready.");
+    } else {
+        println!("ext4 test disk is unavailable. Looking for tests in the root filesystem.");
+    }
 
     // Run all test suites
     crate::test_runner::run_all_tests();
-
-    // 阶段 4：所有测试跑完后做最后一次回收，确认进程表里只剩 init。
-    // 阶段 5：再加一次"游离线程"清理 —— 线程正常会自回收，这里兜住那些
-    // leader 已被父进程回收、自己又晚一步退出的线程。
-    let (reaped, left) = {
-        let mut pm = crate::process::process_manager().lock();
-        let n = pm.reap_zombie_children_of(crate::process::INIT_PID)
-            + pm.reap_orphan_zombies()
-            + pm.reap_zombie_threads();
-        (n, pm.count())
-    };
-    println!(
-        "[reaper] final sweep: reaped {} zombie(s); {} pcb(s) left in table (init included)",
-        reaped, left
-    );
     
     println!("==================================================");
     println!("All test suites completed!");

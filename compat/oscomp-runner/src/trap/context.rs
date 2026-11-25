@@ -9,73 +9,34 @@ pub struct TrapContext {
     pub kernel_satp: usize,
     pub kernel_sp: usize,
     pub trap_handler: usize,
-    /// Kernel thread pointer saved on user entry. User code (glibc TLS)
-    /// may clobber tp, so the trampoline must restore the kernel tp
-    /// before entering Rust trap handling.
-    pub kernel_tp: usize,
-    /// Kernel global pointer / per-CPU base. ArceOS percpu uses gp on
-    /// RISC-V, while user code has its own gp.
     pub kernel_gp: usize,
 }
 
-impl TrapContext {
-    /// A zero-filled trap context.
-    ///
-    /// Used as the per-task cache before the first trap fills it from the
-    /// user-space trap-context page. All fields are integers / bitfields, so
-    /// an all-zero value is a valid value (it is never executed directly).
-    pub fn zeroed() -> Self {
-        // SAFETY: `TrapContext` is `#[repr(C)]` and made up exclusively of
-        // integer and integer-wrapper fields, for which all-zero is valid.
-        unsafe { core::mem::zeroed() }
-    }
+const _: () = assert!(core::mem::offset_of!(TrapContext, kernel_gp) == 37 * 8);
 
+impl TrapContext {
     pub fn set_sp(&mut self, sp: usize) {
         self.x[2] = sp;
     }
     pub fn app_init_context(
         entry: usize,
         sp: usize,
-        kernel_satp: usize,
+        kernel_page_table_root: usize,
         kernel_sp: usize,
         trap_handler: usize,
     ) -> Self {
-        // 阶段 8 修正：用户陷阱上下文的 sstatus 必须是"准备 sret 到 U-mode"
-        // 的形状，不能直接抄内核当前的 sstatus：
-        //
-        //  * SPP = User   —— sret 之后回到用户态；
-        //  * SPIE = 1     —— sret 用 SPIE 恢复 U-mode 的中断使能，必须为 1；
-        //  * SIE = 0      —— 关键：`__restore` 会在 sret 之前 `csrw sstatus`，
-        //    若 SIE=1，trampoline 里就开着中断，定时器可以插进来并把
-        //    trampoline 自己的现场当成用户现场保存（见 trap.S 的说明）。
-        //
-        // FS/XS/SUM 等位沿用内核当前值（浮点/向量寄存器可见性与 S-mode 访问
-        // 用户页的能力），只是把上面三位掰成用户态该有的样子。为了不改动
-        // 内核本身的中断开关，构造完立刻把 SIE 恢复回去。
-        let kernel_sie = sstatus::read().sie();
-        unsafe {
-            sstatus::set_spp(SPP::User);
-            sstatus::set_spie();
-            sstatus::clear_sie();
-        }
         let sstatus = sstatus::read();
-        if kernel_sie {
-            unsafe { sstatus::set_sie() };
-        }
-        // `kernel_satp` is passed as the physical root address, but the
-        // hardware CSR expects the Sv39 mode bits and the PPN. Without this
-        // conversion the first trap switches to Bare mode and jumps to an
-        // unmapped kernel address.
-        let kernel_satp = (8usize << 60) | (kernel_satp >> 12);
-
+        // Set CPU privilege to User after trapping back (SPP = User)
+        // In riscv 0.12, set_spp is a module-level unsafe function
+        unsafe { sstatus::set_spp(SPP::User); }
+        let sstatus = sstatus::read();
         let mut cx = Self {
             x: [0; 32],
             sstatus,
             sepc: entry,
-            kernel_satp,
+            kernel_satp: (8usize << 60) | (kernel_page_table_root >> 12),
             kernel_sp,
             trap_handler,
-            kernel_tp: 0,
             kernel_gp: 0,
         };
         cx.set_sp(sp);

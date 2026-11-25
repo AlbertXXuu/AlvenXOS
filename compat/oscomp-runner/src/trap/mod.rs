@@ -9,8 +9,8 @@ use crate::syscall::syscall_dispatch;
 use crate::task::{
     check_signals_of_current, check_fatal_signals, current_add_signal,
     deliver_signal,
-    current_trap_cx, current_trap_cx_user_va, current_user_token,
-    exit_current_and_run_next_by_signal, suspend_current_and_run_next,
+    current_trap_cx, current_trap_cx_user_va, current_user_token, write_current_trap_cx,
+    exit_current_and_run_next, suspend_current_and_run_next,
     SIGSEGV, SIGILL, SIGFPE, SIGBUS,
 };
 use crate::timer::{check_timer, set_next_trigger};
@@ -21,14 +21,7 @@ global_asm!(include_str!("trap.S"));
 
 /// Map trampoline code into the kernel page table at the TRAMPOLINE address.
 ///
-/// The trap.S code (__alltraps, __restore) is linked at a kernel virtual
-/// address but MUST also be accessible at TRAMPOLINE (0x3FFFFFFFFFF000)
-/// so that `stvec = TRAMPOLINE` works when the CPU traps from user mode.
-///
-/// copy_mappings_from() copies the kernel's L2 index 511 PTE to user page
-/// tables, but the trampoline code at VPN[1]=511 is NOT mapped even in the
-/// kernel page table (kernel lives at VPN[1]=0x1FE-0x1FF). So we must
-/// explicitly add a page table entry for TRAMPOLINE.
+/// This alias keeps the restore code at the same address across the page-table switch.
 pub fn map_trampoline() {
     unsafe extern "C" {
         fn __alltraps();
@@ -42,10 +35,7 @@ pub fn map_trampoline() {
         trampoline_page, trampoline_pa, TRAMPOLINE,
     );
 
-    // Map the trampoline code's physical page at TRAMPOLINE in the kernel
-    // address space. TRAMPOLINE (0x3FFFFFFFFFF000) is outside the normal
-    // Sv39 address space range (top bit must be 1 for kernel), so we use
-    // map_linear_override which skips the range check.
+    // The alias is outside the kernel's high-half mappings.
     let kernel_aspace = axmm::kernel_aspace();
     let mut kas = kernel_aspace.lock();
     unsafe {
@@ -66,9 +56,7 @@ pub fn map_trampoline() {
 
 /// Map trampoline code into a user address space at the TRAMPOLINE address.
 ///
-/// TRAMPOLINE (0x3FFFFFFFFFF000) is outside the user address space range
-/// [0, 0x4000000000). We use map_linear_override which bypasses the range
-/// check and directly maps into the page table.
+/// The processor runs the trampoline in supervisor mode with this page table active.
 pub fn map_trampoline_to_user(aspace: &mut axmm::AddrSpace) {
     unsafe extern "C" {
         fn __alltraps();
@@ -90,10 +78,7 @@ pub fn map_trampoline_to_user(aspace: &mut axmm::AddrSpace) {
             memory_addr::VirtAddr::from_usize(TRAMPOLINE),
             memory_addr::PhysAddr::from_usize(trampoline_pa),
             4096,
-            // Trap entry and __restore run in S-mode, so this page must
-            // NOT have the U bit; S-mode cannot execute a U=1 page.
-            axhal::paging::MappingFlags::READ
-                | axhal::paging::MappingFlags::EXECUTE
+            axhal::paging::MappingFlags::READ | axhal::paging::MappingFlags::EXECUTE,
         );
         if result.is_ok() {
             axlog::info!("Trampoline mapped at TRAMPOLINE in user page table");
@@ -110,12 +95,10 @@ pub fn init() {
 
 fn set_kernel_trap_entry() {
     unsafe extern "C" {
-        unsafe fn __alltraps();
         unsafe fn __alltraps_k();
     }
-    let __alltraps_k_va = __alltraps_k as usize - __alltraps as usize + TRAMPOLINE;
     unsafe {
-        core::arch::asm!("csrw stvec, {}", in(reg) __alltraps_k_va);
+        core::arch::asm!("csrw stvec, {}", in(reg) __alltraps_k as usize);
         sscratch::write(trap_from_kernel as usize);
     }
 }
@@ -164,29 +147,7 @@ pub fn trap_handler() -> ! {
     let is_interrupt = (scause_val >> 63) & 1 == 1;
     let code = scause_val & !(1usize << 63);
 
-    // 阶段 0：观测每一次 trap 的来源（pid/scause/stval/sepc）。
-    {
-        let sepc_val: usize;
-        unsafe { core::arch::asm!("csrr {}, sepc", out(reg) sepc_val); }
-        match crate::task::try_current_pid() {
-            Some(pid) => crate::trace_log!(
-                "trap: pid{} scause={:#x} stval={:#x} sepc={:#x}",
-                pid,
-                scause_val,
-                stval_val,
-                sepc_val
-            ),
-            None => crate::trace_log!(
-                "trap: <kernel task> scause={:#x} stval={:#x} sepc={:#x}",
-                scause_val,
-                stval_val,
-                sepc_val
-            ),
-        }
-    }
-
     if !is_interrupt {
-        let mut writeback_needed = false;
         match code {
             EXC_USER_ECALL => {
                 let mut cx = current_trap_cx();
@@ -202,106 +163,39 @@ pub fn trap_handler() -> ! {
 
                 let result = syscall_dispatch(sys_num, args);
 
-                if is_sigreturn {
-                    // For sigreturn, do_sigreturn_syscall() wrote the restored
-                    // trap context directly to the user page, so re-read it.
-                    cx = current_trap_cx();
-                } else {
-                    // Keep the existing cx (with sepc already += 4) and just
-                    // set the return value. Do NOT call current_trap_cx()
-                    // again, as that would re-read from user space and
-                    // overwrite the sepc += 4 we did above!
+                // Sigreturn restores the context directly in the process's page.
+                if !is_sigreturn {
                     cx.x[10] = result as usize;
-                }
-                writeback_needed = true;
-            }
-            EXC_STORE_FAULT | EXC_STORE_PAGE_FAULT => {
-                // 阶段 8: a store into a page that fork() shared copy-on-write
-                // is not a real fault. Resolve it by giving this process its
-                // own copy; `sepc` is left untouched so the store is retried.
-                if crate::task::handle_cow_write_fault(stval_val) {
-                    crate::trace_log!(
-                        "cow: pid{} write {:#x} resolved by a private copy",
-                        crate::task::current_pid(),
-                        stval_val
-                    );
-                } else if crate::task::handle_user_page_fault(
-                    stval_val,
-                    axhal::paging::MappingFlags::WRITE,
-                ) {
-                    // Lazily populated page (anonymous mmap / brk heap) or a
-                    // page that only needs its mapping installed: retry the
-                    // store.
-                    crate::trace_log!(
-                        "fault: pid{} write {:#x} resolved on demand",
-                        crate::task::current_pid(),
-                        stval_val
-                    );
-                } else {
-                    let cx_dbg = current_trap_cx();
-                    axlog::warn!(
-                        "Page fault: code={}, addr={:#x}, pc={:#x}, sp={:#x} ra={:#x} a0={:#x}",
-                        code, stval_val, cx_dbg.sepc, cx_dbg.x[2], cx_dbg.x[1], cx_dbg.x[10],
-                    );
-                    current_add_signal(SIGSEGV);
+                    write_current_trap_cx(&cx);
                 }
             }
-            EXC_INST_FETCH_FAULT | EXC_INST_PAGE_FAULT
+            EXC_STORE_FAULT | EXC_STORE_PAGE_FAULT
+            | EXC_INST_FETCH_FAULT | EXC_INST_PAGE_FAULT
             | EXC_LOAD_FAULT | EXC_LOAD_PAGE_FAULT => {
-                let access = if code == EXC_INST_FETCH_FAULT || code == EXC_INST_PAGE_FAULT {
-                    axhal::paging::MappingFlags::EXECUTE
-                } else {
-                    axhal::paging::MappingFlags::READ
-                };
-                if crate::task::handle_user_page_fault(stval_val, access) {
-                    // Same as above: the mapping is installed now, so returning
-                    // to user mode retries the faulting access.
-                    crate::trace_log!(
-                        "fault: pid{} access {:#x} resolved on demand",
-                        crate::task::current_pid(),
-                        stval_val
-                    );
-                } else {
-                    let cx_dbg = current_trap_cx();
-                    axlog::warn!(
-                        "Page fault: code={}, addr={:#x}, pc={:#x}, sp={:#x} ra={:#x} a0={:#x}",
-                        code, stval_val, cx_dbg.sepc, cx_dbg.x[2], cx_dbg.x[1], cx_dbg.x[10],
-                    );
-                    current_add_signal(SIGSEGV);
-                }
+                axlog::warn!(
+                    "Page fault: code={}, addr={:#x}, pc={:#x}",
+                    code, stval_val, current_trap_cx().sepc,
+                );
+                current_add_signal(SIGSEGV);
             }
             EXC_ILLEGAL_INST => {
                 axlog::warn!("Illegal instruction at pc={:#x}", current_trap_cx().sepc);
                 current_add_signal(SIGILL);
             }
             EXC_BREAKPOINT => {
-                current_trap_cx().sepc += 4;
-                writeback_needed = true;
+                let mut cx = current_trap_cx();
+                cx.sepc += 4;
+                write_current_trap_cx(&cx);
             }
             _ => {
                 panic!("Unsupported exception: code={}, stval={:#x}!", code, stval_val);
             }
         }
-
-        // Write modified trap context back to user space.
-        // __restore reads from the user's trap context page, so modifications
-        // to the current task's cached trap context (sepc += 4, x[10] = result,
-        // etc.) must be written back or they will be lost, causing infinite
-        // ecall loops.
-        if writeback_needed {
-            crate::task::write_current_trap_cx();
-        }
     } else {
         match code {
             IRQ_S_TIMER => {
-                // Re-arm the timer first so the tick keeps coming even if the
-                // handling below blocks.
                 set_next_trigger();
-                // Expire `axtask` timers (wakes tasks sleeping in
-                // `nanosleep`) and advance the scheduler's tick. Interrupts are
-                // disabled here, as required.
-                check_timer();
-                // Give the woken tasks a chance to run.
+                check_timer(true);
                 suspend_current_and_run_next();
             }
             IRQ_S_EXTERNAL => {
@@ -313,31 +207,17 @@ pub fn trap_handler() -> ! {
         }
     }
 
-    // 阶段 5：`exit_group()` 已经判了整个线程组死刑：组内每个线程都必须退出
-    // 用户态（Linux 用一个内部 SIGKILL 达到同样效果）。线程可能正在用户态运行，
-    // 只有回到 trap handler 才有机会检查；因此这里在返回用户态之前截住它。
-    if let Some(exit_code) = crate::task::pending_group_exit_code() {
-        axlog::warn!(
-            "[kernel] tid {} exits: thread group {} was killed by exit_group",
-            crate::task::current_pid(),
-            crate::task::current_tgid()
-        );
-        crate::task::exit_current_and_run_next(exit_code);
-    }
-
     // Check for fatal signals (default action = terminate, no handler)
-    if let Some((signum, _exit_code)) = check_fatal_signals() {
+    if let Some((signum, exit_code)) = check_fatal_signals() {
         axlog::warn!("[kernel] Fatal signal {} for pid {}", signum, crate::task::current_pid());
-        // Records `exit_signal` on the PCB so the parent's `wait4()` reports
-        // `WIFSIGNALED(status)` / `WTERMSIG(status) == signum`.
-        exit_current_and_run_next_by_signal(signum);
+        exit_current_and_run_next(exit_code);
     }
 
     // Try to deliver any pending signals with user handlers
     {
         let mut cx = current_trap_cx();
         if deliver_signal(&mut cx) {
-            crate::task::write_current_trap_cx();
+            write_current_trap_cx(&cx);
         }
     }
 
@@ -355,23 +235,15 @@ pub fn trap_return() -> ! {
     disable_supervisor_interrupt();
     set_user_trap_entry();
 
-    // Save the current kernel stack pointer into this task's trap context,
-    // then flush the context to the user's trap context page.
     let current_sp: usize;
-    let current_tp: usize;
-    let current_gp: usize;
-    unsafe {
-        asm!("mv {}, sp", out(reg) current_sp);
-        asm!("mv {}, tp", out(reg) current_tp);
-        asm!("mv {}, gp", out(reg) current_gp);
-    }
+    let kernel_gp: usize;
+    unsafe { asm!("mv {}, sp", "mv {}, gp", out(reg) current_sp, out(reg) kernel_gp); }
     {
-        let cx = crate::task::current_trap_cx();
+        let mut cx = current_trap_cx();
         cx.kernel_sp = current_sp;
-        cx.kernel_tp = current_tp;
-        cx.kernel_gp = current_gp;
+        cx.kernel_gp = kernel_gp;
+        write_current_trap_cx(&cx);
     }
-    crate::task::write_current_trap_cx();
 
     let trap_cx_user_va = current_trap_cx_user_va();
     let user_satp = current_user_token();
@@ -394,7 +266,7 @@ pub fn trap_return() -> ! {
 
 /// Handle traps from kernel mode.
 #[unsafe(no_mangle)]
-pub fn trap_from_kernel(_trap_cx: &TrapContext) {
+pub fn trap_from_kernel() {
     let scause_val: usize;
     unsafe { core::arch::asm!("csrr {}, scause", out(reg) scause_val); }
     let stval_val = stval::read();
@@ -404,23 +276,11 @@ pub fn trap_from_kernel(_trap_cx: &TrapContext) {
     if is_interrupt {
         match code {
             IRQ_S_EXTERNAL => { crate::board::irq_handler(); }
-            IRQ_S_TIMER => {
-                set_next_trigger();
-                // Kernel-mode tick: when every user task is blocked in
-                // `sleep()`, the CPU sits in the idle task, so this is the
-                // only place that can expire the sleep timers. Without it the
-                // machine hangs forever waiting for an event that never fires.
-                check_timer();
-            }
+            IRQ_S_TIMER => { set_next_trigger(); check_timer(false); }
             _ => { panic!("Unsupported IRQ from kernel: code={}", code); }
         }
     } else {
-        let sepc_val: usize;
-        unsafe { core::arch::asm!("csrr {}, sepc", out(reg) sepc_val); }
-        panic!(
-            "Unsupported exception from kernel: code={}, stval={:#x}, sepc={:#x}!",
-            code, stval_val, sepc_val
-        );
+        panic!("Unsupported exception from kernel: code={}, stval={:#x}!", code, stval_val);
     }
 }
 

@@ -1,5 +1,3 @@
-use alloc::collections::BTreeSet;
-use alloc::vec::Vec;
 use core::fmt;
 
 use axerrno::{AxError, AxResult, ax_err};
@@ -11,8 +9,7 @@ use memory_addr::{
 };
 use memory_set::{MemoryArea, MemorySet};
 
-use crate::backend::{Backend, alloc_frame, dealloc_frame};
-use crate::cow;
+use crate::backend::Backend;
 use crate::mapping_err_to_ax_err;
 
 /// The virtual memory address space.
@@ -20,15 +17,6 @@ pub struct AddrSpace {
     va_range: VirtAddrRange,
     areas: MemorySet<Backend>,
     pt: PageTable,
-    /// 阶段 8: pages that are currently shared copy-on-write with another
-    /// address space (4K-aligned virtual addresses).
-    ///
-    /// A page listed here is mapped **read-only** in this page table even
-    /// though its [`MemoryArea`] says it is writable; the first store takes a
-    /// page fault and [`AddrSpace::handle_cow_fault`] makes a private copy. The
-    /// set is what tells a "temporarily write-protected by fork" page apart
-    /// from a page an `mprotect(PROT_READ)` really made read-only.
-    cow_pages: BTreeSet<usize>,
 }
 
 impl AddrSpace {
@@ -57,11 +45,6 @@ impl AddrSpace {
         self.pt.root_paddr()
     }
 
-    /// Queries the mapping of `vaddr` (physical address, flags, page size).
-    pub fn query(&self, vaddr: VirtAddr) -> AxResult<(PhysAddr, MappingFlags, axhal::paging::PageSize)> {
-        self.pt.query(vaddr).map_err(|_| AxError::BadAddress)
-    }
-
     /// Checks if the address space contains the given address range.
     pub fn contains_range(&self, start: VirtAddr, size: usize) -> bool {
         self.va_range
@@ -74,7 +57,6 @@ impl AddrSpace {
             va_range: VirtAddrRange::from_start_size(base, size),
             areas: MemorySet::new(),
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
-            cow_pages: BTreeSet::new(),
         })
     }
 
@@ -92,6 +74,47 @@ impl AddrSpace {
         self.pt
             .cursor()
             .copy_from(&other.pt, other.base(), other.size());
+        Ok(())
+    }
+
+    /// 将父进程的私有页复制到新建的子进程地址空间。
+    /// 子进程沿用相同的虚拟地址和权限，但拥有独立的物理页。
+    pub fn copy_private_pages_from(&mut self, parent: &AddrSpace) -> AxResult {
+        for area in parent.areas.iter() {
+            // 只复制由分配器管理的私有区域。跳板页已由调用者映射。
+            let Backend::Alloc { populate } = *area.backend() else {
+                continue;
+            };
+
+            self.map_alloc(area.start(), area.size(), area.flags(), populate)?;
+
+            for addr in PageIter4K::new(area.start(), area.end()).unwrap() {
+                let (parent_frame, _, _) = match parent.pt.query(addr) {
+                    Ok(mapping) => mapping,
+                    // 父进程尚未分配的按需页，在子进程里也保持按需分配。
+                    Err(_) if !populate => continue,
+                    Err(_) => return Err(AxError::BadAddress),
+                };
+
+                if !populate
+                    && !area.backend().handle_page_fault(addr, area.flags(), &mut self.pt)
+                {
+                    return Err(AxError::NoMemory);
+                }
+
+                let (child_frame, _, _) = self.pt.query(addr).map_err(|_| AxError::BadAddress)?;
+
+                // 通过内核映射复制，这样也能初始化用户态的只读页。
+                // 两个物理页分别属于父进程和子进程，互不重叠。
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        phys_to_virt(parent_frame).as_ptr(),
+                        phys_to_virt(child_frame).as_mut_ptr(),
+                        PAGE_SIZE_4K,
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -241,290 +264,6 @@ impl AddrSpace {
         Ok(())
     }
 
-    /// 阶段 8: makes `self` a copy-on-write copy of `parent` in `[start, end)`.
-    ///
-    /// No user data is copied. For every page of `parent` that is mapped in
-    /// that range this:
-    ///
-    /// 1. creates the child's [`MemoryArea`] with the parent's *logical*
-    ///    permissions (so a later COW break restores them),
-    /// 2. maps the very same physical frame into the child, read-only,
-    /// 3. write-protects the parent's page table entry as well,
-    /// 4. records the page in `cow_pages` of both address spaces and bumps the
-    ///    frame's reference count (see [`crate::cow`]).
-    ///
-    /// Pages that are not present in the parent are simply left unmapped in the
-    /// child, so holes stay holes. A page the child already maps (overlapping
-    /// ranges, e.g. a program whose heap overlaps the interpreter area) is
-    /// skipped, never shared twice.
-    ///
-    /// The parent must be locked by the caller: this writes to its page table
-    /// *and* to its `cow_pages` set.
-    pub fn fork_cow_range(
-        &mut self,
-        parent: &mut AddrSpace,
-        start: VirtAddr,
-        end: VirtAddr,
-    ) -> AxResult<()> {
-        if end <= start {
-            return Ok(());
-        }
-
-        // Snapshot of what is going to be shared: (vaddr, paddr, logical flags).
-        // The parent's page table must not be borrowed while the child's areas
-        // and entries are created.
-        let mut shared: Vec<(VirtAddr, PhysAddr, MappingFlags)> = Vec::new();
-        // Ranges the parent has mapped but not touched yet (lazily populated
-        // anonymous mappings / heap). They have no frame to share, so the child
-        // only inherits the *descriptor* and fills its own pages on demand.
-        let mut gaps: Vec<(VirtAddr, usize, MappingFlags)> = Vec::new();
-        let start = start.align_down_4k();
-        let end = end.align_up_4k();
-        // Walk the parent's *areas* instead of the whole address range page by
-        // page: the `mmap()` arena of a dynamically linked program sits far
-        // above its heap, and the free space in between must not cost anything
-        // here.
-        let areas: Vec<(VirtAddr, VirtAddr, MappingFlags)> = parent
-            .areas
-            .iter()
-            .filter_map(|area| {
-                let a_start = area.va_range().start;
-                let a_end = area.va_range().end;
-                if a_end <= start || a_start >= end {
-                    return None;
-                }
-                Some((
-                    if a_start < start { start } else { a_start },
-                    if a_end > end { end } else { a_end },
-                    area.flags(),
-                ))
-            })
-            .collect();
-        for (a_start, a_end, flags) in areas {
-            let mut gap: Option<(VirtAddr, usize, MappingFlags)> = None;
-            let mut va = a_start;
-            while va < a_end {
-                if let Ok((paddr, pte_flags, _)) = parent.pt.query(va) {
-                    if let Some(g) = gap.take() {
-                        gaps.push(g);
-                    }
-                    // The permissions of the mapping are what the PTE says -- with
-                    // one exception: a page that an *earlier* fork already shared
-                    // is read-only in the page table while it is still logically
-                    // writable, which is exactly what `cow_pages` records.
-                    let mut logical = pte_flags;
-                    if flags.contains(MappingFlags::WRITE)
-                        && parent.cow_pages.contains(&va.as_usize())
-                    {
-                        logical |= MappingFlags::WRITE;
-                    }
-                    shared.push((va, paddr, logical));
-                } else {
-                    match gap {
-                        Some((gs, gl, _)) => gap = Some((gs, gl + PAGE_SIZE_4K, flags)),
-                        None => gap = Some((va, PAGE_SIZE_4K, flags)),
-                    }
-                }
-                va += PAGE_SIZE_4K;
-            }
-            if let Some(g) = gap.take() {
-                gaps.push(g);
-            }
-        }
-        if shared.is_empty() && gaps.is_empty() {
-            return Ok(());
-        }
-
-        // 0. Lazy (never touched) parts of the parent become lazily populated
-        // areas of the child, so that they fault in a private zero page later.
-        for &(gstart, gsize, gflags) in gaps.iter() {
-            if self.areas.find(gstart).is_some() {
-                continue;
-            }
-            let area = MemoryArea::new(gstart, gsize, gflags, Backend::new_alloc(false));
-            self.areas
-                .map(area, &mut self.pt, false)
-                .map_err(mapping_err_to_ax_err)?;
-        }
-        if shared.is_empty() {
-            return Ok(());
-        }
-        // Never share a page twice: a page the child already maps (the caller's
-        // ranges may overlap, e.g. a heap that reaches into the interpreter
-        // area) keeps the mapping it got from the earlier range.
-        shared.retain(|&(va, _, _)| self.pt.query(va).is_err());
-        if shared.is_empty() {
-            return Ok(());
-        }
-
-        // 1. Area descriptors for the child.
-        for &(va, _, logical) in shared.iter() {
-            if self.areas.find(va).is_some() {
-                continue;
-            }
-            let area = MemoryArea::new(va, PAGE_SIZE_4K, logical, Backend::new_alloc(false));
-            self.areas
-                .map(area, &mut self.pt, false)
-                .map_err(mapping_err_to_ax_err)?;
-        }
-
-        // 2. Point the child's entries at the parent's frames, read-only.
-        {
-            let mut child_cursor = self.pt.cursor();
-            for &(va, paddr, logical) in shared.iter() {
-                let private_flags = logical - MappingFlags::WRITE;
-                if let Err(e) = child_cursor.remap(va, paddr, private_flags) {
-                    error!("fork_cow_range: remap {:#x} failed: {:?}", va.as_usize(), e);
-                    return ax_err!(BadState, "failed to share a COW page");
-                }
-            }
-        }
-
-        // 3. Write-protect the parent and account the shared frames.
-        {
-            let mut parent_cursor = parent.pt.cursor();
-            for &(va, paddr, logical) in shared.iter() {
-                if logical.contains(MappingFlags::WRITE) {
-                    let private_flags = logical - MappingFlags::WRITE;
-                    if let Err(e) = parent_cursor.protect(va, private_flags) {
-                        error!(
-                            "fork_cow_range: write-protect {:#x} failed: {:?}",
-                            va.as_usize(),
-                            e
-                        );
-                        return ax_err!(BadState, "failed to write-protect a COW page");
-                    }
-                }
-                cow::share_frame(paddr);
-            }
-        }
-
-        // 4. Remember the pages that may fault on a later store.
-        for &(va, _, logical) in shared.iter() {
-            if logical.contains(MappingFlags::WRITE) {
-                self.cow_pages.insert(va.as_usize());
-                parent.cow_pages.insert(va.as_usize());
-            }
-        }
-        Ok(())
-    }
-
-    /// 阶段 8: handles a store fault on a copy-on-write page.
-    ///
-    /// Returns `true` when `vaddr` was a pending COW page and now has a private,
-    /// writable copy -- the faulting instruction can simply be retried. Returns
-    /// `false` for an ordinary page fault, which the caller has to treat as a
-    /// real fault (SIGSEGV).
-    ///
-    /// Only writes get here, and only pages listed in `cow_pages`: a page that
-    /// an `mprotect(PROT_READ)` really made read-only is *not* in the set and
-    /// therefore still faults through to `SIGSEGV`. The check-and-copy is not
-    /// per-page locked; that is safe on a single hart, where the trap handler
-    /// runs with interrupts disabled (the runner boots with `-smp 1`).
-    pub fn handle_cow_fault(&mut self, vaddr: VirtAddr) -> bool {
-        if !self.va_range.contains(vaddr) {
-            return false;
-        }
-        let va = vaddr.align_down_4k();
-        if !self.cow_pages.contains(&va.as_usize()) {
-            return false;
-        }
-        self.break_cow(va)
-    }
-
-    /// Gives this address space a private writable copy of the COW page `va`.
-    fn break_cow(&mut self, va: VirtAddr) -> bool {
-        let (paddr, _, page_size) = match self.pt.query(va) {
-            Ok(mapped) => mapped,
-            Err(_) => return false,
-        };
-        // User mappings are always 4K here; a huge page would need a different
-        // copy granularity, so refuse instead of corrupting its neighbours.
-        if page_size.is_huge() {
-            return false;
-        }
-        let Some(area) = self.areas.find(va) else {
-            return false;
-        };
-        let flags = area.flags();
-
-        let Some(frame) = alloc_frame(true) else {
-            warn!("cow: out of memory while copying {:#x}", va.as_usize());
-            return false;
-        };
-        // SAFETY: both addresses are valid, distinct 4K frames owned by this
-        // kernel, and the destination was just allocated for this copy.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                phys_to_virt(paddr).as_ptr(),
-                phys_to_virt(frame).as_mut_ptr(),
-                PAGE_SIZE_4K,
-            );
-        }
-
-        if let Err(e) = self.pt.cursor().remap(va, frame, flags) {
-            error!("cow: remap {:#x} failed: {:?}", va.as_usize(), e);
-            dealloc_frame(frame);
-            return false;
-        }
-
-        self.cow_pages.remove(&va.as_usize());
-        // Drop our reference to the shared frame: it is released only when the
-        // last address space mapping it lets go as well.
-        dealloc_frame(paddr);
-        debug!(
-            "cow: {:#x} copied from {:#x} to {:#x}",
-            va.as_usize(),
-            paddr.as_usize(),
-            frame.as_usize()
-        );
-        true
-    }
-
-    /// 阶段 8: breaks COW for every page of `[start, start + size)`.
-    ///
-    /// Used by kernel writes and `mprotect()`: the kernel writes user memory
-    /// through the direct map, which ignores the read-only bit of the user PTE,
-    /// so it has to opt into the copy first.
-    ///
-    /// Returns `false` if a page could not be copied (out of memory); the caller
-    /// then has to fail the operation instead of touching a frame that is still
-    /// shared with another address space.
-    fn break_cow_range(&mut self, start: VirtAddr, size: usize) -> bool {
-        if self.cow_pages.is_empty() {
-            return true;
-        }
-        let mut ok = true;
-        let mut va = start.align_down_4k();
-        let end = (start + size).align_up_4k();
-        while va < end {
-            if self.cow_pages.contains(&va.as_usize()) && !self.break_cow(va) {
-                ok = false;
-            }
-            va += PAGE_SIZE_4K;
-        }
-        ok
-    }
-
-    /// 阶段 8: forgets the COW bookkeeping of `[start, start + size)`.
-    ///
-    /// Called when the range is unmapped: the frame references themselves are
-    /// dropped by the mapping backend (`dealloc_frame` -> `cow::put_frame`); the
-    /// only thing left to do here is to not keep stale virtual addresses in the
-    /// set, which could otherwise "resurrect" a COW state for a later mapping of
-    /// the same address.
-    fn forget_cow_range(&mut self, start: VirtAddr, size: usize) {
-        if self.cow_pages.is_empty() {
-            return;
-        }
-        let mut va = start.align_down_4k();
-        let end = (start + size).align_up_4k();
-        while va < end {
-            self.cow_pages.remove(&va.as_usize());
-            va += PAGE_SIZE_4K;
-        }
-    }
-
     /// Removes mappings within the specified virtual address range.
     ///
     /// Returns an error if the address range is out of the address space or not
@@ -540,7 +279,6 @@ impl AddrSpace {
         self.areas
             .unmap(start, size, &mut self.pt)
             .map_err(mapping_err_to_ax_err)?;
-        self.forget_cow_range(start, size);
         Ok(())
     }
 
@@ -596,15 +334,7 @@ impl AddrSpace {
     ///
     /// * `start_vaddr` - The start virtual address to write.
     /// * `buf` - The buffer to write to the address space.
-    /// 阶段 8: takes `&mut self` because a write to a copy-on-write page has to
-    /// replace the mapping with a private copy first ([`Self::break_cow_range`]).
-    /// The copy itself is done through the kernel direct map, which bypasses the
-    /// user PTE permissions and would otherwise write into the frame shared with
-    /// the forking parent as well.
-    pub fn write(&mut self, start: VirtAddr, buf: &[u8]) -> AxResult {
-        if !self.break_cow_range(start, buf.len()) {
-            return ax_err!(NoMemory, "cannot break COW for a kernel write");
-        }
+    pub fn write(&self, start: VirtAddr, buf: &[u8]) -> AxResult {
         self.process_area_data(start, buf.len(), |dst, offset, write_size| unsafe {
             core::ptr::copy_nonoverlapping(buf.as_ptr().add(offset), dst.as_mut_ptr(), write_size);
         })
@@ -622,44 +352,17 @@ impl AddrSpace {
             return ax_err!(InvalidInput, "address not aligned");
         }
 
-        // 阶段 8: a COW page must not simply be re-protected -- if the new flags
-        // allow writes, the frame would become writable in the forking process
-        // too, and if they forbid them the page would stay in `cow_pages` while
-        // a later COW break would hand back a *writable* copy again. Give this
-        // address space a private copy first (read-only or not), then apply the
-        // requested protection to that copy.
-        if !self.break_cow_range(start, size) && flags.contains(MappingFlags::WRITE) {
-            // The copy failed: never make a still-shared frame writable.
-            return ax_err!(NoMemory, "cannot break COW for mprotect");
-        }
-
         // TODO
-        // Update the *area descriptors* as well as the page table: the
-        // on-demand fault path decides from `MemoryArea::flags()` whether a
-        // lazily mapped (not yet present) page may be handed out, so a
-        // `mprotect()` that only rewrote existing PTEs would leave the pages of
-        // a lazily reserved region permanently unusable (e.g. the guard page
-        // `pthread_create()` maps with `PROT_NONE` and then `mprotect()`s to
-        // `PROT_READ | PROT_WRITE` for the thread stack).
-        self.areas
-            .protect(
-                start,
-                size,
-                |old_flags| {
-                    // Keep the bits `mprotect()` does not control (notably
-                    // `USER`) unless the caller asked for them explicitly.
-                    Some(flags | (old_flags & MappingFlags::USER))
-                },
-                &mut self.pt,
-            )
-            .map_err(mapping_err_to_ax_err)?;
+        self.pt
+            .cursor()
+            .protect_region(start, size, flags)
+            .map_err(|_| AxError::BadState)?;
         Ok(())
     }
 
     /// Removes all mappings in the address space.
     pub fn clear(&mut self) {
         self.areas.clear(&mut self.pt).unwrap();
-        self.cow_pages.clear();
     }
 
     /// Checks whether an access to the specified memory region is valid.
@@ -704,15 +407,6 @@ impl AddrSpace {
     pub fn handle_page_fault(&mut self, vaddr: VirtAddr, access_flags: PageFaultFlags) -> bool {
         if !self.va_range.contains(vaddr) {
             return false;
-        }
-        // 阶段 8: a store into a page that fork() shared copy-on-write is not a
-        // real fault -- give this address space its own copy and let the
-        // instruction be retried.
-        if access_flags.contains(MappingFlags::WRITE) {
-            let va = vaddr.align_down_4k();
-            if self.cow_pages.contains(&va.as_usize()) {
-                return self.break_cow(va);
-            }
         }
         if let Some(area) = self.areas.find(vaddr) {
             let orig_flags = area.flags();

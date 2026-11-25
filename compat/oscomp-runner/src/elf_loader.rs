@@ -10,7 +10,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use axmm::AddrSpace;
 use axhal::paging::MappingFlags;
-use axerrno::{AxError, AxResult};
+use axerrno::{AxError, AxResult, LinuxError};
 use memory_addr::{VirtAddr, MemoryAddr, PAGE_SIZE_4K, align_up_4k};
 
 // ============================================================
@@ -22,10 +22,6 @@ const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 
 /// PT_LOAD program header type.
 const PT_LOAD: u32 = 1;
-/// PT_INTERP program header type.
-const PT_INTERP: u32 = 3;
-/// ET_DYN (position independent executable / shared object).
-const ET_DYN: u16 = 3;
 
 /// 64-bit ELF header.
 #[repr(C)]
@@ -172,115 +168,7 @@ fn elf_flags_to_mapping(pflags: u32) -> MappingFlags {
     if flags.is_empty() {
         flags |= MappingFlags::READ;
     }
-    // User mappings must be accessible from U-mode.
-    flags |= MappingFlags::USER;
-    flags
-}
-
-/// Result of mapping one ELF object.
-pub struct LoadedImage {
-    pub entry: VirtAddr,
-    pub heap_base: VirtAddr,
-    pub phdr: VirtAddr,
-    pub phent: u16,
-    pub phnum: u16,
-    pub bias: usize,
-    pub is_dyn: bool,
-    /// PT_INTERP path, if this object requests a dynamic linker.
-    pub interp: Option<alloc::string::String>,
-}
-
-/// Returns the ELF `e_type`.
-pub fn elf_type(data: &[u8]) -> AxResult<u16> {
-    Ok(parse_ehdr(data)?.e_type)
-}
-
-/// Map an ELF object at `bias` without touching the user stack.
-///
-/// `bias` is added to every `p_vaddr`; use 0 for ET_EXEC and a free base for
-/// ET_DYN objects.
-pub fn load_elf_image(
-    data: &[u8],
-    aspace: &mut AddrSpace,
-    bias: usize,
-) -> AxResult<LoadedImage> {
-    let ehdr = parse_ehdr(data)?;
-    let is_dyn = ehdr.e_type == ET_DYN;
-    let mut highest = 0usize;
-    let mut interp = None;
-    let mut phdr_addr: Option<usize> = None;
-
-    for i in 0..ehdr.e_phnum as usize {
-        let off = ehdr.e_phoff as usize + i * ehdr.e_phentsize as usize;
-        let phdr = parse_phdr(data, off)?;
-        match phdr.p_type {
-            PT_INTERP => {
-                let start = phdr.p_offset as usize;
-                let end = start + phdr.p_filesz as usize;
-                if end > data.len() {
-                    return Err(AxError::InvalidInput);
-                }
-                let bytes = &data[start..end];
-                let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                interp = core::str::from_utf8(&bytes[..len])
-                    .ok()
-                    .map(alloc::string::String::from);
-            }
-            PT_LOAD => {
-                let memsz = phdr.p_memsz as usize;
-                let filesz = phdr.p_filesz as usize;
-                if memsz == 0 {
-                    continue;
-                }
-                let file_off = phdr.p_offset as usize;
-                let file_end = file_off + filesz;
-                let e_phoff = ehdr.e_phoff as usize;
-                if e_phoff >= file_off && e_phoff < file_end {
-                    // Program headers are file bytes, not virtual addresses.
-                    phdr_addr = Some(
-                        bias + phdr.p_vaddr as usize + (e_phoff - file_off),
-                    );
-                }
-
-                let vaddr = VirtAddr::from_usize(bias + phdr.p_vaddr as usize);
-                let start = vaddr.align_down_4k();
-                let end = (vaddr + memsz).align_up_4k();
-                let size = end.as_usize() - start.as_usize();
-                aspace.map_alloc(start, size, elf_flags_to_mapping(phdr.p_flags), true)?;
-
-                if filesz > 0 {
-                    let fstart = phdr.p_offset as usize;
-                    let fend = fstart + filesz;
-                    if fend > data.len() {
-                        return Err(AxError::InvalidInput);
-                    }
-                    aspace.write(vaddr, &data[fstart..fend])?;
-                }
-                if memsz > filesz {
-                    let zero = alloc::vec![0u8; PAGE_SIZE_4K];
-                    let mut done = filesz;
-                    while done < memsz {
-                        let n = (memsz - done).min(PAGE_SIZE_4K);
-                        aspace.write(vaddr + done, &zero[..n])?;
-                        done += n;
-                    }
-                }
-                highest = highest.max(vaddr.as_usize() + memsz);
-            }
-            _ => {}
-        }
-    }
-
-    Ok(LoadedImage {
-        entry: VirtAddr::from_usize(bias + ehdr.e_entry as usize),
-        heap_base: VirtAddr::from_usize(align_up_4k(highest)),
-        phdr: VirtAddr::from_usize(phdr_addr.unwrap_or(bias + ehdr.e_phoff as usize)),
-        phent: ehdr.e_phentsize,
-        phnum: ehdr.e_phnum,
-        bias,
-        is_dyn,
-        interp,
-    })
+    flags | MappingFlags::USER
 }
 
 // ============================================================
@@ -404,7 +292,6 @@ pub fn load_elf(
 
     // 4. Map the user stack
     let stack_base = VirtAddr::from_usize(stack_top.as_usize() - stack_size);
-    axlog::warn!("Mapping user stack: {:#x}-{:#x} ({} bytes)", stack_base.as_usize(), stack_top.as_usize(), stack_size);
     match aspace.map_alloc(
         stack_base,
         stack_size,
@@ -423,7 +310,6 @@ pub fn load_elf(
         }
     }
 
-
     // 5. Determine heap base (page-aligned, after all ELF segments)
     let heap_base = VirtAddr::from_usize(align_up_4k(highest_vaddr));
 
@@ -437,6 +323,40 @@ pub fn load_elf(
                  adjusted_heap_base.as_usize());
 
     Ok((entry_point, stack_top, adjusted_heap_base))
+}
+
+/// Write argc, argv, envp, and the terminating auxiliary-vector entry.
+pub(crate) fn setup_initial_stack<S: AsRef<[u8]>>(
+    aspace: &AddrSpace,
+    stack_top: VirtAddr,
+    stack_size: usize,
+    argv: &[S],
+    envp: &[S],
+) -> AxResult<usize> {
+    let too_large = AxError::from(LinuxError::E2BIG);
+    let mut sp = stack_top.as_usize();
+    let stack_base = sp.checked_sub(stack_size).ok_or(too_large)?;
+    let mut words = alloc::vec![argv.len()];
+
+    for strings in [argv, envp] {
+        for string in strings {
+            let bytes = string.as_ref();
+            sp = sp.checked_sub(bytes.len() + 1).filter(|&addr| addr >= stack_base)
+                .ok_or(too_large)?;
+            if !bytes.is_empty() {
+                aspace.write(VirtAddr::from_usize(sp), bytes)?;
+            }
+            aspace.write(VirtAddr::from_usize(sp + bytes.len()), &[0])?;
+            words.push(sp);
+        }
+        words.push(0);
+    }
+    words.extend_from_slice(&[0, 0]); // AT_NULL, followed by its value.
+    let data: Vec<u8> = words.into_iter().flat_map(usize::to_le_bytes).collect();
+    sp = sp.checked_sub(data.len()).map(|addr| addr & !15)
+        .filter(|&addr| addr >= stack_base).ok_or(too_large)?;
+    aspace.write(VirtAddr::from_usize(sp), &data)?;
+    Ok(sp)
 }
 
 /// Read an ELF file from the VFS (ext4 mounted as root) into a Vec<u8>.

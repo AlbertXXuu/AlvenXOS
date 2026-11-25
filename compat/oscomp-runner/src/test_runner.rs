@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use alloc::string::{String, ToString};
 
 const SUITE_NAMES: &[&str] = &[
-    "busybox", "basic", "lua", "libctest",
+    "basic", "busybox", "lua", "libctest",
     "iozone", "unixbench", "iperf", "libcbench",
     "lmbench", "cyclictest", "ltp", "netperf",
 ];
@@ -22,21 +22,9 @@ const BASIC_TESTS: &[&str] = &[
 ];
 
 fn run_elf_test_from_vfs(path: &str, test_name: &str) -> i32 {
-    run_elf_test_from_vfs_args(path, test_name, &[])
-}
-
-fn run_elf_test_from_vfs_args(path: &str, test_name: &str, args: &[&str]) -> i32 {
     axlog::warn!("Attempting to read ELF file: {}", path);
-    let elf_data = match axstd::fs::read(path) {
-        Ok(mut data) => {
-            // The suite-preparation script may replace an ELF with a host
-            // wrapper script and keep the original as `<name>.elfbin`.
-            if data.len() < 4 || &data[..4] != b"\x7fELF" {
-                let backup = alloc::format!("{}.elfbin", path);
-                if let Ok(orig) = axstd::fs::read(&backup) {
-                    data = orig;
-                }
-            }
+    let elf_data = match crate::test_elf_runner::read_file_chunked(path) {
+        Ok(data) => {
             axlog::warn!("Successfully read ELF file: {}, size: {} bytes", path, data.len());
             data
         },
@@ -56,11 +44,9 @@ fn run_elf_test_from_vfs_args(path: &str, test_name: &str, args: &[&str]) -> i32
     axlog::warn!("Preparing to run test: {} ({})", test_name, path);
     println!("  Running {} ({})...", test_name, path);
     
-    let cwd = match path.rfind('/') {
-        Some(0) | None => "/",
-        Some(i) => &path[..i],
-    };
-    let exit_code = crate::test_elf_runner::run_elf_test(&elf_data, test_name, args, cwd);
+    // The original execve test exits 0 even when its execve call returns an error.
+    let required_output = (path == "/glibc/basic/execve").then_some("execve success.");
+    let exit_code = crate::test_elf_runner::run_elf_test(&elf_data, path, test_name, &[], required_output);
     
     if exit_code == 0 {
         axlog::warn!("  [PASS] {} exited with code {}", test_name, exit_code);
@@ -79,17 +65,7 @@ fn run_basic_suite_real() {
         axlog::warn!("Attempting to run test: {} at path: {}", test_name, path);
         println!("Testing {} :", test_name);
         
-        // [non-UTF-8 comment removed]
-        match axstd::fs::metadata(&path) {
-            Ok(metadata) => {
-                axlog::warn!("File {} exists. Size: {} bytes", path, metadata.len());
-                run_elf_test_from_vfs(&path, test_name);
-            },
-            Err(e) => {
-                axlog::error!("File {} does not exist or cannot be accessed: {:?}", path, e);
-                println!("  [ERROR] File {} does not exist or cannot be accessed", path);
-            }
-        }
+        run_elf_test_from_vfs(&path, test_name);
     }
     println!("#### OS COMP TEST GROUP END basic-glibc ####");
 }
@@ -104,7 +80,7 @@ fn run_single_binary_suite(suite_name: &str, binary_name: &str) {
 
 fn run_busybox_suite_real() {
     println!("#### OS COMP TEST GROUP START busybox-glibc ####");
-    run_elf_test_from_vfs_args("/glibc/busybox", "busybox", &["echo", "hello from busybox"]);
+    run_elf_test_from_vfs("/glibc/busybox", "busybox");
     println!("#### OS COMP TEST GROUP END busybox-glibc ####");
 }
 
@@ -122,17 +98,8 @@ fn run_libcbench_suite_real() {
 
 fn run_cyclictest_suite_real() {
     println!("#### OS COMP TEST GROUP START cyclictest-glibc ####");
-    // Same workloads as the image's `cyclictest_testcode.sh`
-    // (`-a -i 1000 -t{1,8} -p99 -D 1s -q`) and a hackbench stress run. The
-    // shell script starts `hackbench -l 100000000` in the background and kills
-    // it with SIGINT; the runner has no job control, so the loop count is
-    // bounded instead and the run terminates by itself.
-    for threads in ["1", "8"] {
-        let args: &[&str] = &["-a", "-i", "1000", "-t", threads, "-p99", "-D", "1s", "-q"];
-        axlog::warn!("cyclictest with -t{}", threads);
-        run_elf_test_from_vfs_args("/glibc/cyclictest", "cyclictest", args);
-    }
-    run_elf_test_from_vfs_args("/glibc/hackbench", "hackbench", &["-l", "1000"]);
+    run_elf_test_from_vfs("/glibc/cyclictest", "cyclictest");
+    run_elf_test_from_vfs("/glibc/cyclictest", "hackbench");
     println!("#### OS COMP TEST GROUP END cyclictest-glibc ####");
 }
 
@@ -191,7 +158,6 @@ pub fn run_all_tests() {
     println!("[test_runner] running ALL suites with real ELF execution from VFS");
 
     for suite_name in SUITE_NAMES {
-
         match *suite_name {
             "basic" => run_basic_suite_real(),
             "busybox" => run_busybox_suite_real(),

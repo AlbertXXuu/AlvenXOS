@@ -13,67 +13,11 @@ use axstd::net::{TcpListener, TcpStream, UdpSocket, SocketAddr, Ipv4Addr, Socket
 use axstd::sync::Mutex;
 use memory_addr::VirtAddr;
 
-use crate::process::{FdKind, MemPipe, ProcessControlBlock, FdTable, O_RDWR};
-
-/// Create a connected AF_UNIX stream socket pair backed by two in-kernel
-/// byte queues.  Each endpoint can both read and write.
-pub fn sys_socketpair(
-    domain: usize,
-    socktype: usize,
-    _protocol: usize,
-    sv_ptr: usize,
-) -> AxResult<isize> {
-    if domain != AF_UNIX || (socktype & 0xf) != SOCK_STREAM {
-        return Err(AxError::Unsupported);
-    }
-    let a_to_b = Arc::new(MemPipe::new());
-    let b_to_a = Arc::new(MemPipe::new());
-
-    // 阶段 7：honour `SOCK_CLOEXEC` / `SOCK_NONBLOCK` on both ends, like
-    // `socketpair(2)`. Both descriptors are ordinary fd-table entries here, so
-    // the bits simply join the access mode.
-    let fd_flags = O_RDWR | (socktype & (SOCK_CLOEXEC | SOCK_NONBLOCK)) as u32;
-
-    let pcb = crate::task::current_pcb();
-    let guard = pcb.lock();
-    let mut table = guard.fd_table.lock();
-    let a = table
-        .alloc_entry(
-            fd_flags,
-            alloc::string::String::from("socketpair:[a]"),
-            FdKind::SocketPair {
-                rx: b_to_a.clone(),
-                tx: a_to_b.clone(),
-            },
-        )
-        .ok_or(AxError::NoMemory)?;
-    let b = table
-        .alloc_entry(
-            fd_flags,
-            alloc::string::String::from("socketpair:[b]"),
-            FdKind::SocketPair {
-                rx: a_to_b,
-                tx: b_to_a,
-            },
-        )
-        .ok_or(AxError::NoMemory)?;
-
-    let mut bytes = [0u8; 8];
-    bytes[0..4].copy_from_slice(&(a as u32).to_le_bytes());
-    bytes[4..8].copy_from_slice(&(b as u32).to_le_bytes());
-    guard
-        .aspace
-        .lock()
-        .write(VirtAddr::from_usize(sv_ptr), &bytes)?;
-    Ok(0)
-}
+use crate::process::{ProcessControlBlock, FdTable};
 
 // ============================================================
 // Socket types
 // ============================================================
-
-/// AF_UNIX constant
-const AF_UNIX: usize = 1;
 
 /// AF_INET constant
 const AF_INET: usize = 2;
@@ -83,16 +27,6 @@ const SOCK_STREAM: usize = 1;
 
 /// SOCK_DGRAM constant
 const SOCK_DGRAM: usize = 2;
-
-/// SOCK_NONBLOCK (== O_NONBLOCK)
-const SOCK_NONBLOCK: usize = 0o4000;
-
-/// SOCK_CLOEXEC (== O_CLOEXEC)
-///
-/// 阶段 7：without this bit `socket()` could not create a close-on-exec socket,
-/// which is how `posix_spawn()`-style code avoids leaking listening sockets into
-/// the next image.
-const SOCK_CLOEXEC: usize = 0o2000000;
 
 /// IPPROTO_TCP constant
 const IPPROTO_TCP: usize = 6;
@@ -112,17 +46,13 @@ pub enum Socket {
 
 impl Socket {
     /// Add this socket to the current process's fd table.
-    ///
-    /// `flags` carries the descriptor flags requested at creation time
-    /// (`SOCK_CLOEXEC` / `SOCK_NONBLOCK`); they are stored with the descriptor so
-    /// that `execve()` can honour `CLOEXEC`.
-    pub fn add_to_fd_table(self, flags: u32) -> AxResult<usize> {
+    pub fn add_to_fd_table(self) -> AxResult<usize> {
         let pcb = crate::task::current_pcb();
         let mut pcb_guard = pcb.lock();
         let mut fd_table = pcb_guard.fd_table.lock();
         let fd = fd_table.alloc_net_fd()
             .ok_or(AxError::WouldBlock)?;
-        fd_table.set_socket(fd, Arc::new(self), flags);
+        fd_table.set_socket(fd, Arc::new(self));
         Ok(fd)
     }
 
@@ -193,7 +123,7 @@ fn write_sockaddr(addr: usize, socket_addr: SocketAddr) -> AxResult {
 
     let pcb = crate::task::current_pcb();
     let pcb_guard = pcb.lock();
-    let mut aspace = pcb_guard.aspace.lock();
+    let aspace = pcb_guard.aspace.lock();
     aspace.write(VirtAddr::from_usize(addr), &buf)
         .map_err(|_| AxError::BadAddress)?;
 
@@ -205,31 +135,24 @@ fn write_sockaddr(addr: usize, socket_addr: SocketAddr) -> AxResult {
 // ============================================================
 
 /// sys_socket: Create a socket for communication.
-///
-/// 阶段 7：`socktype` may carry `SOCK_CLOEXEC` / `SOCK_NONBLOCK` on top of the
-/// socket type. Those bits describe the descriptor, not the protocol, so they
-/// are stripped off before matching and then recorded in the fd table -- a
-/// `SOCK_CLOEXEC` socket is closed by the next successful `execve()`.
 pub fn sys_socket(domain: usize, socktype: usize, protocol: usize) -> AxResult<isize> {
     axlog::debug!("sys_socket <= domain={}, socktype={}, protocol={}", domain, socktype, protocol);
 
     if domain != AF_INET {
         return Err(AxError::InvalidInput);
     }
-    let fd_flags = (socktype & (SOCK_CLOEXEC | SOCK_NONBLOCK)) as u32;
-    let socktype = socktype & !(SOCK_CLOEXEC | SOCK_NONBLOCK);
 
     match (socktype, protocol) {
         (SOCK_STREAM, IPPROTO_TCP) | (SOCK_STREAM, 0) => {
             let listener = TcpListener::bind("0.0.0.0:0")
                 .map_err(|_| AxError::ConnectionRefused)?;
-            Socket::TcpListener(Mutex::new(listener)).add_to_fd_table(fd_flags)
+            Socket::TcpListener(Mutex::new(listener)).add_to_fd_table()
                 .map(|fd| fd as isize)
         }
         (SOCK_DGRAM, IPPROTO_UDP) | (SOCK_DGRAM, 0) => {
             let udp = UdpSocket::bind("0.0.0.0:0")
                 .map_err(|_| AxError::ConnectionRefused)?;
-            Socket::Udp(Mutex::new(udp)).add_to_fd_table(fd_flags)
+            Socket::Udp(Mutex::new(udp)).add_to_fd_table()
                 .map(|fd| fd as isize)
         }
         _ => Err(AxError::InvalidInput),
@@ -260,25 +183,9 @@ pub fn sys_listen(fd: usize, backlog: usize) -> AxResult<isize> {
     }
 }
 
-/// sys_accept: Accept a connection on a socket (== `accept4(..., 0)`).
+/// sys_accept: Accept a connection on a socket.
 pub fn sys_accept(fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> AxResult<isize> {
-    sys_accept4(fd, addr_ptr, addrlen_ptr, 0)
-}
-
-/// sys_accept4: Accept a connection and set the new descriptor's flags at the
-/// same time.
-///
-/// 阶段 7：`flags` may contain `SOCK_CLOEXEC` / `SOCK_NONBLOCK`, which apply to
-/// the **new** descriptor (the listening socket is untouched). This is how a
-/// server keeps accepted connections from leaking into a child that is about to
-/// `execve()`, without a separate `fcntl(F_SETFD)`.
-pub fn sys_accept4(
-    fd: usize,
-    addr_ptr: usize,
-    addrlen_ptr: usize,
-    flags: usize,
-) -> AxResult<isize> {
-    axlog::debug!("sys_accept <= fd={}, addr_ptr={:#x}, addrlen_ptr={:#x}, flags={:#x}", fd, addr_ptr, addrlen_ptr, flags);
+    axlog::debug!("sys_accept <= fd={}, addr_ptr={:#x}, addrlen_ptr={:#x}", fd, addr_ptr, addrlen_ptr);
 
     let socket = Socket::from_fd(fd)?;
     let listener = match &*socket {
@@ -295,14 +202,13 @@ pub fn sys_accept4(
         if addrlen_ptr != 0 {
             let pcb = crate::task::current_pcb();
             let pcb_guard = pcb.lock();
-            let mut aspace = pcb_guard.aspace.lock();
+            let aspace = pcb_guard.aspace.lock();
             let len = 16u32;
             let _ = aspace.write(VirtAddr::from_usize(addrlen_ptr), &len.to_ne_bytes());
         }
     }
 
-    let fd_flags = (flags & (SOCK_CLOEXEC | SOCK_NONBLOCK)) as u32;
-    Socket::TcpStream(Mutex::new(tcp_stream)).add_to_fd_table(fd_flags)
+    Socket::TcpStream(Mutex::new(tcp_stream)).add_to_fd_table()
         .map(|fd| fd as isize)
 }
 
@@ -323,9 +229,7 @@ pub fn sys_connect(fd: usize, addr_ptr: usize, addrlen: usize) -> AxResult<isize
             let pcb = crate::task::current_pcb();
             let mut pcb_guard = pcb.lock();
             let mut fd_table = pcb_guard.fd_table.lock();
-            // 阶段 7：the descriptor number stays the same, so keep its flags
-            // (`CLOEXEC` must not be lost just because the socket was upgraded).
-            fd_table.replace_socket(fd, Arc::new(Socket::TcpStream(Mutex::new(stream))));
+            fd_table.set_socket(fd, Arc::new(Socket::TcpStream(Mutex::new(stream))));
             Ok(0)
         }
         Socket::TcpStream(s) => {
@@ -431,22 +335,17 @@ pub fn sys_recvfrom(
 
     // Write received data to user space
     let pcb = crate::task::current_pcb();
-    {
-        let pcb_guard = pcb.lock();
-        let mut aspace = pcb_guard.aspace.lock();
-        aspace.write(VirtAddr::from_usize(buf_ptr), &recv_buf[..n])
-            .map_err(|_| AxError::BadAddress)?;
-    }
+    let pcb_guard = pcb.lock();
+    let aspace = pcb_guard.aspace.lock();
+    aspace.write(VirtAddr::from_usize(buf_ptr), &recv_buf[..n])
+        .map_err(|_| AxError::BadAddress)?;
 
-    // Write peer address if requested. `write_sockaddr` takes the PCB lock
-    // itself, so the guards above must already be gone here.
+    // Write peer address if requested
     if addr_ptr != 0 {
         if let Some(addr) = peer_addr {
             write_sockaddr(addr_ptr, addr)?;
             if addrlen_ptr != 0 {
                 let len = 16u32;
-                let pcb_guard = pcb.lock();
-                let mut aspace = pcb_guard.aspace.lock();
                 let _ = aspace.write(VirtAddr::from_usize(addrlen_ptr), &len.to_ne_bytes());
             }
         }
@@ -491,7 +390,7 @@ pub fn sys_getsockname(fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> AxResu
         if addrlen_ptr != 0 {
             let pcb = crate::task::current_pcb();
             let pcb_guard = pcb.lock();
-            let mut aspace = pcb_guard.aspace.lock();
+            let aspace = pcb_guard.aspace.lock();
             let len = 16u32;
             let _ = aspace.write(VirtAddr::from_usize(addrlen_ptr), &len.to_ne_bytes());
         }
@@ -518,7 +417,7 @@ pub fn sys_getpeername(fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> AxResu
         if addrlen_ptr != 0 {
             let pcb = crate::task::current_pcb();
             let pcb_guard = pcb.lock();
-            let mut aspace = pcb_guard.aspace.lock();
+            let aspace = pcb_guard.aspace.lock();
             let len = 16u32;
             let _ = aspace.write(VirtAddr::from_usize(addrlen_ptr), &len.to_ne_bytes());
         }

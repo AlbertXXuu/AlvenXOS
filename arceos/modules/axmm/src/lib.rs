@@ -8,11 +8,9 @@ extern crate alloc;
 
 mod aspace;
 mod backend;
-mod cow;
 
 pub use self::aspace::AddrSpace;
 pub use self::backend::Backend;
-pub use self::cow::ref_count as frame_ref_count;
 
 use axerrno::{AxError, AxResult};
 use axhal::mem::{MemRegionFlags, phys_to_virt};

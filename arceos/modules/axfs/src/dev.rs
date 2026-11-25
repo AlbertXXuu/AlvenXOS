@@ -20,6 +20,11 @@ impl Disk {
         }
     }
 
+    /// Recover the underlying block device, discarding this disk's cursor.
+    pub fn into_block_device(self) -> AxBlockDevice {
+        self.dev
+    }
+
     /// Get the size of the disk.
     pub fn size(&self) -> u64 {
         self.dev.num_blocks() * BLOCK_SIZE as u64
@@ -34,29 +39,6 @@ impl Disk {
     pub fn set_position(&mut self, pos: u64) {
         self.block_id = pos / BLOCK_SIZE as u64;
         self.offset = pos as usize % BLOCK_SIZE;
-    }
-
-    /// Read bytes starting at `pos` into `buf`.
-    ///
-    /// Unlike [`read_one`](Self::read_one), this issues a single multi-block
-    /// request when `pos` is block-aligned. Filesystems such as ext4 read
-    /// 4 KiB blocks through this 512-byte block API; batching the sectors
-    /// avoids one virtio request per 512 bytes.
-    pub fn read_at(&mut self, pos: u64, buf: &mut [u8]) -> DevResult<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-
-        let block_size = BLOCK_SIZE as u64;
-        if pos % block_size == 0 && buf.len() >= BLOCK_SIZE {
-            let blocks = buf.len() / BLOCK_SIZE;
-            let len = blocks * BLOCK_SIZE;
-            self.dev.read_block(pos / block_size, &mut buf[..len])?;
-            return Ok(len);
-        }
-
-        self.set_position(pos);
-        self.read_one(buf)
     }
 
     /// Read within one block, returns the number of bytes read.

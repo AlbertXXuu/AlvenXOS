@@ -10,11 +10,7 @@
     .globl __restore
     .globl __alltraps_k
     .globl __restore_k
-    // The trampoline page is mapped at TRAMPOLINE and stvec points at it,
-    // so __alltraps must be exactly at the beginning of a 4 KiB page.
-    // With only .align 2 it landed at offset 0xde8, making stvec execute
-    // unrelated instructions at the page start.
-    .align 12
+    .balign 4096
 __alltraps:
     csrrw sp, sscratch, sp
     # now sp->*TrapContext in user space, sscratch->user stack
@@ -22,9 +18,7 @@ __alltraps:
     sd x1, 1*8(sp)
     # skip sp(x2), we will save it later
     sd x3, 3*8(sp)
-    # Save the user tp (x4); glibc uses tp for TLS. Kernel per-CPU
-    # state uses gp, which is restored separately below.
-    sd x4, 4*8(sp)
+    # skip tp(x4), application does not use it
     # save x5~x31
     .set n, 5
     .rept 27
@@ -39,14 +33,12 @@ __alltraps:
     # read user stack from sscratch and save it in TrapContext
     csrr t2, sscratch
     sd t2, 2*8(sp)
-    # Restore the kernel thread pointer and (critically) the kernel gp /
-    # per-CPU base before running Rust trap code. User glibc owns gp.
-    ld tp, 37*8(sp)
-    ld gp, 38*8(sp)
     # load kernel_satp into t0
     ld t0, 34*8(sp)
     # load trap_handler into t1
     ld t1, 36*8(sp)
+    # Restore the kernel's per-CPU base before running Rust code.
+    ld gp, 37*8(sp)
     # move to kernel_sp
     ld sp, 35*8(sp)
     # switch to kernel space
@@ -66,23 +58,12 @@ __restore:
     # restore sstatus/sepc
     ld t0, 32*8(sp)
     ld t1, 33*8(sp)
-    # 阶段 8 修正：写 sstatus 之前先把 SIE 清零、把 SPIE 置 1。
-    #
-    # sret 会用 SPIE 恢复 U-mode 下的中断使能，所以 U-mode 仍然是开中断的；
-    # 但如果直接 `csrw sstatus`（此时 sstatus.SIE 可能为 1），从这一刻到 sret
-    # 之间我们就**带着中断**在 trampoline 里跑：定时器一旦在这几个指令里到达，
-    # CPU 会跳到 __alltraps，而这时 sscratch 已经指向 TrapContext、sp 也被
-    # 改成了 TrapContext（mv sp, a0）—— 于是 trampoline 自己的现场被当成
-    # "用户态现场"保存下来（用户寄存器，尤其是 sp，全被覆盖），返回用户态后
-    # 立刻 SIGSEGV（曾经表现为 basic/brk、basic/unlink 随机崩在 ld.so 里）。
-    andi t0, t0, -3
-    ori t0, t0, 0x20
+    andi t0, t0, -3   # Clear sstatus.SIE until sret.
     csrw sstatus, t0
     csrw sepc, t1
     # restore general purpose registers except x0/sp/tp
     ld x1, 1*8(sp)
     ld x3, 3*8(sp)
-    ld x4, 4*8(sp)
     .set n, 5
     .rept 27
         LOAD_GP %n

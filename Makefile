@@ -15,14 +15,12 @@ SUPPORTED_ARCHES := riscv64 loongarch64
 SUPPORTED_SUITES := basic busybox lua libctest iozone unixbench iperf libcbench lmbench cyclictest ltp netperf
 
 # Image download configuration
-IMG_URL = https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/
+IMG_URL = https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615
 
-ifeq ($(arch), riscv64)
-	IMG := sdcard-rv.img
-else ifeq ($(arch), loongarch64)
-	IMG := sdcard-la.img
-else
+ifneq ($(arch),riscv64)
+ifneq ($(arch),loongarch64)
 	$(error Unsupported architecture: $(arch))
+endif
 endif
 
 .DEFAULT_GOAL := all
@@ -31,13 +29,13 @@ all: kernel-rv kernel-la
 
 kernel-rv:
 	@$(MAKE) build-kernel arch=riscv64 output=kernel-rv AXLOG_LEVEL=debug
-	@python3 $(ROOT)/patch_elf.py $(ROOT)/kernel-rv
+	@python3 -B "$(ROOT)/patch_elf.py" "$(ROOT)/kernel-rv"
 
 kernel-la:
 	@$(MAKE) build-kernel arch=loongarch64 output=kernel-la-orig.elf
-	@python3 $(ROOT)/patch_elf_la.py $(ROOT)/kernel-la-orig.elf $(ROOT)/kernel-la-patched.elf
-	@python3 $(ROOT)/combine_la.py $(ROOT)/kernel-la-patched.elf $(ROOT)/kernel-la
-	@rm -f $(ROOT)/kernel-la-orig.elf $(ROOT)/kernel-la-patched.elf
+	@python3 -B "$(ROOT)/patch_elf_la.py" "$(ROOT)/kernel-la-orig.elf" "$(ROOT)/kernel-la-patched.elf"
+	@python3 -B "$(ROOT)/combine_la.py" "$(ROOT)/kernel-la-patched.elf" "$(ROOT)/kernel-la"
+	@rm -f "$(ROOT)/kernel-la-orig.elf" "$(ROOT)/kernel-la-patched.elf"
 
 build-kernel:
 	@if [ -z "$(output)" ]; then echo "missing output=<path>"; exit 1; fi
@@ -65,17 +63,17 @@ build-suites-la:
 
 # Download and prepare disk images
 download-img-rv:
-	@if [ ! -f $(ROOT)/$(IMG) ]; then \
-		echo "Downloading $(IMG)..."; \
-		wget $(IMG_URL)/$(IMG).xz -O $(ROOT)/$(IMG).xz; \
-		xz -d $(ROOT)/$(IMG).xz; \
+	@if [ ! -f "$(ROOT)/sdcard-rv.img" ]; then \
+		echo "Downloading sdcard-rv.img..."; \
+		wget "$(IMG_URL)/sdcard-rv.img.xz" -O "$(ROOT)/sdcard-rv.img.xz" && \
+		xz -d "$(ROOT)/sdcard-rv.img.xz"; \
 	fi
 
 download-img-la:
-	@if [ ! -f $(ROOT)/sdcard-la.img ]; then \
+	@if [ ! -f "$(ROOT)/sdcard-la.img" ]; then \
 		echo "Downloading sdcard-la.img..."; \
-		wget $(IMG_URL)/sdcard-la.img.xz -O $(ROOT)/sdcard-la.img.xz; \
-		xz -d $(ROOT)/sdcard-la.img.xz; \
+		wget "$(IMG_URL)/sdcard-la.img.xz" -O "$(ROOT)/sdcard-la.img.xz" && \
+		xz -d "$(ROOT)/sdcard-la.img.xz"; \
 	fi
 
 disk-rv: download-img-rv
@@ -132,7 +130,7 @@ run-rv: kernel-rv download-img-rv
 
 DOCKER_IMAGE ?= zhouzhouyi/os-contest:20260104
 kernel-rv-patched: kernel-rv
-	@python3 $(ROOT)/patch_elf.py $(ROOT)/kernel-rv $(ROOT)/kernel-rv-patched
+	@python3 -B "$(ROOT)/patch_elf.py" "$(ROOT)/kernel-rv" "$(ROOT)/kernel-rv-patched"
 
 docker-run-rv: kernel-rv-patched download-img-rv
 	@echo "Starting RISC-V QEMU in Docker..."

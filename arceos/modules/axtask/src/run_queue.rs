@@ -544,10 +544,6 @@ impl AxRunQueue {
             return;
         }
 
-        // Invoke the task switch hook (if registered) right before the actual
-        // context switch, so it can observe `from -> to`.
-        crate::notify_task_switch(&**prev_task.as_task_ref(), &**next_task);
-
         // Claim the task as running, we do this before switching to it
         // such that any running task will have this set.
         #[cfg(feature = "smp")]

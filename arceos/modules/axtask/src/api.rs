@@ -1,7 +1,6 @@
 //! Task APIs for multi-task configuration.
 
 use alloc::{string::String, sync::Arc};
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use kernel_guard::NoPreemptIrqSave;
 
@@ -26,36 +25,6 @@ pub type AxTaskRef = Arc<AxTask>;
 
 /// The wrapper type for [`cpumask::CpuMask`] with SMP configuration.
 pub type AxCpuMask = cpumask::CpuMask<{ axconfig::plat::MAX_CPU_NUM }>;
-
-/// Type of the task switch hook (callback).
-///
-/// The hook receives the task being switched **out** (`prev`) and the task
-/// being switched **in** (`next`). It is invoked right before the actual
-/// context switch, with IRQs disabled.
-pub type TaskSwitchHook = fn(prev: &TaskInner, next: &TaskInner);
-
-/// The globally registered task switch hook, `0` means "not registered".
-static TASK_SWITCH_HOOK: AtomicUsize = AtomicUsize::new(0);
-
-/// Registers (or clears, by passing `None`) the global task switch hook.
-///
-/// This is only meant for debugging/observability code, e.g. printing
-/// `from_pid -> to_pid` on every context switch.
-#[doc(cfg(feature = "multitask"))]
-pub fn set_task_switch_hook(hook: Option<TaskSwitchHook>) {
-    TASK_SWITCH_HOOK.store(hook.map_or(0, |f| f as usize), Ordering::Release);
-}
-
-/// Invokes the registered task switch hook, if any.
-pub(crate) fn notify_task_switch(prev: &TaskInner, next: &TaskInner) {
-    let addr = TASK_SWITCH_HOOK.load(Ordering::Acquire);
-    if addr != 0 {
-        // SAFETY: only a valid `TaskSwitchHook` (a thin function pointer) can
-        // be stored into `TASK_SWITCH_HOOK` by `set_task_switch_hook()`.
-        let hook: TaskSwitchHook = unsafe { core::mem::transmute(addr) };
-        hook(prev, next);
-    }
-}
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "sched-rr")] {

@@ -7,8 +7,6 @@ use memory_set::MappingBackend;
 mod alloc;
 mod linear;
 
-pub(crate) use alloc::{alloc_frame, dealloc_frame};
-
 /// A unified enum type for different memory mapping backends.
 ///
 /// Currently, two backends are implemented:
