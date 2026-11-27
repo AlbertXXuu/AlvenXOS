@@ -14,7 +14,7 @@ use lazyinit::LazyInit;
 use axstd::sync::Mutex;
 use core::sync::atomic::{AtomicU64, AtomicUsize};
 
-use crate::epoll::Epoll;
+use crate::epoll::{Epoll, EPOLLET, EPOLLONESHOT};
 use crate::memfs;
 use crate::net::SocketPoll;
 use crate::process::{
@@ -1959,8 +1959,12 @@ const EPOLL_EVENT_SIZE: usize = 16;
 const EPOLL_CTL_ADD: i32 = 1;
 const EPOLL_CTL_DEL: i32 = 2;
 const EPOLL_CTL_MOD: i32 = 3;
-const EPOLL_SOCKET_EVENTS: u32 =
-    SocketPoll::READ | SocketPoll::WRITE | SocketPoll::ERROR | SocketPoll::HANG_UP;
+const EPOLL_SUPPORTED_EVENTS: u32 = SocketPoll::READ
+    | SocketPoll::WRITE
+    | SocketPoll::ERROR
+    | SocketPoll::HANG_UP
+    | EPOLLET
+    | EPOLLONESHOT;
 
 fn epoll_from_table(table: &FdTable, fd: usize) -> AxResult<Arc<Epoll>> {
     match table.get(fd).map(|entry| &entry.kind) {
@@ -2061,7 +2065,7 @@ fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event_ptr: usize) -> AxResult<isiz
     }
     let events = u32::from_le_bytes(event[..4].try_into().unwrap());
     let data = u64::from_le_bytes(event[8..].try_into().unwrap());
-    if events & !EPOLL_SOCKET_EVENTS != 0 {
+    if events & !EPOLL_SUPPORTED_EVENTS != 0 {
         return Err(AxError::OperationNotSupported);
     }
     if op == EPOLL_CTL_ADD {
@@ -2094,30 +2098,26 @@ fn sys_epoll_pwait(
     let timeout = (timeout_ms >= 0).then(|| core::time::Duration::from_millis(timeout_ms as u64));
     let started = axhal::time::monotonic_time();
     let pcb = current_pcb();
-    let epoll = {
+    let (epoll, aspace) = {
         let guard = pcb.lock();
         let epoll = epoll_from_table(&guard.fd_table.lock(), epfd as usize)?;
-        check_epoll_span(&guard.aspace.lock(), events_ptr, event_bytes)?;
-        epoll
+        let aspace = Arc::clone(&guard.aspace);
+        check_epoll_span(&aspace.lock(), events_ptr, event_bytes)?;
+        (epoll, aspace)
     };
 
     loop {
-        let ready = epoll.collect_ready(maxevents)?;
-        if !ready.is_empty() {
-            let guard = pcb.lock();
-            let mut aspace = guard.aspace.lock();
-            for (index, event) in ready.iter().enumerate() {
-                let ptr = events_ptr + index * EPOLL_EVENT_SIZE;
-                let mut raw = [0; EPOLL_EVENT_SIZE];
-                raw[..4].copy_from_slice(&event.events.to_le_bytes());
-                raw[8..].copy_from_slice(&event.data.to_le_bytes());
-                let copied = prepare_epoll_event(&mut aspace, ptr, MappingFlags::WRITE)
-                    .and_then(|address| aspace.write(address, &raw).map_err(|_| AxError::BadAddress));
-                if let Err(error) = copied {
-                    return if index == 0 { Err(error) } else { Ok(index as isize) };
-                }
-            }
-            return Ok(ready.len() as isize);
+        let delivered = epoll.deliver_ready(maxevents, |index, event| {
+            let ptr = events_ptr + index * EPOLL_EVENT_SIZE;
+            let mut raw = [0; EPOLL_EVENT_SIZE];
+            raw[..4].copy_from_slice(&event.events.to_le_bytes());
+            raw[8..].copy_from_slice(&event.data.to_le_bytes());
+            let mut aspace = aspace.lock();
+            let address = prepare_epoll_event(&mut aspace, ptr, MappingFlags::WRITE)?;
+            aspace.write(address, &raw).map_err(|_| AxError::BadAddress)
+        })?;
+        if delivered != 0 {
+            return Ok(delivered as isize);
         }
 
         let elapsed = axhal::time::monotonic_time().saturating_sub(started);

@@ -1,4 +1,5 @@
-use alloc::{collections::{BTreeMap, VecDeque}, vec::Vec};
+use alloc::{collections::{BTreeMap, VecDeque}, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use axerrno::{AxError, AxResult};
 use axsync::Mutex;
@@ -12,10 +13,17 @@ use super::{LISTEN_QUEUE_SIZE, SOCKET_SET, SocketSetWrapper};
 const MAX_LISTEN_SOCKETS: usize = 128;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct ListenKey {
     port: u16,
     generation: u64,
+    read_epoch: Arc<AtomicU64>,
+}
+
+impl ListenKey {
+    pub(super) fn read_epoch(&self) -> u64 {
+        self.read_epoch.load(Ordering::Acquire)
+    }
 }
 
 struct ListenEntry {
@@ -23,6 +31,7 @@ struct ListenEntry {
     endpoint: IpListenEndpoint,
     passive: Option<SocketHandle>,
     pending: VecDeque<SocketHandle>,
+    readable: bool,
 }
 
 impl ListenEntry {
@@ -50,6 +59,7 @@ impl ListenEntry {
                 }
             }
         });
+        self.update_readable(sockets);
     }
 
     fn replenish(&mut self, sockets: &mut SocketSet<'_>, count: &mut usize) -> AxResult {
@@ -79,7 +89,15 @@ impl ListenEntry {
         })
     }
 
-    fn matches(&self, key: ListenKey) -> bool {
+    fn update_readable(&mut self, sockets: &SocketSet<'_>) {
+        let readable = self.ready(sockets).is_some();
+        if self.readable && !readable {
+            self.key.read_epoch.fetch_add(1, Ordering::Release);
+        }
+        self.readable = readable;
+    }
+
+    fn matches(&self, key: &ListenKey) -> bool {
         self.key.generation == key.generation
     }
 }
@@ -164,13 +182,15 @@ impl ListenTable {
         let key = ListenKey {
             port: endpoint.port,
             generation: state.next_generation,
+            read_epoch: Arc::new(AtomicU64::new(0)),
         };
         let next_generation = state.next_generation.checked_add(1).ok_or(AxError::BadState)?;
         let mut entry = ListenEntry {
-            key,
+            key: key.clone(),
             endpoint,
             passive: None,
             pending: VecDeque::new(),
+            readable: false,
         };
         entry.replenish(&mut sockets, &mut state.socket_count)?;
         state.entries.insert(key.port, entry);
@@ -181,7 +201,7 @@ impl ListenTable {
     pub fn unlisten(&self, key: ListenKey) {
         let mut sockets = SOCKET_SET.0.lock();
         let mut state = self.0.lock();
-        if !state.entries.get(&key.port).is_some_and(|entry| entry.matches(key)) {
+        if !state.entries.get(&key.port).is_some_and(|entry| entry.matches(&key)) {
             return;
         }
         if let Some(entry) = state.entries.remove(&key.port) {
@@ -192,7 +212,7 @@ impl ListenTable {
         }
     }
 
-    pub fn can_accept(&self, key: ListenKey) -> AxResult<bool> {
+    pub fn can_accept(&self, key: &ListenKey) -> AxResult<bool> {
         let sockets = SOCKET_SET.0.lock();
         let state = self.0.lock();
         let entry = state.entries.get(&key.port)
@@ -201,7 +221,10 @@ impl ListenTable {
         Ok(entry.ready(&sockets).is_some())
     }
 
-    pub fn accept(&self, key: ListenKey) -> AxResult<(SocketHandle, (IpEndpoint, IpEndpoint))> {
+    pub fn accept(
+        &self,
+        key: &ListenKey,
+    ) -> AxResult<(SocketHandle, (IpEndpoint, IpEndpoint))> {
         let mut sockets = SOCKET_SET.0.lock();
         let mut state = self.0.lock();
         let ListenState { entries, socket_count, .. } = &mut *state;
@@ -212,6 +235,7 @@ impl ListenTable {
         let (index, local, peer) = entry.ready(&sockets).ok_or(AxError::WouldBlock)?;
         let handle = entry.pending.remove(index).ok_or(AxError::BadState)?;
         *socket_count -= 1;
+        entry.update_readable(&sockets);
         if let Err(error) = entry.replenish(&mut sockets, socket_count) {
             warn!("TCP listener on {} could not replenish: {:?}", key.port, error);
         }

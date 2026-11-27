@@ -192,6 +192,27 @@ impl Socket {
         })
     }
 
+    /// Pair readiness with the epochs that were current during the sample.
+    /// `None` leaves the caller's edge history intact when the sample is unstable.
+    pub(crate) fn epoll_sample(&self, requested: u32) -> AxResult<Option<(u32, [u64; 3])>> {
+        for _ in 0..3 {
+            let before = self.readiness_epochs();
+            let readiness = self.poll();
+            let after = self.readiness_epochs();
+            if before == after {
+                return Ok(Some((readiness?.events(requested), after)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn readiness_epochs(&self) -> [u64; 3] {
+        match self {
+            Self::Tcp(socket) => api::ax_tcp_readiness_epochs(socket),
+            Self::Udp(socket) => api::ax_udp_readiness_epochs(socket),
+        }
+    }
+
     fn local_addr(&self) -> AxResult<SocketAddr> {
         let result = match self {
             Self::Tcp(socket) => api::ax_tcp_socket_addr(socket),

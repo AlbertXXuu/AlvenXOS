@@ -1,6 +1,6 @@
 use alloc::collections::BTreeSet;
 use core::net::SocketAddr;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use axerrno::{AxError, AxResult, ax_err, ax_err_type};
 use axhal::time::monotonic_time_nanos;
@@ -65,6 +65,9 @@ pub struct TcpSocket {
     local_addr: Mutex<IpEndpoint>,
     peer_addr: Mutex<IpEndpoint>,
     nonblock: AtomicBool,
+    read_epoch: AtomicU64,
+    write_epoch: AtomicU64,
+    connect_epoch: AtomicU64,
     connect_attempt: Mutex<ConnectAttempt>,
 }
 
@@ -79,6 +82,9 @@ impl TcpSocket {
             local_addr: Mutex::new(UNSPECIFIED_ENDPOINT),
             peer_addr: Mutex::new(UNSPECIFIED_ENDPOINT),
             nonblock: AtomicBool::new(false),
+            read_epoch: AtomicU64::new(0),
+            write_epoch: AtomicU64::new(0),
+            connect_epoch: AtomicU64::new(0),
             connect_attempt: Mutex::new(ConnectAttempt::IDLE),
         }
     }
@@ -97,6 +103,9 @@ impl TcpSocket {
             local_addr: Mutex::new(local_addr),
             peer_addr: Mutex::new(peer_addr),
             nonblock: AtomicBool::new(false),
+            read_epoch: AtomicU64::new(0),
+            write_epoch: AtomicU64::new(0),
+            connect_epoch: AtomicU64::new(0),
             connect_attempt: Mutex::new(ConnectAttempt::IDLE),
         }
     }
@@ -253,9 +262,9 @@ impl TcpSocket {
             return ax_err!(InvalidInput, "socket accept() failed: not listen");
         }
 
-        let key = (*self.listener.lock()).ok_or(AxError::InvalidInput)?;
+        let key = self.listener.lock().clone().ok_or(AxError::InvalidInput)?;
         self.block_on(|| {
-            let (handle, (local_addr, peer_addr)) = LISTEN_TABLE.accept(key)?;
+            let (handle, (local_addr, peer_addr)) = LISTEN_TABLE.accept(&key)?;
             debug!("TCP socket accepted a new connection {}", peer_addr);
             Ok(TcpSocket::new_connected(handle, local_addr, peer_addr))
         })
@@ -321,6 +330,10 @@ impl TcpSocket {
                     let len = socket
                         .recv_slice(buf)
                         .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
+                    if len != 0 && socket.may_recv() && !socket.can_recv() {
+                        // EOF is still readable. Only rearm on losing data readiness.
+                        self.read_epoch.fetch_add(1, Ordering::Release);
+                    }
                     Ok(len)
                 } else {
                     // no more data
@@ -357,13 +370,29 @@ impl TcpSocket {
                     let len = socket
                         .send_slice(buf)
                         .map_err(|_| ax_err_type!(BadState, "socket send() failed"))?;
+                    if socket.may_send() && !socket.can_send() {
+                        self.write_epoch.fetch_add(1, Ordering::Release);
+                    }
                     Ok(len)
                 } else {
-                    // tx buffer is full
+                    self.write_epoch.fetch_add(1, Ordering::Release);
                     Err(AxError::WouldBlock)
                 }
             })
         })
+    }
+
+    /// Versions of read drain, write backpressure, and active connection start.
+    pub fn readiness_epochs(&self) -> [u64; 3] {
+        let read_epoch = match self.listener.lock().as_ref() {
+            Some(key) => key.read_epoch(),
+            None => self.read_epoch.load(Ordering::Acquire),
+        };
+        [
+            read_epoch,
+            self.write_epoch.load(Ordering::Acquire),
+            self.connect_epoch.load(Ordering::Acquire),
+        ]
     }
 
     /// Whether the socket is readable or writable.
@@ -582,7 +611,9 @@ impl TcpSocket {
                 deadline_nanos: monotonic_time_nanos().saturating_add(ACTIVE_CONNECT_TIMEOUT_NANOS),
                 ..ConnectAttempt::IDLE
             };
-            // Clear the terminal fact together with publication of the new attempt.
+            // Publish the epoch and state while holding the attempt lock so a
+            // readiness observer cannot pair the old terminal result with this epoch.
+            self.connect_epoch.fetch_add(1, Ordering::Release);
             self.set_state(target);
         } else {
             self.set_state(expected);
@@ -676,9 +707,9 @@ impl TcpSocket {
     }
 
     fn poll_listener(&self) -> AxResult<PollState> {
-        let key = (*self.listener.lock()).ok_or(AxError::InvalidInput)?;
+        let key = self.listener.lock().clone().ok_or(AxError::InvalidInput)?;
         Ok(PollState {
-            readable: LISTEN_TABLE.can_accept(key)?,
+            readable: LISTEN_TABLE.can_accept(&key)?,
             writable: false,
         })
     }

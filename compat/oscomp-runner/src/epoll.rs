@@ -1,4 +1,4 @@
-//! Bounded level-triggered readiness for network sockets.
+//! Bounded level-triggered and edge-triggered readiness for network sockets.
 
 extern crate alloc;
 
@@ -12,6 +12,17 @@ use crate::net::{self, Socket, SocketPoll};
 
 const MAX_REGISTRATIONS: usize = crate::process::MAX_FD;
 const EPOLLERR: u32 = SocketPoll::ERROR;
+pub(crate) const EPOLLONESHOT: u32 = 1 << 30;
+pub(crate) const EPOLLET: u32 = 1 << 31;
+const TRIGGER_FLAGS: u32 = EPOLLET | EPOLLONESHOT;
+
+#[derive(Default, Clone)]
+struct DeliveryState {
+    level: u32,
+    epochs: Option<[u64; 3]>,
+    pending: u32,
+    disabled: bool,
+}
 
 #[derive(Clone)]
 struct Registration {
@@ -22,11 +33,59 @@ struct Registration {
     /// Insertion order survives modifications and deletion of other entries.
     id: u64,
     revision: u64,
+    delivery: DeliveryState,
 }
 
 impl Registration {
     fn matches(&self, fd: usize, socket: &Arc<Socket>) -> bool {
         self.fd == fd && self.socket.as_ptr() == Arc::as_ptr(socket)
+    }
+
+    fn observe(&mut self, sample: &ReadySample) {
+        let delivery = &mut self.delivery;
+        // Socket readiness can fall while an edge is queued. A later rise
+        // will queue a new edge rather than revive the old one.
+        delivery.pending &= sample.events;
+        if self.events & EPOLLET != 0 {
+            let mut edges = sample.events & !delivery.level;
+            if let Some(epochs) = sample.epochs {
+                if let Some(previous) = delivery.epochs.replace(epochs) {
+                    let [read, write, connection] = epochs;
+                    let [previous_read, previous_write, previous_connection] = previous;
+                    if connection != previous_connection {
+                        // A new TCP connection can have the same apparent readiness.
+                        edges |= sample.events;
+                    } else {
+                        if read != previous_read {
+                            edges |= sample.events & SocketPoll::READ;
+                        }
+                        if write != previous_write {
+                            edges |= sample.events & SocketPoll::WRITE;
+                        }
+                    }
+                }
+            }
+            delivery.pending |= edges;
+        } else if self.events & EPOLLONESHOT != 0 {
+            delivery.pending |= sample.events;
+        }
+        delivery.level = sample.events;
+    }
+
+    fn ready_events(&self) -> u32 {
+        if self.events & TRIGGER_FLAGS != 0 && self.delivery.pending == 0 {
+            0
+        } else {
+            // The trigger decides when to report; the current state supplies the mask.
+            self.delivery.level
+        }
+    }
+
+    fn finish_delivery(&mut self, events: u32) {
+        self.delivery.pending &= !events;
+        if self.events & EPOLLONESHOT != 0 {
+            self.delivery.disabled = true;
+        }
     }
 }
 
@@ -39,7 +98,8 @@ pub(crate) struct ReadyEvent {
 struct ReadySample {
     id: u64,
     revision: u64,
-    event: ReadyEvent,
+    events: u32,
+    epochs: Option<[u64; 3]>,
 }
 
 struct Registrations {
@@ -65,6 +125,8 @@ impl Registrations {
 }
 
 pub struct Epoll {
+    // Serialize observation and delivery without holding the registry during sampling.
+    scan: Mutex<()>,
     registrations: Mutex<Registrations>,
 }
 
@@ -77,6 +139,7 @@ impl fmt::Debug for Epoll {
 impl Epoll {
     pub(crate) fn new() -> Self {
         Self {
+            scan: Mutex::new(()),
             registrations: Mutex::new(Registrations {
                 entries: Vec::new(),
                 serial: 0,
@@ -109,6 +172,7 @@ impl Epoll {
             data,
             id,
             revision: id,
+            delivery: DeliveryState::default(),
         });
         Ok(())
     }
@@ -127,6 +191,7 @@ impl Epoll {
         entry.events = events;
         entry.data = data;
         entry.revision = revision;
+        entry.delivery = DeliveryState::default();
         Ok(())
     }
 
@@ -137,57 +202,91 @@ impl Epoll {
         Ok(())
     }
 
-    pub(crate) fn collect_ready(&self, max: usize) -> AxResult<Vec<ReadyEvent>> {
+    /// Sample readiness, then consume it only after that event reaches userspace.
+    pub(crate) fn deliver_ready(
+        &self,
+        max: usize,
+        mut copy: impl FnMut(usize, &ReadyEvent) -> AxResult<()>,
+    ) -> AxResult<usize> {
         if max == 0 {
             return Err(AxError::InvalidInput);
         }
-        let snapshot = {
-            let mut registrations = self.registrations.lock();
-            registrations.discard_dead_sockets();
-            registrations.entries.clone()
-        };
-        if snapshot.is_empty() {
-            return Ok(Vec::new());
+        if !self.registrations.lock().entries.iter().any(|entry| !entry.delivery.disabled) {
+            return Ok(0);
         }
 
-        // Keep only weak registrations in the snapshot. The short-lived strong
-        // reference protects each socket during its poll, then gets dropped
-        // before the registry is locked again.
+        // NIC polling may progress unrelated sockets and must precede both locks.
         let network_available = net::poll_interfaces().is_ok();
+        // A concurrently closed socket may poll the NIC in Drop. Objects
+        // retired by sampling must be destroyed after the scan lock releases.
+        let mut retired_sockets = Vec::new();
+        let _scan = self.scan.lock();
+        let snapshot: Vec<_> = {
+            let mut registrations = self.registrations.lock();
+            registrations.discard_dead_sockets();
+            registrations.entries.iter()
+                .filter(|entry| !entry.delivery.disabled)
+                .cloned()
+                .collect()
+        };
+
+        // Upgrade weak references only while sampling individual sockets.
         let samples: Vec<_> = snapshot.into_iter().filter_map(|entry| {
             let socket = entry.socket.upgrade()?;
-            let events = if network_available {
-                socket.poll().map_or(EPOLLERR, |state| state.events(entry.events))
+            let requested = entry.events & !TRIGGER_FLAGS;
+            let readiness = if !network_available {
+                Some((EPOLLERR, None))
+            } else if entry.events & EPOLLET != 0 {
+                match socket.epoll_sample(requested) {
+                    Ok(sample) => sample.map(|(events, epochs)| (events, Some(epochs))),
+                    Err(_) => Some((EPOLLERR, None)),
+                }
             } else {
-                EPOLLERR
+                Some((socket.poll().map_or(EPOLLERR, |state| state.events(requested)), None))
             };
-            (events != 0).then_some(ReadySample {
-                id: entry.id,
-                revision: entry.revision,
-                event: ReadyEvent { events, data: entry.data },
-            })
+            if let Some(socket) = Arc::into_inner(socket) {
+                retired_sockets.push(socket);
+                return None;
+            }
+            let (events, epochs) = readiness?;
+            Some(ReadySample { id: entry.id, revision: entry.revision, events, epochs })
         }).collect();
 
-        // A concurrent wait shares this cursor. Choose from the latest cursor
-        // and discard samples invalidated by MOD, DEL or the last socket close.
+        // Merge every coherent sample before applying max or copying to user
+        // space. Only entries sampled in this scan may be delivered.
         let mut registrations = self.registrations.lock();
         registrations.discard_dead_sockets();
-        let split = samples.partition_point(|sample| sample.id <= registrations.last_delivered);
-        let mut ready = Vec::with_capacity(max.min(samples.len()));
-        for sample in samples[split..].iter().chain(samples[..split].iter()) {
-            let Ok(index) = registrations.entries.binary_search_by_key(&sample.id, |entry| entry.id) else {
-                continue;
-            };
-            if registrations.entries[index].revision != sample.revision {
-                continue;
+        let candidates: Vec<_> = samples.into_iter().filter_map(|sample| {
+            let index = registrations.entries
+                .binary_search_by_key(&sample.id, |entry| entry.id).ok()?;
+            let entry = &mut registrations.entries[index];
+            if entry.revision != sample.revision || entry.delivery.disabled {
+                return None;
             }
+            entry.observe(&sample);
+            let events = entry.ready_events();
+            (events != 0).then_some((index, events))
+        }).collect();
 
-            ready.push(sample.event);
-            registrations.last_delivered = sample.id;
-            if ready.len() == max {
+        // Keep writeback and trigger consumption in the same registry lock.
+        let split = candidates.partition_point(|&(index, _)| {
+            registrations.entries[index].id <= registrations.last_delivered
+        });
+        let mut delivered = 0;
+        for &(index, events) in candidates[split..].iter().chain(&candidates[..split]) {
+            let entry = &mut registrations.entries[index];
+            let event = ReadyEvent { events, data: entry.data };
+            if let Err(error) = copy(delivered, &event) {
+                return if delivered == 0 { Err(error) } else { Ok(delivered) };
+            }
+            let id = entry.id;
+            entry.finish_delivery(events);
+            registrations.last_delivered = id;
+            delivered += 1;
+            if delivered == max {
                 break;
             }
         }
-        Ok(ready)
+        Ok(delivered)
     }
 }

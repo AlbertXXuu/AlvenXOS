@@ -68,6 +68,10 @@ pub fn ax_tcp_poll_with_connect_status(socket: &AxTcpSocketHandle) -> AxResult<(
     socket.0.poll_with_connect_status()
 }
 
+pub fn ax_tcp_readiness_epochs(socket: &AxTcpSocketHandle) -> [u64; 3] {
+    socket.0.readiness_epochs()
+}
+
 pub fn ax_tcp_copy_connect_error(
     socket: &AxTcpSocketHandle,
     copyout: &mut dyn FnMut(Option<AxError>) -> bool,
@@ -134,6 +138,10 @@ pub fn ax_udp_recv(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> AxResult<usize
 
 pub fn ax_udp_poll(socket: &AxUdpSocketHandle) -> AxResult<AxPollState> {
     socket.0.poll()
+}
+
+pub fn ax_udp_readiness_epochs(socket: &AxUdpSocketHandle) -> [u64; 3] {
+    socket.0.readiness_epochs()
 }
 
 ////////////////////////////////////////////////////////////////////////////////

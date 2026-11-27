@@ -1,6 +1,6 @@
 use alloc::collections::BTreeSet;
 use core::net::SocketAddr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use axerrno::{AxError, AxResult, ax_err, ax_err_type};
 use axio::PollState;
@@ -22,6 +22,8 @@ pub struct UdpSocket {
     local_addr: RwLock<Option<IpEndpoint>>,
     peer_addr: RwLock<Option<IpEndpoint>>,
     nonblock: AtomicBool,
+    read_epoch: AtomicU64,
+    write_epoch: AtomicU64,
 }
 
 impl UdpSocket {
@@ -35,6 +37,8 @@ impl UdpSocket {
             local_addr: RwLock::new(None),
             peer_addr: RwLock::new(None),
             nonblock: AtomicBool::new(false),
+            read_epoch: AtomicU64::new(0),
+            write_epoch: AtomicU64::new(0),
         }
     }
 
@@ -125,15 +129,13 @@ impl UdpSocket {
     /// Receives a single datagram message on the socket. On success, returns
     /// the number of bytes read and the origin.
     pub fn recv_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
-        let peer = *self.peer_addr.read();
-        self.recv_impl(buf, peer, false)
+        self.recv_impl(buf, false)
     }
 
     /// Receives a single datagram message on the socket, without removing it from
     /// the queue. On success, returns the number of bytes read and the origin.
     pub fn peek_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
-        let peer = *self.peer_addr.read();
-        self.recv_impl(buf, peer, true)
+        self.recv_impl(buf, true)
     }
 
     /// Connects this UDP socket to a remote address, allowing the `send` and
@@ -156,7 +158,16 @@ impl UdpSocket {
             }
         }
 
-        *self.peer_addr.write() = Some(sockaddr_to_endpoint(addr));
+        let endpoint = sockaddr_to_endpoint(addr);
+        // Peer changes and receive queue observations share the socket-set lock.
+        SOCKET_SET.with_socket::<udp::Socket, _, _>(self.handle, |_| {
+            let mut peer = self.peer_addr.write();
+            let changed_peer = peer.is_some_and(|previous| previous != endpoint);
+            *peer = Some(endpoint);
+            if changed_peer {
+                self.read_epoch.fetch_add(1, Ordering::Release);
+            }
+        });
         debug!("UDP socket {}: connected to {}", self.handle, addr);
         Ok(())
     }
@@ -170,8 +181,8 @@ impl UdpSocket {
     /// Receives a single datagram message on the socket from the remote address
     /// to which it is connected. On success, returns the number of bytes read.
     pub fn recv(&self, buf: &mut [u8]) -> AxResult<usize> {
-        self.recv_impl(buf, Some(self.remote_endpoint()?), false)
-            .map(|(len, _)| len)
+        self.remote_endpoint()?;
+        self.recv_impl(buf, false).map(|(len, _)| len)
     }
 
     /// Close the socket.
@@ -184,6 +195,15 @@ impl UdpSocket {
         Ok(())
     }
 
+    /// Versions of read drain and write backpressure. UDP has no handshake epoch.
+    pub fn readiness_epochs(&self) -> [u64; 3] {
+        [
+            self.read_epoch.load(Ordering::Acquire),
+            self.write_epoch.load(Ordering::Acquire),
+            0,
+        ]
+    }
+
     /// Whether the socket is readable or writable.
     pub fn poll(&self) -> AxResult<PollState> {
         if self.local_addr.read().is_none() {
@@ -193,6 +213,8 @@ impl UdpSocket {
             });
         }
         SOCKET_SET.with_socket_mut::<udp::Socket, _, _>(self.handle, |socket| {
+            let peer = *self.peer_addr.read();
+            Self::discard_other_peers(socket, peer)?;
             Ok(PollState {
                 readable: socket.can_recv(),
                 writable: socket.can_send(),
@@ -226,48 +248,62 @@ impl UdpSocket {
                                 ax_err_type!(ConnectionRefused, "socket send() failed")
                             }
                         })?;
+                    if !socket.can_send() {
+                        self.write_epoch.fetch_add(1, Ordering::Release);
+                    }
                     Ok(buf.len())
                 } else {
-                    // tx buffer is full
+                    self.write_epoch.fetch_add(1, Ordering::Release);
                     Err(AxError::WouldBlock)
                 }
             })
         })
     }
 
-    fn recv_impl(
-        &self,
-        buf: &mut [u8],
-        peer: Option<IpEndpoint>,
-        peek: bool,
-    ) -> AxResult<(usize, SocketAddr)> {
+    fn discard_other_peers(socket: &mut udp::Socket<'_>, peer: Option<IpEndpoint>) -> AxResult {
+        let Some(peer) = peer else {
+            return Ok(());
+        };
+        while socket.can_recv() {
+            let (_, meta) = socket.peek()
+                .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
+            if meta.endpoint == peer {
+                break;
+            }
+            socket.recv().map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
+        }
+        Ok(())
+    }
+
+    fn recv_impl(&self, buf: &mut [u8], peek: bool) -> AxResult<(usize, SocketAddr)> {
         if self.local_addr.read().is_none() {
             return ax_err!(NotConnected, "socket recv() failed");
         }
 
         self.block_on(|| {
             SOCKET_SET.with_socket_mut::<udp::Socket, _, _>(self.handle, |socket| {
-                while socket.can_recv() {
-                    let (payload, source) = if peek {
-                        socket.peek().map(|(payload, meta)| (payload, meta.endpoint))
-                    } else {
-                        socket.recv().map(|(payload, meta)| (payload, meta.endpoint))
-                    }
-                    .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
-                    if peer.is_some_and(|peer| peer != source) {
-                        if peek {
-                            // Leave only datagrams eligible for this connected socket in the queue.
-                            socket
-                                .recv()
-                                .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
-                        }
-                        continue;
-                    }
-                    let len = payload.len().min(buf.len());
-                    buf[..len].copy_from_slice(&payload[..len]);
-                    return Ok((len, endpoint_to_sockaddr(source)));
+                let peer = *self.peer_addr.read();
+                Self::discard_other_peers(socket, peer)?;
+                if !socket.can_recv() {
+                    return Err(AxError::WouldBlock);
                 }
-                Err(AxError::WouldBlock)
+
+                let (payload, source) = if peek {
+                    socket.peek().map(|(payload, meta)| (payload, meta.endpoint))
+                } else {
+                    socket.recv().map(|(payload, meta)| (payload, meta.endpoint))
+                }
+                .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
+                let len = payload.len().min(buf.len());
+                buf[..len].copy_from_slice(&payload[..len]);
+
+                if !peek {
+                    Self::discard_other_peers(socket, peer)?;
+                    if !socket.can_recv() {
+                        self.read_epoch.fetch_add(1, Ordering::Release);
+                    }
+                }
+                Ok((len, endpoint_to_sockaddr(source)))
             })
         })
     }

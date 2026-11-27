@@ -314,6 +314,8 @@ pub mod net {
         pub fn ax_tcp_poll(socket: &AxTcpSocketHandle) -> AxResult<AxPollState>;
         /// Returns readiness and the pending-error and terminal flags from one connect snapshot.
         pub fn ax_tcp_poll_with_connect_status(socket: &AxTcpSocketHandle) -> AxResult<(AxPollState, bool, bool)>;
+        /// Returns the receive or accept drain, send backpressure, and active connect epochs.
+        pub fn ax_tcp_readiness_epochs(socket: &AxTcpSocketHandle) -> [u64; 3];
         /// Offer the pending error to the caller and consume it only on a successful copy.
         pub fn ax_tcp_copy_connect_error(
             socket: &AxTcpSocketHandle,
@@ -359,6 +361,8 @@ pub mod net {
         pub fn ax_udp_recv(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> AxResult<usize>;
         /// Returns whether the UDP socket is readable or writable.
         pub fn ax_udp_poll(socket: &AxUdpSocketHandle) -> AxResult<AxPollState>;
+        /// Returns the receive drain and send backpressure epochs, followed by zero.
+        pub fn ax_udp_readiness_epochs(socket: &AxUdpSocketHandle) -> [u64; 3];
 
         // Miscellaneous
 
