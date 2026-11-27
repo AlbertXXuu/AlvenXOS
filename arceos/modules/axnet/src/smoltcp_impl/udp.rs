@@ -1,3 +1,4 @@
+use alloc::collections::BTreeSet;
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,7 +12,9 @@ use smoltcp::socket::udp::{self, BindError, SendError};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 
 use super::addr::{UNSPECIFIED_ENDPOINT, endpoint_to_sockaddr, sockaddr_to_endpoint};
-use super::{SOCKET_SET, SocketSetWrapper};
+use super::{ETH0, SOCKET_SET, SocketSetWrapper};
+
+static UDP_PORTS: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
 
 /// A UDP socket that provides POSIX-like APIs.
 pub struct UdpSocket {
@@ -76,11 +79,20 @@ impl UdpSocket {
     pub fn bind(&self, mut local_addr: SocketAddr) -> AxResult {
         let mut self_local_addr = self.local_addr.write();
 
-        if local_addr.port() == 0 {
-            local_addr.set_port(get_ephemeral_port()?);
-        }
         if self_local_addr.is_some() {
             return ax_err!(InvalidInput, "socket bind() failed: already bound");
+        }
+
+        let local_ip = sockaddr_to_endpoint(local_addr).addr;
+        if !local_ip.is_unspecified() && !ETH0.iface.lock().has_ip_addr(local_ip) {
+            return Err(AxError::NoSuchDevice);
+        }
+        let mut ports = UDP_PORTS.lock();
+        if local_addr.port() == 0 {
+            local_addr.set_port(get_ephemeral_port(&ports)?);
+        }
+        if ports.contains(&local_addr.port()) {
+            return Err(AxError::AddrInUse);
         }
 
         let local_endpoint = sockaddr_to_endpoint(local_addr);
@@ -95,6 +107,7 @@ impl UdpSocket {
             })
         })?;
 
+        ports.insert(local_endpoint.port);
         *self_local_addr = Some(local_endpoint);
         debug!("UDP socket {}: bound on {}", self.handle, endpoint);
         Ok(())
@@ -112,19 +125,15 @@ impl UdpSocket {
     /// Receives a single datagram message on the socket. On success, returns
     /// the number of bytes read and the origin.
     pub fn recv_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
-        self.recv_impl(|socket| match socket.recv_slice(buf) {
-            Ok((len, meta)) => Ok((len, endpoint_to_sockaddr(meta.endpoint))),
-            Err(_) => ax_err!(BadState, "socket recv_from() failed"),
-        })
+        let peer = *self.peer_addr.read();
+        self.recv_impl(buf, peer, false)
     }
 
     /// Receives a single datagram message on the socket, without removing it from
     /// the queue. On success, returns the number of bytes read and the origin.
     pub fn peek_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
-        self.recv_impl(|socket| match socket.peek_slice(buf) {
-            Ok((len, meta)) => Ok((len, endpoint_to_sockaddr(meta.endpoint))),
-            Err(_) => ax_err!(BadState, "socket recv_from() failed"),
-        })
+        let peer = *self.peer_addr.read();
+        self.recv_impl(buf, peer, true)
     }
 
     /// Connects this UDP socket to a remote address, allowing the `send` and
@@ -135,13 +144,19 @@ impl UdpSocket {
     /// It's must be called before [`send`](Self::send) and
     /// [`recv`](Self::recv).
     pub fn connect(&self, addr: SocketAddr) -> AxResult {
-        let mut self_peer_addr = self.peer_addr.write();
-
+        if addr.port() == 0 || addr.ip().is_unspecified() {
+            return Err(AxError::InvalidInput);
+        }
         if self.local_addr.read().is_none() {
-            self.bind(endpoint_to_sockaddr(UNSPECIFIED_ENDPOINT))?;
+            // An alias may bind the socket before this operation obtains the lock.
+            if let Err(error) = self.bind(endpoint_to_sockaddr(UNSPECIFIED_ENDPOINT)) {
+                if self.local_addr.read().is_none() {
+                    return Err(error);
+                }
+            }
         }
 
-        *self_peer_addr = Some(sockaddr_to_endpoint(addr));
+        *self.peer_addr.write() = Some(sockaddr_to_endpoint(addr));
         debug!("UDP socket {}: connected to {}", self.handle, addr);
         Ok(())
     }
@@ -155,20 +170,8 @@ impl UdpSocket {
     /// Receives a single datagram message on the socket from the remote address
     /// to which it is connected. On success, returns the number of bytes read.
     pub fn recv(&self, buf: &mut [u8]) -> AxResult<usize> {
-        let remote_endpoint = self.remote_endpoint()?;
-        self.recv_impl(|socket| {
-            let (len, meta) = socket
-                .recv_slice(buf)
-                .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
-            if !remote_endpoint.addr.is_unspecified() && remote_endpoint.addr != meta.endpoint.addr
-            {
-                return Err(AxError::WouldBlock);
-            }
-            if remote_endpoint.port != 0 && remote_endpoint.port != meta.endpoint.port {
-                return Err(AxError::WouldBlock);
-            }
-            Ok(len)
-        })
+        self.recv_impl(buf, Some(self.remote_endpoint()?), false)
+            .map(|(len, _)| len)
     }
 
     /// Close the socket.
@@ -232,23 +235,39 @@ impl UdpSocket {
         })
     }
 
-    fn recv_impl<F, T>(&self, mut op: F) -> AxResult<T>
-    where
-        F: FnMut(&mut udp::Socket) -> AxResult<T>,
-    {
+    fn recv_impl(
+        &self,
+        buf: &mut [u8],
+        peer: Option<IpEndpoint>,
+        peek: bool,
+    ) -> AxResult<(usize, SocketAddr)> {
         if self.local_addr.read().is_none() {
-            return ax_err!(NotConnected, "socket send() failed");
+            return ax_err!(NotConnected, "socket recv() failed");
         }
 
         self.block_on(|| {
             SOCKET_SET.with_socket_mut::<udp::Socket, _, _>(self.handle, |socket| {
-                if socket.can_recv() {
-                    // data available
-                    op(socket)
-                } else {
-                    // no more data
-                    Err(AxError::WouldBlock)
+                while socket.can_recv() {
+                    let (payload, source) = if peek {
+                        socket.peek().map(|(payload, meta)| (payload, meta.endpoint))
+                    } else {
+                        socket.recv().map(|(payload, meta)| (payload, meta.endpoint))
+                    }
+                    .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
+                    if peer.is_some_and(|peer| peer != source) {
+                        if peek {
+                            // Leave only datagrams eligible for this connected socket in the queue.
+                            socket
+                                .recv()
+                                .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
+                        }
+                        continue;
+                    }
+                    let len = payload.len().min(buf.len());
+                    buf[..len].copy_from_slice(&payload[..len]);
+                    return Ok((len, endpoint_to_sockaddr(source)));
                 }
+                Err(AxError::WouldBlock)
             })
         })
     }
@@ -258,6 +277,7 @@ impl UdpSocket {
         F: FnMut() -> AxResult<T>,
     {
         if self.is_nonblocking() {
+            SOCKET_SET.poll_interfaces();
             f()
         } else {
             loop {
@@ -276,20 +296,24 @@ impl Drop for UdpSocket {
     fn drop(&mut self) {
         self.shutdown().ok();
         SOCKET_SET.remove(self.handle);
+        if let Some(local) = self.local_addr.write().take() {
+            UDP_PORTS.lock().remove(&local.port);
+        }
     }
 }
 
-fn get_ephemeral_port() -> AxResult<u16> {
+fn get_ephemeral_port(ports: &BTreeSet<u16>) -> AxResult<u16> {
     const PORT_START: u16 = 0xc000;
     const PORT_END: u16 = 0xffff;
     static CURR: Mutex<u16> = Mutex::new(PORT_START);
     let mut curr = CURR.lock();
 
-    let port = *curr;
-    if *curr == PORT_END {
-        *curr = PORT_START;
-    } else {
-        *curr += 1;
+    for _ in PORT_START..=PORT_END {
+        let port = *curr;
+        *curr = if port == PORT_END { PORT_START } else { port + 1 };
+        if !ports.contains(&port) {
+            return Ok(port);
+        }
     }
-    Ok(port)
+    Err(AxError::AddrInUse)
 }

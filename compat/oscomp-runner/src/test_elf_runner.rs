@@ -152,7 +152,7 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
         // `set_tid_address()`/`clone(CLONE_CHILD_CLEARTID)`.
         clear_child_tid: 0,
         fd_table: Arc::new(Mutex::new(process::FdTable::new())),
-        cwd: Arc::new(Mutex::new(alloc::string::String::from(cwd))),
+        cwd: Arc::new(Mutex::new(crate::memfs::ResolvedPath::at_root(cwd))),
         exe_path: Arc::new(Mutex::new(alloc::format!("/{}", test_name))),
         argv: Arc::new(Mutex::new(argv.clone())),
         children: Arc::new(Mutex::new(alloc::vec::Vec::new())),

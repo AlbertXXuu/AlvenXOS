@@ -84,6 +84,8 @@ pub enum FdKind {
     PipeWrite(Arc<MemPipe>),
     /// Bidirectional AF_UNIX socketpair endpoint.
     SocketPair { rx: Arc<MemPipe>, tx: Arc<MemPipe> },
+    /// Epoll interest list shared by duplicated and inherited descriptors.
+    Epoll(Arc<crate::epoll::Epoll>),
 }
 
 /// File descriptor table for a process.
@@ -101,21 +103,11 @@ pub struct FdTable {
     sockets: BTreeMap<usize, SocketFd>,
 }
 
-/// A socket file descriptor: the socket plus its descriptor flags.
-///
-/// Only `O_CLOEXEC` and `O_NONBLOCK` are meaningful here. An `Arc` is shared by
-/// every descriptor that refers to the same socket (a `dup()`ed socket, and the
-/// inheriting child of a `fork()`), so bytes written through one descriptor are
-/// visible through all of them -- exactly the "same open file description"
-/// semantics sockets have on Linux.
-///
-/// `O_CLOEXEC` is fully honoured (`execve()` closes such a socket). `O_NONBLOCK`
-/// is recorded so that `fcntl(F_GETFL)` reports what the program asked for, but
-/// the socket operations in [`crate::net`] are synchronous, so it does not change
-/// their behaviour.
+/// An FD keeps its own close-on-exec bit. Duplicates and inherited FDs share
+/// the underlying socket, including its nonblocking mode.
 pub struct SocketFd {
     pub socket: Arc<crate::net::Socket>,
-    /// Descriptor flags (`O_CLOEXEC`, `O_NONBLOCK`).
+    /// Flags stored in the descriptor rather than in the shared socket.
     pub flags: u32,
 }
 
@@ -127,6 +119,7 @@ pub struct FdEntry {
     pub path: String,
     pub offset: Arc<Mutex<u64>>,
     pub kind: FdKind,
+    pub file_system: crate::memfs::FileSystem,
 }
 
 impl FdEntry {
@@ -137,6 +130,7 @@ impl FdEntry {
             path,
             offset: Arc::new(Mutex::new(0)),
             kind,
+            file_system: crate::memfs::FileSystem::default(),
         }
     }
 
@@ -161,6 +155,7 @@ impl FdEntry {
             path: self.path.clone(),
             offset: self.offset.clone(),
             kind: self.kind.clone(),
+            file_system: self.file_system.clone(),
         }
     }
 
@@ -423,7 +418,7 @@ pub struct ProcessControlBlock {
     /// [`crate::task::clear_child_tid`]).
     pub clear_child_tid: usize,
     pub fd_table: Arc<Mutex<FdTable>>,
-    pub cwd: Arc<Mutex<String>>,
+    pub cwd: Arc<Mutex<crate::memfs::ResolvedPath>>,
     /// Path of the currently executing program (`/proc/self/exe`).
     pub exe_path: Arc<Mutex<String>>,
     pub argv: Arc<Mutex<Vec<String>>>,
@@ -494,19 +489,12 @@ impl FdTable {
         self.free_fd_at_least(0)
     }
 
-    /// Install `socket` at `fd` with the given descriptor flags
-    /// (`O_CLOEXEC` for `SOCK_CLOEXEC`, `O_NONBLOCK` for `SOCK_NONBLOCK`).
+    /// Install the shared socket and retain the descriptor's own flags.
     pub fn set_socket(&mut self, fd: usize, socket: Arc<crate::net::Socket>, flags: u32) {
-        self.sockets.insert(fd, SocketFd { socket, flags });
-    }
-
-    /// Replace the socket behind `fd`, keeping the descriptor's flags.
-    ///
-    /// `connect()` uses this when it turns a listener into a stream: the
-    /// descriptor stays the same, so its `CLOEXEC` flag must survive too.
-    pub fn replace_socket(&mut self, fd: usize, socket: Arc<crate::net::Socket>) {
-        let flags = self.socket_flags(fd).unwrap_or(0);
-        self.sockets.insert(fd, SocketFd { socket, flags });
+        self.sockets.insert(fd, SocketFd {
+            socket,
+            flags: flags & !O_NONBLOCK,
+        });
     }
 
     /// Get a socket for the given fd.
@@ -514,16 +502,24 @@ impl FdTable {
         self.sockets.get(&fd).map(|entry| &entry.socket)
     }
 
-    /// Descriptor flags of a socket fd (`None` if `fd` is not a socket).
-    pub fn socket_flags(&self, fd: usize) -> Option<u32> {
-        self.sockets.get(&fd).map(|entry| entry.flags)
-    }
-
     pub fn alloc_entry(&mut self, flags: u32, path: String, kind: FdKind) -> Option<usize> {
         // Same "lowest free number" rule as `dup()`, and the same guarantee that
         // a socket fd is never handed out twice.
         let fd = self.free_fd_at_least(0)?;
         self.table[fd] = Some(FdEntry::new(fd, flags, path, kind));
+        Some(fd)
+    }
+
+    /// Allocate a descriptor pinned to the filesystem selected by path resolution.
+    pub fn alloc_fs_entry(
+        &mut self,
+        flags: u32,
+        path: String,
+        kind: FdKind,
+        file_system: crate::memfs::FileSystem,
+    ) -> Option<usize> {
+        let fd = self.alloc_entry(flags, path, kind)?;
+        self.get_mut(fd)?.file_system = file_system;
         Some(fd)
     }
 
@@ -621,9 +617,8 @@ impl FdTable {
             return Ok(entry.flags);
         }
         if let Some(sock) = self.sockets.get(&fd) {
-            // A socket is always open for reading and writing, so report
-            // `O_RDWR` on top of the descriptor flags it was created with.
-            return Ok(O_RDWR | sock.flags);
+            let status = if sock.socket.is_nonblocking() { O_NONBLOCK } else { 0 };
+            return Ok(O_RDWR | sock.flags | status);
         }
         Err(AxError::BadFileDescriptor)
     }
@@ -653,16 +648,24 @@ impl FdTable {
     /// change after the descriptor was created, the access mode and `O_CLOEXEC`
     /// stay as they are (same as Linux).
     pub fn set_status_flags(&mut self, fd: usize, flags: u32) -> AxResult<()> {
+        if fd >= MAX_FD {
+            return Err(AxError::BadFileDescriptor);
+        }
         const CHANGEABLE: u32 = O_APPEND | O_NONBLOCK;
-        let current = if let Some(entry) = self.table[fd].as_mut() {
-            &mut entry.flags
+        if let Some(entry) = self.table[fd].as_mut() {
+            entry.flags = (entry.flags & !CHANGEABLE) | (flags & CHANGEABLE);
         } else if let Some(sock) = self.sockets.get_mut(&fd) {
-            &mut sock.flags
+            sock.socket.set_nonblocking(flags & O_NONBLOCK != 0)?;
+            sock.flags = (sock.flags & !O_APPEND) | (flags & O_APPEND);
         } else {
             return Err(AxError::BadFileDescriptor);
-        };
-        *current = (*current & !CHANGEABLE) | (flags & CHANGEABLE);
+        }
         Ok(())
+    }
+
+    pub fn set_nonblocking(&mut self, fd: usize, enabled: bool) -> AxResult<()> {
+        let flags = self.fd_flags(fd)? & !O_NONBLOCK;
+        self.set_status_flags(fd, flags | if enabled { O_NONBLOCK } else { 0 })
     }
 
     /// Close every descriptor that carries `O_CLOEXEC`, returning how many were
@@ -1567,7 +1570,7 @@ pub fn create_init_process(
         // 阶段 6：init has no user program, so it never has a tid word to clear.
         clear_child_tid: 0,
         fd_table: Arc::new(Mutex::new(FdTable::new())),
-        cwd: Arc::new(Mutex::new(String::from("/"))),
+        cwd: Arc::new(Mutex::new(crate::memfs::ResolvedPath::at_root("/"))),
         exe_path: Arc::new(Mutex::new(String::from("/init"))),
         argv: Arc::new(Mutex::new(Vec::new())),
         children: Arc::new(Mutex::new(Vec::new())),

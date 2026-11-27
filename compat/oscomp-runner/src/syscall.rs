@@ -14,7 +14,9 @@ use lazyinit::LazyInit;
 use axstd::sync::Mutex;
 use core::sync::atomic::{AtomicU64, AtomicUsize};
 
+use crate::epoll::Epoll;
 use crate::memfs;
+use crate::net::SocketPoll;
 use crate::process::{
     self, FdKind, FdTable, Pid, ProcessControlBlock, ProcessState,
     layout, O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_CLOEXEC, O_DIRECTORY,
@@ -43,6 +45,10 @@ pub const SYS_FACCESSAT:  usize = 48;
 pub const SYS_FACCESSAT2: usize = 439;
 pub const SYS_LSEEK:      usize = 62;
 pub const SYS_IOCTL:      usize = 29;
+pub const SYS_PPOLL:      usize = 73;
+pub const SYS_EPOLL_CREATE1: usize = 20;
+pub const SYS_EPOLL_CTL:     usize = 21;
+pub const SYS_EPOLL_PWAIT:   usize = 22;
 
 // Process
 pub const SYS_EXIT:       usize = 93;
@@ -244,6 +250,12 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_FCNTL      => sys_fcntl(args[0], args[1], args[2]),
         SYS_LSEEK      => sys_lseek(args[0], args[1] as i64, args[2]),
         SYS_IOCTL      => sys_ioctl(args[0], args[1], args[2]),
+        SYS_PPOLL      => sys_ppoll(args[0], args[1], args[2], args[3], args[4]),
+        SYS_EPOLL_CREATE1 => sys_epoll_create1(args[0] as u32),
+        SYS_EPOLL_CTL => sys_epoll_ctl(args[0] as i32, args[1] as i32, args[2] as i32, args[3]),
+        SYS_EPOLL_PWAIT => sys_epoll_pwait(
+            args[0] as i32, args[1], args[2] as i32, args[3] as i32, args[4], args[5],
+        ),
         SYS_FSTAT      => sys_fstat(args[0], args[1]),
         SYS_NEWFSTATAT => sys_newfstatat(args[0], args[1], args[2], args[3]),
         SYS_STATX      => sys_statx(args[0], args[1], args[2], args[3], args[4]),
@@ -258,7 +270,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_LINKAT     => sys_linkat(args[0], args[1], args[2], args[3], args[4]),
         SYS_RENAMEAT   => sys_renameat(args[0], args[1], args[2], args[3]),
         SYS_PIPE2      => sys_pipe2(args[0], args[1]),
-        SYS_MOUNT      => sys_mount(args[0], args[1], args[2], args[3]),
+        SYS_MOUNT      => sys_mount(args[0], args[1], args[2], args[3], args[4]),
         SYS_UMOUNT2    => sys_umount2(args[0], args[1]),
         SYS_SYMLINKAT  => sys_symlinkat(args[0], args[1], args[2]),
         SYS_READLINKAT => sys_readlinkat(args[0], args[1], args[2], args[3]),
@@ -941,8 +953,9 @@ fn build_initial_stack(
     Ok(sp)
 }
 
-fn find_executable(path: &str, envp: &[String]) -> Option<(String, Vec<u8>)> {
-    if let Some(data) = memfs::read_all(path) {
+fn find_executable(resolved: &memfs::ResolvedPath, envp: &[String]) -> Option<(String, Vec<u8>)> {
+    let path = resolved.name.as_str();
+    if let Some(data) = resolved.file_system.read_all(path) {
         return Some((String::from(path), data));
     }
     if path.contains('/') {
@@ -1692,7 +1705,7 @@ fn sys_mmap(
         if !matches!(entry.kind, FdKind::File) {
             return Err(AxError::InvalidInput);
         }
-        let file = memfs::read_all(&entry.path).ok_or(AxError::NotFound)?;
+        let file = entry.file_system.read_all(&entry.path).ok_or(AxError::NotFound)?;
         if offset < file.len() {
             let n = aligned_length.min(file.len() - offset);
             aspace.write(start, &file[offset..offset + n])?;
@@ -1793,17 +1806,390 @@ fn fd_entry_of(fd: usize) -> AxResult<crate::process::FdEntry> {
     entry.ok_or(AxError::BadFileDescriptor)
 }
 
-/// sys_read: Read from a file descriptor.
-fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
-    if count == 0 {
+// RV64 pollfd is an i32 fd followed by two 16-bit event masks.
+const POLLFD_SIZE: usize = 8;
+const POLL_READ: u16 = SocketPoll::READ as u16;
+const POLL_WRITE: u16 = SocketPoll::WRITE as u16;
+const POLLERR: u16 = SocketPoll::ERROR as u16;
+const POLLHUP: u16 = SocketPoll::HANG_UP as u16;
+const POLLNVAL: u16 = 0x0020;
+
+fn poll_pipe_read(pipe: &process::MemPipe) -> u16 {
+    let mut events = 0;
+    if !pipe.buffer.lock().is_empty() {
+        events |= POLL_READ;
+    }
+    if pipe.writers.load(Ordering::Acquire) == 0 {
+        events |= POLLHUP;
+    }
+    events
+}
+
+fn poll_file(kind: &FdKind) -> u16 {
+    match kind {
+        FdKind::File | FdKind::Dir | FdKind::Null | FdKind::Zero => POLL_READ | POLL_WRITE,
+        FdKind::Stdin => 0, // The console read path has no readiness query yet.
+        FdKind::Epoll(_) => POLLERR, // Polling an epoll instance is not implemented.
+        FdKind::Stdout | FdKind::StdErr => POLL_WRITE,
+        FdKind::PipeRead(pipe) => poll_pipe_read(pipe),
+        FdKind::PipeWrite(pipe) if pipe.readers.load(Ordering::Acquire) == 0 => POLLERR,
+        FdKind::PipeWrite(_) => POLL_WRITE,
+        FdKind::SocketPair { rx, tx } => {
+            let mut events = poll_pipe_read(rx);
+            if tx.readers.load(Ordering::Acquire) != 0 {
+                events |= POLL_WRITE;
+            }
+            events
+        }
+    }
+}
+
+fn poll_fd(
+    table: &Mutex<FdTable>,
+    fd: i32,
+    requested: u16,
+    network_available: &mut Option<bool>,
+) -> u16 {
+    if fd < 0 {
+        return 0;
+    }
+    let fd = fd as usize;
+    let (socket, kind) = {
+        let table = table.lock();
+        (table.get_socket(fd).cloned(), table.get(fd).map(|entry| entry.kind.clone()))
+    };
+    if let Some(socket) = socket {
+        if !*network_available.get_or_insert_with(|| crate::net::poll_interfaces().is_ok()) {
+            return POLLERR;
+        }
+        socket.poll().map_or(POLLERR, |status| status.events(requested as u32) as u16)
+    } else {
+        let available = kind.as_ref().map_or(POLLNVAL, poll_file);
+        available & (requested | POLLERR | POLLHUP | POLLNVAL)
+    }
+}
+
+/// Poll for readiness with a relative monotonic timeout.
+fn sys_ppoll(
+    fds_ptr: usize,
+    nfds: usize,
+    timeout_ptr: usize,
+    sigmask_ptr: usize,
+    sigset_size: usize,
+) -> AxResult<isize> {
+    if nfds > process::MAX_FD {
+        return Err(AxError::InvalidInput);
+    }
+    if sigmask_ptr != 0 {
+        if sigset_size != 8 {
+            return Err(AxError::InvalidInput);
+        }
+        // Signal masking and ppoll restart must be atomic. Use the current
+        // thread mask until the temporary-mask path can preserve that rule.
+        return Err(AxError::OperationNotSupported);
+    }
+    let timeout = if timeout_ptr == 0 {
+        None
+    } else {
+        timeout_ptr.checked_add(16).ok_or(AxError::BadAddress)?;
+        Some(read_timespec(timeout_ptr)?)
+    };
+    let started = axhal::time::monotonic_time();
+
+    let nbytes = nfds * POLLFD_SIZE;
+    if nbytes != 0 && (fds_ptr == 0 || fds_ptr.checked_add(nbytes).is_none()) {
+        return Err(AxError::BadAddress);
+    }
+    let pcb = current_pcb();
+    let (table, mut fds) = {
+        let guard = pcb.lock();
+        let fds = read_user_vec(&guard, fds_ptr, nbytes).map_err(|_| AxError::BadAddress)?;
+        (guard.fd_table.clone(), fds)
+    };
+    let result = loop {
+        let mut ready = 0;
+        let mut network_available = None;
+        for entry in fds.chunks_exact_mut(POLLFD_SIZE) {
+            let fd = i32::from_le_bytes(entry[..4].try_into().unwrap());
+            let requested = u16::from_le_bytes(entry[4..6].try_into().unwrap());
+            let events = poll_fd(&table, fd, requested, &mut network_available);
+            entry[6..8].copy_from_slice(&events.to_le_bytes());
+            if events != 0 {
+                ready += 1;
+            }
+        }
+        if ready != 0 {
+            break Ok(ready as isize);
+        }
+        if crate::task::pending_group_exit_code().is_some()
+            || crate::task::has_interrupting_signal()
+        {
+            break Err(linux_err(LinuxError::EINTR));
+        }
+
+        // Check state at each timer tick since the socket and pipe paths do
+        // not yet have a shared readiness wait queue.
+        let elapsed = axhal::time::monotonic_time().saturating_sub(started);
+        let tick = core::time::Duration::from_nanos(crate::timer::TICK_INTERVAL_NANOS);
+        let sleep = timeout.map_or(tick, |limit| tick.min(limit.saturating_sub(elapsed)));
+        if sleep.is_zero() {
+            break Ok(0);
+        }
+        axtask::sleep(sleep);
+    };
+
+    let guard = pcb.lock();
+    for (index, entry) in fds.chunks_exact(POLLFD_SIZE).enumerate() {
+        write_user_bytes(&guard, fds_ptr + index * POLLFD_SIZE + 6, &entry[6..8])?;
+    }
+    if let Some(timeout) = timeout.filter(|timeout| !timeout.is_zero()) {
+        let elapsed = axhal::time::monotonic_time().saturating_sub(started);
+        let remaining = timeout.saturating_sub(elapsed);
+        let mut raw = [0; 16];
+        raw[..8].copy_from_slice(&(remaining.as_secs() as i64).to_le_bytes());
+        raw[8..].copy_from_slice(&(remaining.subsec_nanos() as i64).to_le_bytes());
+        // Report the remaining time through the raw ppoll ABI when possible.
+        let _ = write_user_bytes(&guard, timeout_ptr, &raw);
+    }
+    result
+}
+
+// The RV64 UAPI uses a naturally aligned u64 in epoll_event.
+const EPOLL_EVENT_SIZE: usize = 16;
+const EPOLL_CTL_ADD: i32 = 1;
+const EPOLL_CTL_DEL: i32 = 2;
+const EPOLL_CTL_MOD: i32 = 3;
+const EPOLL_SOCKET_EVENTS: u32 =
+    SocketPoll::READ | SocketPoll::WRITE | SocketPoll::ERROR | SocketPoll::HANG_UP;
+
+fn epoll_from_table(table: &FdTable, fd: usize) -> AxResult<Arc<Epoll>> {
+    match table.get(fd).map(|entry| &entry.kind) {
+        Some(FdKind::Epoll(epoll)) => Ok(Arc::clone(epoll)),
+        Some(_) => Err(AxError::InvalidInput),
+        None if table.get_socket(fd).is_some() => Err(AxError::InvalidInput),
+        None => Err(AxError::BadFileDescriptor),
+    }
+}
+
+fn sys_epoll_create1(flags: u32) -> AxResult<isize> {
+    if flags & !O_CLOEXEC != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let fd = guard.fd_table.lock().alloc_entry(
+        O_RDWR | flags,
+        String::from("anon_inode:[eventpoll]"),
+        FdKind::Epoll(Arc::new(Epoll::new())),
+    ).ok_or_else(|| linux_err(LinuxError::EMFILE))?;
+    Ok(fd as isize)
+}
+
+fn check_epoll_span(aspace: &AddrSpace, ptr: usize, len: usize) -> AxResult<VirtAddr> {
+    let end = ptr.checked_add(len).ok_or(AxError::BadAddress)?;
+    let address = VirtAddr::from_usize(ptr);
+    if ptr == 0 || address < aspace.base() || VirtAddr::from_usize(end) > aspace.end() {
+        return Err(AxError::BadAddress);
+    }
+    Ok(address)
+}
+
+/// Prepare one event's user pages, preserving writable copy-on-write mappings.
+fn prepare_epoll_event(
+    aspace: &mut AddrSpace,
+    ptr: usize,
+    access: axhal::paging::MappingFlags,
+) -> AxResult<VirtAddr> {
+    use axhal::paging::MappingFlags;
+    let start = check_epoll_span(aspace, ptr, EPOLL_EVENT_SIZE)?;
+    let user_access = MappingFlags::USER | access;
+    if !aspace.can_access_range(start, EPOLL_EVENT_SIZE, user_access) {
+        return Err(AxError::BadAddress);
+    }
+
+    // An event covers at most two pages. Populate valid lazy mappings before
+    // copying; AddrSpace::write handles COW when the event is written.
+    let pte_access = MappingFlags::USER | (access & MappingFlags::READ);
+    for endpoint in [start, VirtAddr::from_usize(ptr + EPOLL_EVENT_SIZE - 1)] {
+        if aspace.query(endpoint).is_err() && !aspace.handle_page_fault(endpoint, user_access) {
+            return Err(AxError::BadAddress);
+        }
+        let (_, flags, _) = aspace.query(endpoint).map_err(|_| AxError::BadAddress)?;
+        if !flags.contains(pte_access) {
+            return Err(AxError::BadAddress);
+        }
+    }
+    Ok(start)
+}
+
+fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event_ptr: usize) -> AxResult<isize> {
+    if !matches!(op, EPOLL_CTL_ADD | EPOLL_CTL_MOD | EPOLL_CTL_DEL) {
+        return Err(AxError::InvalidInput);
+    }
+    let pcb = current_pcb();
+    let (epoll, socket) = {
+        let guard = pcb.lock();
+        let table = guard.fd_table.lock();
+        let epoll = epoll_from_table(&table, epfd as usize)?;
+        let socket = match table.get_socket(fd as usize) {
+            Some(socket) => Arc::clone(socket),
+            None => match table.get(fd as usize) {
+                None => return Err(AxError::BadFileDescriptor),
+                Some(entry) => match &entry.kind {
+                    FdKind::Epoll(target) if Arc::ptr_eq(&epoll, target) => {
+                        return Err(AxError::InvalidInput);
+                    }
+                    FdKind::Epoll(_) => return Err(AxError::OperationNotSupported),
+                    _ => return Err(linux_err(LinuxError::EPERM)),
+                },
+            },
+        };
+        (epoll, socket)
+    };
+
+    if op == EPOLL_CTL_DEL {
+        epoll.delete(fd as usize, &socket)?;
         return Ok(0);
     }
-    let entry = fd_entry_of(fd)?;
+
+    let mut event = [0; EPOLL_EVENT_SIZE];
+    {
+        let guard = pcb.lock();
+        let mut aspace = guard.aspace.lock();
+        let address = prepare_epoll_event(&mut aspace, event_ptr, axhal::paging::MappingFlags::READ)?;
+        aspace.read(address, &mut event).map_err(|_| AxError::BadAddress)?;
+    }
+    let events = u32::from_le_bytes(event[..4].try_into().unwrap());
+    let data = u64::from_le_bytes(event[8..].try_into().unwrap());
+    if events & !EPOLL_SOCKET_EVENTS != 0 {
+        return Err(AxError::OperationNotSupported);
+    }
+    if op == EPOLL_CTL_ADD {
+        epoll.add(fd as usize, &socket, events, data)?;
+    } else {
+        epoll.modify(fd as usize, &socket, events, data)?;
+    }
+    Ok(0)
+}
+
+fn sys_epoll_pwait(
+    epfd: i32,
+    events_ptr: usize,
+    maxevents: i32,
+    timeout_ms: i32,
+    sigmask_ptr: usize,
+    sigset_size: usize,
+) -> AxResult<isize> {
+    use axhal::paging::MappingFlags;
+    let maxevents = usize::try_from(maxevents).map_err(|_| AxError::InvalidInput)?;
+    let event_bytes = maxevents.checked_mul(EPOLL_EVENT_SIZE)
+        .filter(|&size| size != 0 && size <= i32::MAX as usize)
+        .ok_or(AxError::InvalidInput)?;
+    if sigmask_ptr != 0 {
+        if sigset_size != 8 {
+            return Err(AxError::InvalidInput);
+        }
+        return Err(AxError::OperationNotSupported);
+    }
+    let timeout = (timeout_ms >= 0).then(|| core::time::Duration::from_millis(timeout_ms as u64));
+    let started = axhal::time::monotonic_time();
+    let pcb = current_pcb();
+    let epoll = {
+        let guard = pcb.lock();
+        let epoll = epoll_from_table(&guard.fd_table.lock(), epfd as usize)?;
+        check_epoll_span(&guard.aspace.lock(), events_ptr, event_bytes)?;
+        epoll
+    };
+
+    loop {
+        let ready = epoll.collect_ready(maxevents)?;
+        if !ready.is_empty() {
+            let guard = pcb.lock();
+            let mut aspace = guard.aspace.lock();
+            for (index, event) in ready.iter().enumerate() {
+                let ptr = events_ptr + index * EPOLL_EVENT_SIZE;
+                let mut raw = [0; EPOLL_EVENT_SIZE];
+                raw[..4].copy_from_slice(&event.events.to_le_bytes());
+                raw[8..].copy_from_slice(&event.data.to_le_bytes());
+                let copied = prepare_epoll_event(&mut aspace, ptr, MappingFlags::WRITE)
+                    .and_then(|address| aspace.write(address, &raw).map_err(|_| AxError::BadAddress));
+                if let Err(error) = copied {
+                    return if index == 0 { Err(error) } else { Ok(index as isize) };
+                }
+            }
+            return Ok(ready.len() as isize);
+        }
+
+        let elapsed = axhal::time::monotonic_time().saturating_sub(started);
+        let tick = core::time::Duration::from_nanos(crate::timer::TICK_INTERVAL_NANOS);
+        let sleep = timeout.map_or(tick, |limit| tick.min(limit.saturating_sub(elapsed)));
+        if sleep.is_zero() {
+            return Ok(0);
+        }
+        if crate::task::pending_group_exit_code().is_some()
+            || crate::task::has_interrupting_signal()
+        {
+            return Err(linux_err(LinuxError::EINTR));
+        }
+        axtask::sleep(sleep);
+    }
+}
+
+const CONSOLE_READ_LIMIT: usize = 256;
+
+fn check_stdin_read_access(flags: u32) -> AxResult<()> {
+    match flags & (O_WRONLY | O_RDWR) {
+        O_RDONLY | O_RDWR => Ok(()),
+        _ => Err(AxError::BadFileDescriptor),
+    }
+}
+
+fn read_console_input(flags: u32, buffer: &mut [u8]) -> AxResult<usize> {
+    if buffer.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        let received = axhal::console::read_bytes(buffer);
+        if received > 0 {
+            return Ok(received);
+        }
+        if flags & process::O_NONBLOCK != 0 {
+            return Err(AxError::WouldBlock);
+        }
+        if crate::task::pending_group_exit_code().is_some()
+            || crate::task::has_interrupting_signal()
+        {
+            return Err(linux_err(LinuxError::EINTR));
+        }
+        axtask::yield_now();
+    }
+}
+
+/// sys_read: Read from a file descriptor.
+fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
+    let entry = match fd_entry_of(fd) {
+        Ok(entry) => entry,
+        Err(AxError::BadFileDescriptor) if count == 0 => return Ok(0),
+        Err(AxError::BadFileDescriptor) => return crate::net::sys_recv(fd, buf_ptr, count, 0),
+        Err(error) => return Err(error),
+    };
+    if count == 0 && !matches!(entry.kind, FdKind::Stdin | FdKind::Epoll(_)) {
+        return Ok(0);
+    }
 
     match entry.kind {
-        // No console input device is attached; behave like EOF on a tty that
-        // has been closed.  This is a real read result, not a fake success.
-        FdKind::Stdin => Ok(0),
+        FdKind::Stdin => {
+            check_stdin_read_access(entry.flags)?;
+            let mut buffer = [0; CONSOLE_READ_LIMIT];
+            let limit = count.min(buffer.len());
+            let received = read_console_input(entry.flags, &mut buffer[..limit])?;
+            if received > 0 {
+                let pcb = current_pcb();
+                let guard = pcb.lock();
+                write_user_bytes(&guard, buf_ptr, &buffer[..received])?;
+            }
+            Ok(received as isize)
+        }
         FdKind::Dir => Err(AxError::IsADirectory),
         FdKind::PipeRead(pipe) => {
             let data = loop {
@@ -1855,6 +2241,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             Ok(data.len() as isize)
         }
         FdKind::Stdout | FdKind::StdErr => Err(AxError::BadFileDescriptor),
+        FdKind::Epoll(_) => Err(AxError::InvalidInput),
         FdKind::Null => Ok(0),
         FdKind::Zero => {
             let pcb = current_pcb();
@@ -1871,7 +2258,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
                 let guard = pcb.lock();
                 match crate::procfs::content(&guard, &entry.path) {
                     Some(data) => data,
-                    None => memfs::read_all(&entry.path).ok_or(AxError::NotFound)?,
+                    None => entry.file_system.read_all(&entry.path).ok_or(AxError::NotFound)?,
                 }
             };
             let off = *entry.offset.lock() as usize;
@@ -1901,7 +2288,7 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
                 let guard = pcb.lock();
                 match crate::procfs::content(&guard, &entry.path) {
                     Some(data) => data,
-                    None => memfs::read_all(&entry.path).ok_or(AxError::NotFound)?,
+                    None => entry.file_system.read_all(&entry.path).ok_or(AxError::NotFound)?,
                 }
             };
             let off = offset as usize;
@@ -1913,23 +2300,100 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
             write_user_bytes(&guard, buf_ptr, &data[off..off + n])?;
             Ok(n as isize)
         }
+        FdKind::Stdin => Err(linux_err(LinuxError::ESPIPE)),
         _ => sys_read(fd, buf_ptr, count),
     }
 }
 
-fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
-    if iovcnt == 0 {
-        return Ok(0);
+fn read_iovecs(iov_ptr: usize, iovcnt: usize) -> AxResult<Vec<(usize, usize)>> {
+    const IOV_MAX: usize = 1024;
+    if iovcnt > IOV_MAX {
+        return Err(AxError::InvalidInput);
     }
     let pcb = current_pcb();
     let guard = pcb.lock();
     let raw = read_user_vec(&guard, iov_ptr, iovcnt * 16)?;
     drop(guard);
 
+    Ok(raw
+        .chunks_exact(16)
+        .map(|entry| {
+            let base = u64::from_le_bytes(entry[..8].try_into().unwrap()) as usize;
+            let len = u64::from_le_bytes(entry[8..].try_into().unwrap()) as usize;
+            (base, len)
+        })
+        .collect())
+}
+
+fn scatter_iovecs(iovecs: &[(usize, usize)], data: &[u8]) -> AxResult<usize> {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let mut written = 0;
+    for &(base, len) in iovecs {
+        if written == data.len() {
+            break;
+        }
+        let copied = len.min(data.len() - written);
+        if copied == 0 {
+            continue;
+        }
+        if let Err(error) = write_user_bytes(&guard, base, &data[written..written + copied]) {
+            return if written == 0 { Err(error) } else { Ok(written) };
+        }
+        written += copied;
+    }
+    Ok(written)
+}
+
+// The largest IPv4 UDP payload excludes the minimum IP and UDP headers.
+const MAX_IPV4_UDP_PAYLOAD: usize = 65_507;
+
+fn udp_iovec_buffer(size: usize) -> AxResult<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(size).map_err(|_| AxError::NoMemory)?;
+    buffer.resize(size, 0);
+    Ok(buffer)
+}
+
+fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
+    let stdin_flags = fd_entry_of(fd)
+        .ok()
+        .and_then(|entry| matches!(entry.kind, FdKind::Stdin).then_some(entry.flags));
+    if let Some(flags) = stdin_flags {
+        check_stdin_read_access(flags)?;
+    }
+    if iovcnt == 0 {
+        return Ok(0);
+    }
+    let iovecs = read_iovecs(iov_ptr, iovcnt)?;
+    if let Some(flags) = stdin_flags {
+        let mut buffer = [0; CONSOLE_READ_LIMIT];
+        let limit = iovecs
+            .iter()
+            .fold(0usize, |total, &(_, len)| total.saturating_add(len))
+            .min(buffer.len());
+        let received = read_console_input(flags, &mut buffer[..limit])?;
+        if received == 0 {
+            return Ok(0);
+        }
+        return Ok(scatter_iovecs(&iovecs, &buffer[..received])? as isize);
+    }
+    if let Ok(socket) = crate::net::Socket::from_fd(fd) {
+        if let crate::net::Socket::Udp(udp) = socket.as_ref() {
+            let capacity = iovecs.iter()
+                .fold(0usize, |sum, &(_, len)| sum.saturating_add(len))
+                .min(MAX_IPV4_UDP_PAYLOAD);
+            if capacity == 0 {
+                return Ok(0);
+            }
+            let mut buffer = udp_iovec_buffer(capacity)?;
+            let (received, _) = crate::net::recv_udp(udp, &mut buffer)?;
+            return Ok(scatter_iovecs(&iovecs, &buffer[..received])? as isize);
+        }
+    }
+
     let mut total = 0usize;
-    for i in 0..iovcnt {
-        let base = u64::from_le_bytes(raw[i * 16..i * 16 + 8].try_into().unwrap()) as usize;
-        let len = u64::from_le_bytes(raw[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as usize;
+    for (base, len) in iovecs {
         if len == 0 {
             continue;
         }
@@ -1944,10 +2408,13 @@ fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
 
 /// sys_write: Write to a file descriptor.
 fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
-    if count == 0 {
-        return Ok(0);
-    }
-    let entry = fd_entry_of(fd)?;
+    let entry = match fd_entry_of(fd) {
+        Ok(entry) if matches!(entry.kind, FdKind::Epoll(_)) => return Err(AxError::InvalidInput),
+        _ if count == 0 => return Ok(0),
+        Ok(entry) => entry,
+        Err(AxError::BadFileDescriptor) => return crate::net::sys_send(fd, buf_ptr, count, 0),
+        Err(error) => return Err(error),
+    };
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
     let buf = read_user_vec(&pcb_guard, buf_ptr, count)?;
@@ -1983,16 +2450,17 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
                 return Err(AxError::BadFileDescriptor);
             }
             let off = if entry.flags & O_APPEND != 0 {
-                memfs::metadata(&entry.path).map(|m| m.size as usize).unwrap_or(0)
+                entry.file_system.metadata(&entry.path).map(|m| m.size as usize).unwrap_or(0)
             } else {
                 *entry.offset.lock() as usize
             };
-            memfs::write_at(&entry.path, off, &buf).ok_or(AxError::Io)?;
+            entry.file_system.write_at(&entry.path, off, &buf).ok_or(AxError::Io)?;
             *entry.offset.lock() = (off + buf.len()) as u64;
             Ok(buf.len() as isize)
         }
         FdKind::Dir => Err(AxError::IsADirectory),
         FdKind::Null | FdKind::Zero => Ok(buf.len() as isize),
+        FdKind::Epoll(_) => Err(AxError::InvalidInput),
         FdKind::Stdin | FdKind::PipeRead(_) => Err(AxError::BadFileDescriptor),
     }
 }
@@ -2008,7 +2476,7 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
     let pcb = current_pcb();
     let guard = pcb.lock();
     let buf = read_user_vec(&guard, buf_ptr, count)?;
-    memfs::write_at(&entry.path, offset as usize, &buf).ok_or(AxError::Io)?;
+    entry.file_system.write_at(&entry.path, offset as usize, &buf).ok_or(AxError::Io)?;
     Ok(buf.len() as isize)
 }
 
@@ -2016,15 +2484,35 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
     if iovcnt == 0 {
         return Ok(0);
     }
-    let pcb = current_pcb();
-    let guard = pcb.lock();
-    let raw = read_user_vec(&guard, iov_ptr, iovcnt * 16)?;
-    drop(guard);
-
+    let iovecs = read_iovecs(iov_ptr, iovcnt)?;
+    if let Ok(socket) = crate::net::Socket::from_fd(fd) {
+        if let crate::net::Socket::Udp(udp) = socket.as_ref() {
+            let size = iovecs.iter()
+                .try_fold(0usize, |sum, &(_, len)| sum.checked_add(len))
+                .filter(|&size| size <= MAX_IPV4_UDP_PAYLOAD)
+                .ok_or_else(|| linux_err(LinuxError::EMSGSIZE))?;
+            if size == 0 {
+                return Ok(0);
+            }
+            let mut buffer = udp_iovec_buffer(size)?;
+            {
+                let pcb = current_pcb();
+                let guard = pcb.lock();
+                let aspace = guard.aspace.lock();
+                let mut start = 0;
+                for &(base, len) in &iovecs {
+                    if len != 0 {
+                        aspace.read(VirtAddr::from_usize(base), &mut buffer[start..start + len])
+                            .map_err(|_| AxError::BadAddress)?;
+                        start += len;
+                    }
+                }
+            }
+            return Ok(crate::net::send_udp(udp, &buffer)? as isize);
+        }
+    }
     let mut total = 0usize;
-    for i in 0..iovcnt {
-        let base = u64::from_le_bytes(raw[i * 16..i * 16 + 8].try_into().unwrap()) as usize;
-        let len = u64::from_le_bytes(raw[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as usize;
+    for (base, len) in iovecs {
         if len == 0 {
             continue;
         }
@@ -2034,48 +2522,37 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
     Ok(total as isize)
 }
 
-/// Resolve a path against a dirfd (or the process cwd).
-fn resolve_at(dirfd: usize, path: &str) -> AxResult<String> {
-    if path.is_empty() {
-        return Err(AxError::NotFound);
-    }
-    let pcb = current_pcb();
-    let guard = pcb.lock();
-    let cwd = guard.cwd.lock().clone();
-    let base = if path.starts_with('/') {
-        String::from("/")
-    } else if dirfd as isize == AT_FDCWD {
-        cwd.clone()
-    } else {
-        match guard.fd_table.lock().get(dirfd) {
-            Some(e) if matches!(e.kind, FdKind::Dir) => e.path.clone(),
-            Some(_) => return Err(AxError::NotADirectory),
-            None => return Err(AxError::BadFileDescriptor),
-        }
-    };
-    Ok(memfs::resolve(&cwd, &base, path))
+/// Resolve path names using the directory descriptor's backing filesystem.
+fn resolve_at(dirfd: usize, path: &str) -> AxResult<memfs::ResolvedPath> {
+    resolve_at_with(dirfd, path, true)
 }
 
-/// Resolve everything but the final component (lstat/unlink/rename semantics).
-fn resolve_at_nofollow(dirfd: usize, path: &str) -> AxResult<String> {
+fn resolve_at_nofollow(dirfd: usize, path: &str) -> AxResult<memfs::ResolvedPath> {
+    resolve_at_with(dirfd, path, false)
+}
+
+fn resolve_at_with(dirfd: usize, path: &str, follow_final: bool) -> AxResult<memfs::ResolvedPath> {
     if path.is_empty() {
         return Err(AxError::NotFound);
     }
+    if path.starts_with('/') {
+        return Ok(memfs::resolve_from("/", &memfs::FileSystem::default(), path, follow_final));
+    }
     let pcb = current_pcb();
-    let guard = pcb.lock();
-    let cwd = guard.cwd.lock().clone();
-    let base = if path.starts_with('/') {
-        String::from("/")
-    } else if dirfd as isize == AT_FDCWD {
-        cwd.clone()
-    } else {
-        match guard.fd_table.lock().get(dirfd) {
-            Some(e) if matches!(e.kind, FdKind::Dir) => e.path.clone(),
-            Some(_) => return Err(AxError::NotADirectory),
-            None => return Err(AxError::BadFileDescriptor),
+    let (base, file_system) = {
+        let guard = pcb.lock();
+        if dirfd as isize == AT_FDCWD {
+            let cwd = guard.cwd.lock().clone();
+            (cwd.name, cwd.file_system)
+        } else {
+            match guard.fd_table.lock().get(dirfd) {
+                Some(e) if matches!(e.kind, FdKind::Dir) => (e.path.clone(), e.file_system.clone()),
+                Some(_) => return Err(AxError::NotADirectory),
+                None => return Err(AxError::BadFileDescriptor),
+            }
         }
     };
-    Ok(memfs::resolve_no_follow(&cwd, &base, path))
+    Ok(memfs::resolve_from(&base, &file_system, path, follow_final))
 }
 
 /// sys_openat: Open a file relative to a directory fd.
@@ -2085,7 +2562,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
         let guard = pcb.lock();
         read_user_string(&guard, path_ptr, 4096)?
     };
-    let path = resolve_at(dirfd, &path)?;
+    let memfs::ResolvedPath { name: path, file_system } = resolve_at(dirfd, &path)?;
     let flags = flags as u32;
 
     let kind = match path.as_str() {
@@ -2126,7 +2603,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
         return Ok(fd as isize);
     }
 
-    let existed = memfs::exists(&path);
+    let existed = file_system.exists(&path);
     if !existed {
         if flags & O_CREAT == 0 {
             return Err(AxError::NotFound);
@@ -2135,35 +2612,35 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
             Some(0) | None => "/",
             Some(i) => &path[..i],
         };
-        if !memfs::is_dir(parent) {
+        if !file_system.is_dir(parent) {
             return Err(AxError::NotFound);
         }
-        if !memfs::create_file(&path) {
+        if !file_system.create_file(&path) {
             return Err(AxError::Io);
         }
     } else if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
         return Err(AxError::AlreadyExists);
     }
 
-    let meta = memfs::metadata(&path).ok_or(AxError::NotFound)?;
+    let meta = file_system.metadata(&path).ok_or(AxError::NotFound)?;
     if meta.is_dir {
         if flags & (O_WRONLY | O_RDWR) != 0 {
             return Err(AxError::IsADirectory);
         }
         let fd = fd_table
-            .alloc_entry(flags, path, FdKind::Dir)
+            .alloc_fs_entry(flags, path, FdKind::Dir, file_system)
             .ok_or(AxError::NoMemory)?;
         return Ok(fd as isize);
     }
     if flags & O_DIRECTORY != 0 {
         return Err(AxError::NotADirectory);
     }
-    if flags & O_TRUNC != 0 {
-        memfs::truncate(&path, 0);
+    if flags & O_TRUNC != 0 && !file_system.truncate(&path, 0) {
+        return Err(AxError::Io);
     }
 
     let fd = fd_table
-        .alloc_entry(flags, path, FdKind::File)
+        .alloc_fs_entry(flags, path, FdKind::File, file_system)
         .ok_or(AxError::NoMemory)?;
     if let Some(entry) = fd_table.get_mut(fd) {
         if flags & O_APPEND != 0 {
@@ -2284,19 +2761,23 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
 /// Size of `path` for `lseek(SEEK_END)`: a synthetic `/proc` file reports the
 /// length of the content it would generate, everything else comes from the
 /// memory/ext4 filesystem.
-fn file_size(path: &str) -> i64 {
+fn file_size(entry: &process::FdEntry) -> i64 {
+    let path = &entry.path;
     let pcb = current_pcb();
     let guard = pcb.lock();
     match crate::procfs::lookup(&guard, path) {
         Some(entry) => entry.size as i64,
-        None => memfs::metadata(path).map(|m| m.size as i64).unwrap_or(0),
+        None => entry.file_system.metadata(path).map(|m| m.size as i64).unwrap_or(0),
     }
 }
 
 /// sys_lseek: Seek to a position in a file.
 fn sys_lseek(fd: usize, offset: i64, whence: usize) -> AxResult<isize> {
     let entry = fd_entry_of(fd)?;
-    let size = file_size(&entry.path);
+    if matches!(entry.kind, FdKind::Epoll(_)) {
+        return Err(linux_err(LinuxError::ESPIPE));
+    }
+    let size = file_size(&entry);
     let base = match whence {
         0 => 0,
         1 => *entry.offset.lock() as i64,
@@ -2316,7 +2797,22 @@ fn sys_lseek(fd: usize, offset: i64, whence: usize) -> AxResult<isize> {
 fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
     const TIOCGWINSZ: usize = 0x5413;
     const FIONBIO: usize = 0x5421;
-    let entry = fd_entry_of(fd)?;
+    if request == FIONBIO {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let mut flags = [0; core::mem::size_of::<i32>()];
+        let copied = guard.aspace.lock().read(VirtAddr::from_usize(arg), &mut flags)
+            .map_err(|_| AxError::BadAddress);
+        // Keep validation and the update under one FD-table lock, without
+        // nesting it inside the address-space lock.
+        let mut fd_table = guard.fd_table.lock();
+        fd_table.fd_flags(fd)?;
+        copied?;
+        fd_table.set_nonblocking(fd, i32::from_ne_bytes(flags) != 0)?;
+        return Ok(0);
+    }
+
+    fd_entry_of(fd)?;
     match request {
         TIOCGWINSZ => {
             let pcb = current_pcb();
@@ -2325,10 +2821,6 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
             ws[0..2].copy_from_slice(&24u16.to_le_bytes()); // rows
             ws[2..4].copy_from_slice(&80u16.to_le_bytes()); // cols
             write_user_bytes(&guard, arg, &ws)?;
-            Ok(0)
-        }
-        FIONBIO => {
-            let _ = entry;
             Ok(0)
         }
         0x5401 => Ok(0), // TCGETS: accept default termios
@@ -2380,11 +2872,12 @@ fn encode_stat(info: StatInfo) -> [u8; 128] {
 fn stat_for_path(
     guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
     path: &str,
+    file_system: &memfs::FileSystem,
 ) -> AxResult<StatInfo> {
     // 阶段 8: a `/proc` pseudo file exists even though no filesystem has it.
     if let Some(entry) = crate::procfs::lookup(guard, path) {
         return Ok(StatInfo {
-            ino: memfs::ino(path),
+            ino: file_system.ino(path),
             mode: if entry.is_dir {
                 S_IFDIR | 0o555
             } else {
@@ -2398,7 +2891,7 @@ fn stat_for_path(
             rdev: 0,
         });
     }
-    let m = memfs::metadata(path).ok_or(AxError::NotFound)?;
+    let m = file_system.metadata(path).ok_or(AxError::NotFound)?;
     Ok(StatInfo {
         ino: m.ino,
         mode: m.mode,
@@ -2414,11 +2907,10 @@ fn stat_for_path(
 fn stat_for_fd(
     guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
     fd: usize,
-    kind: &FdKind,
-    path: &str,
+    entry: &process::FdEntry,
 ) -> AxResult<StatInfo> {
-    match kind {
-        FdKind::File | FdKind::Dir => stat_for_path(guard, path),
+    match &entry.kind {
+        FdKind::File | FdKind::Dir => stat_for_path(guard, &entry.path, &entry.file_system),
         FdKind::Stdout | FdKind::StdErr | FdKind::Null | FdKind::Zero => Ok(StatInfo {
             ino: 0x100 + fd as u64,
             mode: S_IFCHR | 0o666,
@@ -2449,6 +2941,16 @@ fn stat_for_fd(
             blocks: 0,
             rdev: 0,
         }),
+        FdKind::Epoll(_) => Ok(StatInfo {
+            ino: 0x500,
+            mode: 0o600,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            blocks: 0,
+            rdev: 0,
+        }),
         FdKind::Stdin => Ok(StatInfo {
             ino: 0x100 + fd as u64,
             mode: S_IFCHR | 0o666,
@@ -2468,7 +2970,7 @@ fn sys_fstat(fd: usize, stat_ptr: usize) -> AxResult<isize> {
     let guard = pcb.lock();
     let entry = guard.fd_table.lock().get(fd).cloned();
     let info = match entry {
-        Some(e) => stat_for_fd(&guard, fd, &e.kind, &e.path)?,
+        Some(e) => stat_for_fd(&guard, fd, &e)?,
         None => {
             if guard.fd_table.lock().get_socket(fd).is_some() {
                 StatInfo {
@@ -2506,13 +3008,13 @@ fn sys_newfstatat(
     let info = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
         let guard = pcb.lock();
         match guard.fd_table.lock().get(dirfd).cloned() {
-            Some(e) => stat_for_fd(&guard, dirfd, &e.kind, &e.path)?,
+            Some(e) => stat_for_fd(&guard, dirfd, &e)?,
             None => return Err(AxError::BadFileDescriptor),
         }
     } else {
         let path = resolve_at(dirfd, &path)?;
         let guard = pcb.lock();
-        stat_for_path(&guard, &path)?
+        stat_for_path(&guard, &path, &path.file_system)?
     };
 
     let guard = pcb.lock();
@@ -2536,7 +3038,7 @@ fn sys_statx(
     let path = resolve_at(dirfd, &path)?;
     let info = {
         let guard = pcb.lock();
-        stat_for_path(&guard, &path)?
+        stat_for_path(&guard, &path, &path.file_system)?
     };
     let now = axhal::time::wall_time().as_secs() as i64;
 
@@ -2565,7 +3067,7 @@ fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize) -> AxResult<isize> 
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at(dirfd, &path)?;
-    if memfs::exists(&path) {
+    if path.file_system.exists(&path) {
         Ok(0)
     } else {
         Err(AxError::NotFound)
@@ -2586,7 +3088,7 @@ fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
     };
     let names = match proc_names {
         Some(names) => names,
-        None => memfs::list_dir(&entry.path).ok_or(AxError::NotADirectory)?,
+        None => entry.file_system.list_dir(&entry.path).ok_or(AxError::NotADirectory)?,
     };
     let start = *entry.offset.lock() as usize;
 
@@ -2624,7 +3126,11 @@ fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
         } else {
             alloc::format!("{}/{}", entry.path, name)
         };
-        let ino = memfs::ino(&full);
+        let ino = if name == ".." {
+            memfs::filesystem(&full).ino(&full)
+        } else {
+            entry.file_system.ino(&full)
+        };
 
         let base = out.len();
         out.resize(base + reclen, 0);
@@ -2655,7 +3161,7 @@ fn sys_chdir(path_ptr: usize) -> AxResult<isize> {
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at(AT_FDCWD as usize, &path)?;
-    if !memfs::is_dir(&path) {
+    if !path.file_system.is_dir(&path) {
         return Err(AxError::NotADirectory);
     }
     let guard = pcb.lock();
@@ -2706,10 +3212,10 @@ fn sys_mkdirat(dirfd: usize, path_ptr: usize, _mode: usize) -> AxResult<isize> {
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at(dirfd, &path)?;
-    if memfs::exists(&path) {
+    if path.file_system.exists(&path) {
         return Err(AxError::AlreadyExists);
     }
-    if memfs::create_dir(&path) {
+    if path.file_system.create_dir(&path) {
         Ok(0)
     } else {
         Err(AxError::NotFound)
@@ -2724,17 +3230,20 @@ fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<isize> 
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at_nofollow(dirfd, &path)?;
-    let is_dir = memfs::is_dir(&path);
+    let is_dir = path.file_system.is_dir(&path);
     if flags & AT_REMOVEDIR != 0 {
+        if memfs::mount_covers_path(&path) {
+            return Err(linux_err(LinuxError::EBUSY));
+        }
         if !is_dir {
             return Err(AxError::NotADirectory);
         }
-        if memfs::remove_dir(&path) { Ok(0) } else { Err(AxError::DirectoryNotEmpty) }
+        if path.file_system.remove_dir(&path) { Ok(0) } else { Err(AxError::DirectoryNotEmpty) }
     } else {
         if is_dir {
             return Err(AxError::IsADirectory);
         }
-        if memfs::remove_file(&path) { Ok(0) } else { Err(AxError::NotFound) }
+        if path.file_system.remove_file(&path) { Ok(0) } else { Err(AxError::NotFound) }
     }
 }
 
@@ -2755,13 +3264,16 @@ fn sys_linkat(
     };
     let old = resolve_at_nofollow(olddirfd, &old)?;
     let new = resolve_at_nofollow(newdirfd, &new)?;
-    if !memfs::exists(&old) {
+    if !old.file_system.exists(&old) {
         return Err(AxError::NotFound);
     }
-    if memfs::exists(&new) {
+    if new.file_system.exists(&new) {
         return Err(AxError::AlreadyExists);
     }
-    if memfs::link(&old, &new) { Ok(0) } else { Err(AxError::Io) }
+    if !old.file_system.same_as(&new.file_system) {
+        return Err(linux_err(LinuxError::EXDEV));
+    }
+    if old.file_system.link(&old, &new) { Ok(0) } else { Err(AxError::Io) }
 }
 
 fn sys_renameat(
@@ -2780,34 +3292,64 @@ fn sys_renameat(
     };
     let old = resolve_at_nofollow(olddirfd, &old)?;
     let new = resolve_at_nofollow(newdirfd, &new)?;
-    if !memfs::exists(&old) {
+    if !old.file_system.exists(&old) {
         return Err(AxError::NotFound);
     }
-    if memfs::rename(&old, &new) { Ok(0) } else { Err(AxError::Io) }
+    if !old.file_system.same_as(&new.file_system) {
+        return Err(linux_err(LinuxError::EXDEV));
+    }
+    if memfs::mount_covers_path(&old) || memfs::mount_covers_path(&new) {
+        return Err(linux_err(LinuxError::EBUSY));
+    }
+    if old.file_system.rename(&old, &new) { Ok(0) } else { Err(AxError::Io) }
 }
 
-/// sys_mount: Mount a filesystem.
-fn sys_mount(source_ptr: usize, target_ptr: usize, fstype_ptr: usize, flags: usize) -> AxResult<isize> {
-    let pcb = current_pcb();
-    let pcb_guard = pcb.lock();
-
-    let source = read_user_string(&pcb_guard, source_ptr, 256).unwrap_or_default();
-    let target = read_user_string(&pcb_guard, target_ptr, 256).unwrap_or_default();
-    let fstype = read_user_string(&pcb_guard, fstype_ptr, 32).unwrap_or_default();
-
-    axlog::debug!("mount: source={}, target={}, fstype={}, flags={:#x}", source, target, fstype, flags);
-
-    // For now, just return success. A full implementation would call axfs mount API.
+/// Mount a new RAM filesystem over an existing directory.
+fn sys_mount(
+    source_ptr: usize,
+    target_ptr: usize,
+    fstype_ptr: usize,
+    flags: usize,
+    data_ptr: usize,
+) -> AxResult<isize> {
+    if flags != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let (target, fstype) = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        if source_ptr != 0 {
+            read_user_string(&guard, source_ptr, 4096)?;
+        }
+        if data_ptr != 0 && !read_user_string(&guard, data_ptr, 4096)?.is_empty() {
+            return Err(AxError::InvalidInput);
+        }
+        (
+            read_user_string(&guard, target_ptr, 4096)?,
+            read_user_string(&guard, fstype_ptr, 32)?,
+        )
+    };
+    if !matches!(fstype.as_str(), "tmpfs" | "ramfs") {
+        return Err(linux_err(LinuxError::ENODEV));
+    }
+    let target = resolve_at(AT_FDCWD as usize, &target)?;
+    memfs::mount_memory(&target)?;
     Ok(0)
 }
 
-/// sys_umount2: Unmount a filesystem.
+/// Unmount a RAM filesystem and uncover the original directory.
 fn sys_umount2(target_ptr: usize, flags: usize) -> AxResult<isize> {
-    let pcb = current_pcb();
-    let pcb_guard = pcb.lock();
-    let target = read_user_string(&pcb_guard, target_ptr, 256).unwrap_or_default();
-
-    axlog::debug!("umount2: target={}, flags={:#x}", target, flags);
+    if flags != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let target = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        read_user_string(&guard, target_ptr, 4096)?
+    };
+    // The busy check counts filesystem references, so keep only the resolved name.
+    let target = resolve_at(AT_FDCWD as usize, &target)?.name;
+    memfs::unmount(&target)?;
     Ok(0)
 }
 
@@ -2822,9 +3364,9 @@ fn sys_symlinkat(target_ptr: usize, newdirfd: usize, linkpath_ptr: usize) -> AxR
         )
     };
     let linkpath = resolve_at_nofollow(newdirfd, &linkpath)?;
-    if memfs::create_symlink(&target, &linkpath) {
+    if linkpath.file_system.create_symlink(&target, &linkpath) {
         Ok(0)
-    } else if memfs::exists(&linkpath) {
+    } else if linkpath.file_system.exists(&linkpath) {
         Err(AxError::AlreadyExists)
     } else {
         Err(AxError::NotFound)
@@ -2847,12 +3389,12 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, bufsiz: usize) 
         // than a string comparison.
         let guard = pcb.lock();
         guard.exe_path.lock().clone()
-    } else if let Some(t) = memfs::read_link(&path) {
+    } else if let Some(t) = path.file_system.read_link(&path) {
         t
     } else if crate::procfs::lookup(&pcb.lock(), &path).is_some() {
         // A synthetic regular file, not a symbolic link.
         return Err(AxError::InvalidInput);
-    } else if memfs::exists(&path) {
+    } else if path.file_system.exists(&path) {
         return Err(AxError::InvalidInput);
     } else {
         return Err(AxError::NotFound);
@@ -2872,10 +3414,10 @@ fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, _flags: usize) -> Ax
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at(dirfd, &path)?;
-    if !memfs::exists(&path) {
+    if !path.file_system.exists(&path) {
         return Err(AxError::NotFound);
     }
-    memfs::set_mode(&path, mode as u32);
+    path.file_system.set_mode(&path, mode as u32);
     Ok(0)
 }
 
@@ -2885,7 +3427,7 @@ fn sys_fchmod(fd: usize, mode: usize) -> AxResult<isize> {
     if !matches!(entry.kind, FdKind::File | FdKind::Dir) {
         return Err(AxError::InvalidInput);
     }
-    memfs::set_mode(&entry.path, mode as u32);
+    entry.file_system.set_mode(&entry.path, mode as u32);
     Ok(0)
 }
 
@@ -2897,20 +3439,20 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, owner: usize, group: usize, _flag
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at(dirfd, &path)?;
-    let meta = memfs::metadata(&path).ok_or(AxError::NotFound)?;
+    let meta = path.file_system.metadata(&path).ok_or(AxError::NotFound)?;
     let uid = if owner == usize::MAX { meta.uid } else { owner as u32 };
     let gid = if group == usize::MAX { meta.gid } else { group as u32 };
-    memfs::set_owner(&path, uid, gid);
+    path.file_system.set_owner(&path, uid, gid);
     Ok(0)
 }
 
 /// sys_fchown: Change file ownership by fd.
 fn sys_fchown(fd: usize, owner: usize, group: usize) -> AxResult<isize> {
     let entry = fd_entry_of(fd)?;
-    let meta = memfs::metadata(&entry.path).ok_or(AxError::NotFound)?;
+    let meta = entry.file_system.metadata(&entry.path).ok_or(AxError::NotFound)?;
     let uid = if owner == usize::MAX { meta.uid } else { owner as u32 };
     let gid = if group == usize::MAX { meta.gid } else { group as u32 };
-    memfs::set_owner(&entry.path, uid, gid);
+    entry.file_system.set_owner(&entry.path, uid, gid);
     Ok(0)
 }
 
@@ -2922,11 +3464,11 @@ fn sys_truncate(path_ptr: usize, length: usize) -> AxResult<isize> {
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at(AT_FDCWD as usize, &path)?;
-    let meta = memfs::metadata(&path).ok_or(AxError::NotFound)?;
+    let meta = path.file_system.metadata(&path).ok_or(AxError::NotFound)?;
     if meta.is_dir {
         return Err(AxError::IsADirectory);
     }
-    if !memfs::truncate(&path, length) {
+    if !path.file_system.truncate(&path, length) {
         return Err(AxError::Io);
     }
     Ok(0)
@@ -2941,7 +3483,7 @@ fn sys_ftruncate(fd: usize, length: usize) -> AxResult<isize> {
     if !matches!(entry.kind, FdKind::File) {
         return Err(AxError::InvalidInput);
     }
-    if !memfs::truncate(&entry.path, length) {
+    if !entry.file_system.truncate(&entry.path, length) {
         return Err(AxError::Io);
     }
     Ok(0)

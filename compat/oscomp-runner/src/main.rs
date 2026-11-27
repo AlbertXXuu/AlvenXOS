@@ -35,6 +35,7 @@ mod elf_loader;
 mod syscall;
 mod task;
 mod net;
+mod epoll;
 mod memfs;
 // 阶段 8: synthetic /proc (`/proc/self/{exe,cmdline,comm,stat,status}`).
 mod procfs;

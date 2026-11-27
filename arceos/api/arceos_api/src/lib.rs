@@ -268,7 +268,7 @@ pub mod fs {
 
 /// Networking primitives for TCP/UDP communication.
 pub mod net {
-    use crate::{AxResult, io::AxPollState};
+    use crate::{AxError, AxResult, io::AxPollState};
     use core::net::{IpAddr, SocketAddr};
 
     define_api_type! {
@@ -290,6 +290,8 @@ pub mod net {
         pub fn ax_tcp_peer_addr(socket: &AxTcpSocketHandle) -> AxResult<SocketAddr>;
         /// Moves this TCP socket into or out of nonblocking mode.
         pub fn ax_tcp_set_nonblocking(socket: &AxTcpSocketHandle, nonblocking: bool) -> AxResult;
+        /// Returns the current blocking mode of this socket.
+        pub fn ax_tcp_is_nonblocking(socket: &AxTcpSocketHandle) -> bool;
 
         /// Connects the TCP socket to the given address and port.
         pub fn ax_tcp_connect(handle: &AxTcpSocketHandle, addr: SocketAddr) -> AxResult;
@@ -310,6 +312,13 @@ pub mod net {
         pub fn ax_tcp_recv(socket: &AxTcpSocketHandle, buf: &mut [u8]) -> AxResult<usize>;
         /// Returns whether the TCP socket is readable or writable.
         pub fn ax_tcp_poll(socket: &AxTcpSocketHandle) -> AxResult<AxPollState>;
+        /// Returns readiness and the pending-error and terminal flags from one connect snapshot.
+        pub fn ax_tcp_poll_with_connect_status(socket: &AxTcpSocketHandle) -> AxResult<(AxPollState, bool, bool)>;
+        /// Offer the pending error to the caller and consume it only on a successful copy.
+        pub fn ax_tcp_copy_connect_error(
+            socket: &AxTcpSocketHandle,
+            copyout: &mut dyn FnMut(Option<AxError>) -> bool,
+        ) -> bool;
         /// Closes the connection on the TCP socket.
         pub fn ax_tcp_shutdown(socket: &AxTcpSocketHandle) -> AxResult;
 
@@ -323,6 +332,8 @@ pub mod net {
         pub fn ax_udp_peer_addr(socket: &AxUdpSocketHandle) -> AxResult<SocketAddr>;
         /// Moves this UDP socket into or out of nonblocking mode.
         pub fn ax_udp_set_nonblocking(socket: &AxUdpSocketHandle, nonblocking: bool) -> AxResult;
+        /// Returns the current blocking mode of this socket.
+        pub fn ax_udp_is_nonblocking(socket: &AxUdpSocketHandle) -> bool;
 
         /// Binds the UDP socket to the given address and port.
         pub fn ax_udp_bind(socket: &AxUdpSocketHandle, addr: SocketAddr) -> AxResult;

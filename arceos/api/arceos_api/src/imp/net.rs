@@ -1,5 +1,5 @@
 use crate::io::AxPollState;
-use axerrno::AxResult;
+use axerrno::{AxError, AxResult};
 use axnet::{UdpSocket, TcpSocket};
 use core::net::{IpAddr, SocketAddr};
 
@@ -28,6 +28,10 @@ pub fn ax_tcp_peer_addr(socket: &AxTcpSocketHandle) -> AxResult<SocketAddr> {
 pub fn ax_tcp_set_nonblocking(socket: &AxTcpSocketHandle, nonblocking: bool) -> AxResult {
     socket.0.set_nonblocking(nonblocking);
     Ok(())
+}
+
+pub fn ax_tcp_is_nonblocking(socket: &AxTcpSocketHandle) -> bool {
+    socket.0.is_nonblocking()
 }
 
 pub fn ax_tcp_connect(socket: &AxTcpSocketHandle, addr: SocketAddr) -> AxResult {
@@ -60,6 +64,17 @@ pub fn ax_tcp_poll(socket: &AxTcpSocketHandle) -> AxResult<AxPollState> {
     socket.0.poll()
 }
 
+pub fn ax_tcp_poll_with_connect_status(socket: &AxTcpSocketHandle) -> AxResult<(AxPollState, bool, bool)> {
+    socket.0.poll_with_connect_status()
+}
+
+pub fn ax_tcp_copy_connect_error(
+    socket: &AxTcpSocketHandle,
+    copyout: &mut dyn FnMut(Option<AxError>) -> bool,
+) -> bool {
+    socket.0.copy_connect_error(copyout)
+}
+
 pub fn ax_tcp_shutdown(socket: &AxTcpSocketHandle) -> AxResult {
     socket.0.shutdown()
 }
@@ -83,6 +98,10 @@ pub fn ax_udp_peer_addr(socket: &AxUdpSocketHandle) -> AxResult<SocketAddr> {
 pub fn ax_udp_set_nonblocking(socket: &AxUdpSocketHandle, nonblocking: bool) -> AxResult {
     socket.0.set_nonblocking(nonblocking);
     Ok(())
+}
+
+pub fn ax_udp_is_nonblocking(socket: &AxUdpSocketHandle) -> bool {
+    socket.0.is_nonblocking()
 }
 
 pub fn ax_udp_bind(socket: &AxUdpSocketHandle, addr: SocketAddr) -> AxResult {

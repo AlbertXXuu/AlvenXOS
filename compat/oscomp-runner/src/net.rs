@@ -8,12 +8,13 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use axerrno::{AxError, AxResult};
-use axstd::net::{TcpListener, TcpStream, UdpSocket, SocketAddr, Ipv4Addr, SocketAddrV4};
-use axstd::sync::Mutex;
+use axerrno::{AxError, AxResult, LinuxError};
+use axhal::paging::MappingFlags;
+use axstd::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use axstd::os::arceos::api::net::{self as api, AxTcpSocketHandle, AxUdpSocketHandle};
 use memory_addr::VirtAddr;
 
-use crate::process::{FdKind, MemPipe, ProcessControlBlock, FdTable, O_RDWR};
+use crate::process::{FdKind, MemPipe, O_RDWR};
 
 /// Create a connected AF_UNIX stream socket pair backed by two in-kernel
 /// byte queues.  Each endpoint can both read and write.
@@ -103,454 +104,483 @@ const IPPROTO_UDP: usize = 17;
 /// SHUT_RDWR constant
 const SHUT_RDWR: usize = 2;
 
-/// A socket that can be stored in the fd table.
+// IPv4 sockets keep the same handle across bind, listen and connect. A
+// duplicated or inherited file descriptor therefore observes the same state.
 pub enum Socket {
-    TcpListener(Mutex<TcpListener>),
-    TcpStream(Mutex<TcpStream>),
-    Udp(Mutex<UdpSocket>),
+    Tcp(AxTcpSocketHandle),
+    Udp(AxUdpSocketHandle),
+}
+
+pub(crate) struct SocketPoll {
+    readable: bool,
+    writable: bool,
+    error: bool,
+    hung_up: bool,
+}
+
+impl SocketPoll {
+    pub(crate) const READ: u32 = 0x0001 | 0x0040; // POLLIN | POLLRDNORM
+    pub(crate) const WRITE: u32 = 0x0004 | 0x0100; // POLLOUT | POLLWRNORM
+    pub(crate) const ERROR: u32 = 0x0008;
+    pub(crate) const HANG_UP: u32 = 0x0010;
+
+    /// ppoll and epoll use the same requestable bits and unconditional errors.
+    pub(crate) fn events(&self, requested: u32) -> u32 {
+        let mut events = 0;
+        if self.readable {
+            events |= requested & Self::READ;
+        }
+        if self.writable {
+            events |= requested & Self::WRITE;
+        }
+        if self.error {
+            events |= Self::ERROR;
+        }
+        if self.hung_up {
+            events |= Self::HANG_UP;
+        }
+        events
+    }
+}
+
+pub(crate) fn poll_interfaces() -> AxResult<()> {
+    api::ax_poll_interfaces().map_err(AxError::from)
 }
 
 impl Socket {
-    /// Add this socket to the current process's fd table.
-    ///
-    /// `flags` carries the descriptor flags requested at creation time
-    /// (`SOCK_CLOEXEC` / `SOCK_NONBLOCK`); they are stored with the descriptor so
-    /// that `execve()` can honour `CLOEXEC`.
-    pub fn add_to_fd_table(self, flags: u32) -> AxResult<usize> {
+    fn add_to_fd_table(self, flags: u32) -> AxResult<usize> {
         let pcb = crate::task::current_pcb();
-        let mut pcb_guard = pcb.lock();
-        let mut fd_table = pcb_guard.fd_table.lock();
-        let fd = fd_table.alloc_net_fd()
-            .ok_or(AxError::WouldBlock)?;
-        fd_table.set_socket(fd, Arc::new(self), flags);
+        let guard = pcb.lock();
+        let mut table = guard.fd_table.lock();
+        let fd = table.alloc_net_fd().ok_or(AxError::from(LinuxError::EMFILE))?;
+        table.set_socket(fd, Arc::new(self), O_RDWR | flags);
         Ok(fd)
     }
 
-    /// Get a socket from the current process's fd table by fd.
-    pub fn from_fd(fd: usize) -> AxResult<Arc<Socket>> {
+    pub(crate) fn from_fd(fd: usize) -> AxResult<Arc<Self>> {
         let pcb = crate::task::current_pcb();
-        let pcb_guard = pcb.lock();
-        let fd_table = pcb_guard.fd_table.lock();
-        fd_table.get_socket(fd).cloned()
-            .ok_or(AxError::BadFileDescriptor)
+        let guard = pcb.lock();
+        let table = guard.fd_table.lock();
+        table.fd_flags(fd)?;
+        table.get_socket(fd).cloned().ok_or(AxError::from(LinuxError::ENOTSOCK))
+    }
+
+    pub(crate) fn set_nonblocking(&self, nonblocking: bool) -> AxResult {
+        match self {
+            Self::Tcp(socket) => api::ax_tcp_set_nonblocking(socket, nonblocking),
+            Self::Udp(socket) => api::ax_udp_set_nonblocking(socket, nonblocking),
+        }.map_err(AxError::from)
+    }
+
+    pub(crate) fn is_nonblocking(&self) -> bool {
+        match self {
+            Self::Tcp(socket) => api::ax_tcp_is_nonblocking(socket),
+            Self::Udp(socket) => api::ax_udp_is_nonblocking(socket),
+        }
+    }
+
+    pub(crate) fn poll(&self) -> AxResult<SocketPoll> {
+        let (state, error, hung_up) = match self {
+            Self::Tcp(socket) => api::ax_tcp_poll_with_connect_status(socket)?,
+            Self::Udp(socket) => (api::ax_udp_poll(socket)?, false, false),
+        };
+        Ok(SocketPoll {
+            readable: state.readable,
+            writable: state.writable,
+            error,
+            hung_up,
+        })
+    }
+
+    fn local_addr(&self) -> AxResult<SocketAddr> {
+        let result = match self {
+            Self::Tcp(socket) => api::ax_tcp_socket_addr(socket),
+            Self::Udp(socket) => api::ax_udp_socket_addr(socket),
+        };
+        match result.map_err(AxError::from) {
+            Err(AxError::NotConnected) => Ok(ANY_IPV4),
+            other => other,
+        }
+    }
+
+    fn peer_addr(&self) -> AxResult<SocketAddr> {
+        match self {
+            Self::Tcp(socket) => api::ax_tcp_peer_addr(socket),
+            Self::Udp(socket) => api::ax_udp_peer_addr(socket),
+        }.map_err(AxError::from)
     }
 }
 
-// ============================================================
-// sockaddr helpers
-// ============================================================
+const ANY_IPV4: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+const SOCKADDR_IN_LEN: usize = 16;
 
-/// C struct sockaddr_in layout (RISC-V 64-bit):
-///   sin_family: u16 (2 bytes)
-///   sin_port:   u16 (2 bytes, network byte order)
-///   sin_addr:   u32 (4 bytes, network byte order)
-///   sin_zero:   [u8; 8] (padding)
-/// Total: 16 bytes
-
-/// Read a SocketAddr from user memory at the given address.
-fn read_sockaddr(addr: usize, addrlen: usize) -> AxResult<SocketAddr> {
-    if addr == 0 || addrlen < 16 {
+fn read_sockaddr(addr: usize, len: usize) -> AxResult<SocketAddr> {
+    if len < SOCKADDR_IN_LEN {
         return Err(AxError::InvalidInput);
+    }
+    if addr == 0 {
+        return Err(AxError::BadAddress);
     }
 
     let pcb = crate::task::current_pcb();
-    let pcb_guard = pcb.lock();
-    let aspace = pcb_guard.aspace.lock();
-
-    let mut buf = [0u8; 16];
+    let guard = pcb.lock();
+    let aspace = guard.aspace.lock();
+    let mut buf = [0u8; SOCKADDR_IN_LEN];
     aspace.read(VirtAddr::from_usize(addr), &mut buf)
         .map_err(|_| AxError::BadAddress)?;
 
-    let family = u16::from_ne_bytes([buf[0], buf[1]]);
-    if family != AF_INET as u16 {
-        return Err(AxError::InvalidInput);
+    if u16::from_ne_bytes([buf[0], buf[1]]) != AF_INET as u16 {
+        return Err(AxError::from(LinuxError::EAFNOSUPPORT));
     }
-
     let port = u16::from_be_bytes([buf[2], buf[3]]);
-    let ip = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    let ip_addr = Ipv4Addr::from(ip);
-
-    Ok(SocketAddr::V4(SocketAddrV4::new(ip_addr, port)))
+    let ip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
+    Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
 }
 
-/// Write a SocketAddr to user memory at the given address.
-fn write_sockaddr(addr: usize, socket_addr: SocketAddr) -> AxResult {
+fn sockaddr_capacity(addr: usize, len_ptr: usize) -> AxResult<Option<usize>> {
     if addr == 0 {
-        return Ok(());
+        return Ok(None);
     }
+    if len_ptr == 0 {
+        return Err(AxError::BadAddress);
+    }
+    let pcb = crate::task::current_pcb();
+    let guard = pcb.lock();
+    let aspace = guard.aspace.lock();
+    let mut len = [0; 4];
+    aspace.read(VirtAddr::from_usize(len_ptr), &mut len)
+        .map_err(|_| AxError::BadAddress)?;
+    Ok(Some((u32::from_ne_bytes(len) as usize).min(SOCKADDR_IN_LEN)))
+}
 
-    let (port, ip) = match socket_addr {
-        SocketAddr::V4(v4) => (v4.port(), u32::from(*v4.ip())),
-        SocketAddr::V6(_) => return Err(AxError::InvalidInput),
+fn write_sockaddr(addr: usize, len_ptr: usize, capacity: usize, address: SocketAddr) -> AxResult {
+    let SocketAddr::V4(address) = address else {
+        return Err(AxError::from(LinuxError::EAFNOSUPPORT));
     };
-
-    let mut buf = [0u8; 16];
-    let family = AF_INET as u16;
-    buf[0..2].copy_from_slice(&family.to_ne_bytes());
-    buf[2..4].copy_from_slice(&port.to_be_bytes());
-    buf[4..8].copy_from_slice(&ip.to_be_bytes());
-    // sin_zero is already zeroed
+    let mut buf = [0u8; SOCKADDR_IN_LEN];
+    buf[0..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+    buf[2..4].copy_from_slice(&address.port().to_be_bytes());
+    buf[4..8].copy_from_slice(&address.ip().octets());
 
     let pcb = crate::task::current_pcb();
-    let pcb_guard = pcb.lock();
-    let mut aspace = pcb_guard.aspace.lock();
-    aspace.write(VirtAddr::from_usize(addr), &buf)
-        .map_err(|_| AxError::BadAddress)?;
-
-    Ok(())
+    let guard = pcb.lock();
+    let mut aspace = guard.aspace.lock();
+    if capacity != 0 {
+        aspace.write(VirtAddr::from_usize(addr), &buf[..capacity])
+            .map_err(|_| AxError::BadAddress)?;
+    }
+    aspace.write(VirtAddr::from_usize(len_ptr), &(SOCKADDR_IN_LEN as u32).to_ne_bytes())
+        .map_err(|_| AxError::BadAddress)
 }
 
-// ============================================================
-// Network syscall implementations
-// ============================================================
-
-/// sys_socket: Create a socket for communication.
-///
-/// 阶段 7：`socktype` may carry `SOCK_CLOEXEC` / `SOCK_NONBLOCK` on top of the
-/// socket type. Those bits describe the descriptor, not the protocol, so they
-/// are stripped off before matching and then recorded in the fd table -- a
-/// `SOCK_CLOEXEC` socket is closed by the next successful `execve()`.
 pub fn sys_socket(domain: usize, socktype: usize, protocol: usize) -> AxResult<isize> {
-    axlog::debug!("sys_socket <= domain={}, socktype={}, protocol={}", domain, socktype, protocol);
-
     if domain != AF_INET {
-        return Err(AxError::InvalidInput);
+        return Err(AxError::from(LinuxError::EAFNOSUPPORT));
     }
-    let fd_flags = (socktype & (SOCK_CLOEXEC | SOCK_NONBLOCK)) as u32;
-    let socktype = socktype & !(SOCK_CLOEXEC | SOCK_NONBLOCK);
-
-    match (socktype, protocol) {
-        (SOCK_STREAM, IPPROTO_TCP) | (SOCK_STREAM, 0) => {
-            let listener = TcpListener::bind("0.0.0.0:0")
-                .map_err(|_| AxError::ConnectionRefused)?;
-            Socket::TcpListener(Mutex::new(listener)).add_to_fd_table(fd_flags)
-                .map(|fd| fd as isize)
-        }
-        (SOCK_DGRAM, IPPROTO_UDP) | (SOCK_DGRAM, 0) => {
-            let udp = UdpSocket::bind("0.0.0.0:0")
-                .map_err(|_| AxError::ConnectionRefused)?;
-            Socket::Udp(Mutex::new(udp)).add_to_fd_table(fd_flags)
-                .map(|fd| fd as isize)
-        }
-        _ => Err(AxError::InvalidInput),
-    }
+    let flags = socktype & (SOCK_CLOEXEC | SOCK_NONBLOCK);
+    let socket = match (socktype & !flags, protocol) {
+        (SOCK_STREAM, IPPROTO_TCP | 0) => Socket::Tcp(api::ax_tcp_socket()),
+        (SOCK_DGRAM, IPPROTO_UDP | 0) => Socket::Udp(api::ax_udp_socket()),
+        _ => return Err(AxError::InvalidInput),
+    };
+    socket.set_nonblocking(flags & SOCK_NONBLOCK != 0)?;
+    socket.add_to_fd_table(flags as u32).map(|fd| fd as isize)
 }
 
-/// sys_bind: Bind a socket to an address.
 pub fn sys_bind(fd: usize, addr_ptr: usize, addrlen: usize) -> AxResult<isize> {
-    axlog::debug!("sys_bind <= fd={}, addr_ptr={:#x}, addrlen={}", fd, addr_ptr, addrlen);
-    let _addr = read_sockaddr(addr_ptr, addrlen)?;
-    // For TCP: the socket is already bound when created via TcpListener::bind
-    // For UDP: the socket is already bound when created via UdpSocket::bind
-    // We could re-bind here if needed, but for now, just return success
-    // since we pre-bind to 0.0.0.0:0 on creation.
-    // TODO: implement actual re-bind if the address differs
+    let socket = Socket::from_fd(fd)?;
+    let addr = read_sockaddr(addr_ptr, addrlen)?;
+    let result = match &*socket {
+        Socket::Tcp(socket) => api::ax_tcp_bind(socket, addr),
+        Socket::Udp(socket) => api::ax_udp_bind(socket, addr),
+    };
+    result.map_err(AxError::from).map_err(|error| {
+        if error == AxError::NoSuchDevice {
+            AxError::from(LinuxError::EADDRNOTAVAIL)
+        } else {
+            error
+        }
+    })?;
     Ok(0)
 }
 
-/// sys_listen: Listen for connections on a socket.
 pub fn sys_listen(fd: usize, backlog: usize) -> AxResult<isize> {
-    axlog::debug!("sys_listen <= fd={}, backlog={}", fd, backlog);
-    // TCP listener is already listening after TcpListener::bind
-    // Just verify it's a TCP listener
     let socket = Socket::from_fd(fd)?;
     match &*socket {
-        Socket::TcpListener(_) => Ok(0),
-        _ => Err(AxError::InvalidInput),
+        Socket::Tcp(socket) => api::ax_tcp_listen(socket, backlog)?,
+        Socket::Udp(_) => return Err(AxError::from(LinuxError::EOPNOTSUPP)),
     }
+    Ok(0)
 }
 
-/// sys_accept: Accept a connection on a socket (== `accept4(..., 0)`).
 pub fn sys_accept(fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> AxResult<isize> {
     sys_accept4(fd, addr_ptr, addrlen_ptr, 0)
 }
 
-/// sys_accept4: Accept a connection and set the new descriptor's flags at the
-/// same time.
-///
-/// 阶段 7：`flags` may contain `SOCK_CLOEXEC` / `SOCK_NONBLOCK`, which apply to
-/// the **new** descriptor (the listening socket is untouched). This is how a
-/// server keeps accepted connections from leaking into a child that is about to
-/// `execve()`, without a separate `fcntl(F_SETFD)`.
 pub fn sys_accept4(
     fd: usize,
     addr_ptr: usize,
     addrlen_ptr: usize,
     flags: usize,
 ) -> AxResult<isize> {
-    axlog::debug!("sys_accept <= fd={}, addr_ptr={:#x}, addrlen_ptr={:#x}, flags={:#x}", fd, addr_ptr, addrlen_ptr, flags);
-
-    let socket = Socket::from_fd(fd)?;
-    let listener = match &*socket {
-        Socket::TcpListener(l) => l,
-        _ => return Err(AxError::InvalidInput),
-    };
-
-    let (tcp_stream, peer_addr) = listener.lock().accept()
-        .map_err(|_| AxError::ConnectionRefused)?;
-
-    // Write peer address if requested
-    if addr_ptr != 0 {
-        write_sockaddr(addr_ptr, peer_addr)?;
-        if addrlen_ptr != 0 {
-            let pcb = crate::task::current_pcb();
-            let pcb_guard = pcb.lock();
-            let mut aspace = pcb_guard.aspace.lock();
-            let len = 16u32;
-            let _ = aspace.write(VirtAddr::from_usize(addrlen_ptr), &len.to_ne_bytes());
-        }
+    if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
+        return Err(AxError::InvalidInput);
     }
-
-    let fd_flags = (flags & (SOCK_CLOEXEC | SOCK_NONBLOCK)) as u32;
-    Socket::TcpStream(Mutex::new(tcp_stream)).add_to_fd_table(fd_flags)
-        .map(|fd| fd as isize)
+    let socket = Socket::from_fd(fd)?;
+    let Socket::Tcp(listener) = &*socket else {
+        return Err(AxError::from(LinuxError::EOPNOTSUPP));
+    };
+    let capacity = sockaddr_capacity(addr_ptr, addrlen_ptr)?;
+    let (stream, address) = api::ax_tcp_accept(listener)?;
+    if let Some(capacity) = capacity {
+        write_sockaddr(addr_ptr, addrlen_ptr, capacity, address)?;
+    }
+    let accepted = Socket::Tcp(stream);
+    accepted.set_nonblocking(flags & SOCK_NONBLOCK != 0)?;
+    accepted.add_to_fd_table(flags as u32).map(|fd| fd as isize)
 }
 
-/// sys_connect: Connect a socket to an address.
 pub fn sys_connect(fd: usize, addr_ptr: usize, addrlen: usize) -> AxResult<isize> {
-    axlog::debug!("sys_connect <= fd={}, addr_ptr={:#x}, addrlen={}", fd, addr_ptr, addrlen);
+    let socket = Socket::from_fd(fd)?;
     let addr = read_sockaddr(addr_ptr, addrlen)?;
-
-    let socket = Socket::from_fd(fd)?;
-    match &*socket {
-        Socket::TcpListener(_) => {
-            // A listener can't connect; need to create a new stream
-            let addr_str = format_addr(addr);
-            let stream = TcpStream::connect(&*addr_str)
-                .map_err(|_| AxError::ConnectionRefused)?;
-
-            // Replace the listener with the stream in the fd table
-            let pcb = crate::task::current_pcb();
-            let mut pcb_guard = pcb.lock();
-            let mut fd_table = pcb_guard.fd_table.lock();
-            // 阶段 7：the descriptor number stays the same, so keep its flags
-            // (`CLOEXEC` must not be lost just because the socket was upgraded).
-            fd_table.replace_socket(fd, Arc::new(Socket::TcpStream(Mutex::new(stream))));
-            Ok(0)
-        }
-        Socket::TcpStream(s) => {
-            // Already connected or need to connect
-            // axstd TcpStream::connect already connects on creation
-            // If we have a stream, it should already be connected
-            Ok(0)
-        }
-        Socket::Udp(s) => {
-            s.lock().connect(addr)
-                .map_err(|_| AxError::ConnectionRefused)?;
-            Ok(0)
-        }
-    }
-}
-
-/// sys_sendto: Send a message on a socket.
-pub fn sys_sendto(
-    fd: usize, buf_ptr: usize, len: usize, flags: usize,
-    addr_ptr: usize, addrlen: usize,
-) -> AxResult<isize> {
-    axlog::debug!("sys_sendto <= fd={}, buf_ptr={:#x}, len={}, flags={}, addr_ptr={:#x}, addrlen={}",
-        fd, buf_ptr, len, flags, addr_ptr, addrlen);
-
-    if buf_ptr == 0 {
-        return Err(AxError::BadAddress);
-    }
-
-    // Read buffer from user space
-    let pcb = crate::task::current_pcb();
-    let pcb_guard = pcb.lock();
-    let aspace = pcb_guard.aspace.lock();
-    let mut buf = alloc::vec![0u8; len];
-    aspace.read(VirtAddr::from_usize(buf_ptr), &mut buf)
-        .map_err(|_| AxError::BadAddress)?;
-    drop(aspace);
-    drop(pcb_guard);
-
-    let socket = Socket::from_fd(fd)?;
-    match &*socket {
-        Socket::TcpStream(s) => {
-            use axstd::io::Write;
-            let mut stream = s.lock();
-            match stream.write(&buf) {
-                Ok(n) => Ok(n as isize),
-                Err(_) => Err(AxError::ConnectionReset),
-            }
-        }
-        Socket::Udp(s) => {
-            if addr_ptr != 0 {
-                let addr = read_sockaddr(addr_ptr, addrlen)?;
-                let addr_str = format_addr(addr);
-                s.lock().send_to(&buf, &*addr_str)
-                    .map(|n| n as isize)
-                    .map_err(|_| AxError::ConnectionReset)
-            } else {
-                // UDP connected: use send
-                s.lock().send(&buf)
-                    .map(|n| n as isize)
-                    .map_err(|_| AxError::ConnectionReset)
-            }
-        }
-        Socket::TcpListener(_) => Err(AxError::InvalidInput),
-    }
-}
-
-/// sys_recvfrom: Receive a message from a socket.
-pub fn sys_recvfrom(
-    fd: usize, buf_ptr: usize, len: usize, flags: usize,
-    addr_ptr: usize, addrlen_ptr: usize,
-) -> AxResult<isize> {
-    axlog::debug!("sys_recvfrom <= fd={}, buf_ptr={:#x}, len={}, flags={}, addr_ptr={:#x}, addrlen_ptr={:#x}",
-        fd, buf_ptr, len, flags, addr_ptr, addrlen_ptr);
-
-    if buf_ptr == 0 || len == 0 {
-        return Err(AxError::BadAddress);
-    }
-
-    let socket = Socket::from_fd(fd)?;
-    let mut recv_buf = alloc::vec![0u8; len];
-
-    let (n, peer_addr) = match &*socket {
-        Socket::TcpStream(s) => {
-            use axstd::io::Read;
-            let mut stream = s.lock();
-            match stream.read(&mut recv_buf) {
-                Ok(n) => {
-                    let addr = stream.peer_addr().ok();
-                    (n, addr)
-                }
-                Err(_) => return Err(AxError::ConnectionReset),
-            }
-        }
-        Socket::Udp(s) => {
-            let mut udp = s.lock();
-            match udp.recv_from(&mut recv_buf) {
-                Ok((n, addr)) => (n, Some(addr)),
-                Err(_) => return Err(AxError::ConnectionReset),
-            }
-        }
-        Socket::TcpListener(_) => return Err(AxError::InvalidInput),
+    let result = match &*socket {
+        Socket::Tcp(socket) => api::ax_tcp_connect(socket, addr),
+        Socket::Udp(socket) => api::ax_udp_connect(socket, addr),
     };
+    result.map_err(AxError::from).map_err(|error| {
+        if error == AxError::ResourceBusy {
+            AxError::from(LinuxError::EALREADY)
+        } else {
+            error
+        }
+    })?;
+    Ok(0)
+}
 
-    // Write received data to user space
-    let pcb = crate::task::current_pcb();
-    {
-        let pcb_guard = pcb.lock();
-        let mut aspace = pcb_guard.aspace.lock();
-        aspace.write(VirtAddr::from_usize(buf_ptr), &recv_buf[..n])
+fn autobind_udp(socket: &AxUdpSocketHandle) -> AxResult {
+    if api::ax_udp_socket_addr(socket).is_err() {
+        if let Err(error) = api::ax_udp_bind(socket, ANY_IPV4) {
+            // A shared descriptor may have become bound between the two calls.
+            if api::ax_udp_socket_addr(socket).is_err() {
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn send_udp(socket: &AxUdpSocketHandle, buf: &[u8]) -> AxResult<usize> {
+    api::ax_udp_send(socket, buf).map_err(AxError::from)
+}
+
+pub(crate) fn recv_udp(
+    socket: &AxUdpSocketHandle,
+    buf: &mut [u8],
+) -> AxResult<(usize, SocketAddr)> {
+    autobind_udp(socket)?;
+    api::ax_udp_recv_from(socket, buf).map_err(AxError::from)
+}
+
+pub fn sys_sendto(
+    fd: usize,
+    buf_ptr: usize,
+    len: usize,
+    _flags: usize,
+    addr_ptr: usize,
+    addrlen: usize,
+) -> AxResult<isize> {
+    let socket = Socket::from_fd(fd)?;
+    let mut buf = alloc::vec![0u8; len];
+    if len != 0 {
+        if buf_ptr == 0 {
+            return Err(AxError::BadAddress);
+        }
+        let pcb = crate::task::current_pcb();
+        let guard = pcb.lock();
+        guard.aspace.lock().read(VirtAddr::from_usize(buf_ptr), &mut buf)
             .map_err(|_| AxError::BadAddress)?;
     }
 
-    // Write peer address if requested. `write_sockaddr` takes the PCB lock
-    // itself, so the guards above must already be gone here.
-    if addr_ptr != 0 {
-        if let Some(addr) = peer_addr {
-            write_sockaddr(addr_ptr, addr)?;
-            if addrlen_ptr != 0 {
-                let len = 16u32;
-                let pcb_guard = pcb.lock();
-                let mut aspace = pcb_guard.aspace.lock();
-                let _ = aspace.write(VirtAddr::from_usize(addrlen_ptr), &len.to_ne_bytes());
-            }
+    let n = match &*socket {
+        Socket::Tcp(socket) => api::ax_tcp_send(socket, &buf)?,
+        Socket::Udp(socket) if addr_ptr != 0 => {
+            let addr = read_sockaddr(addr_ptr, addrlen)?;
+            autobind_udp(socket)?;
+            api::ax_udp_send_to(socket, &buf, addr)?
         }
-    }
-
+        Socket::Udp(socket) => send_udp(socket, &buf)?,
+    };
     Ok(n as isize)
 }
 
-/// sys_send: Send a message on a connected socket.
+pub fn sys_recvfrom(
+    fd: usize,
+    buf_ptr: usize,
+    len: usize,
+    _flags: usize,
+    addr_ptr: usize,
+    addrlen_ptr: usize,
+) -> AxResult<isize> {
+    let socket = Socket::from_fd(fd)?;
+    if len != 0 && buf_ptr == 0 {
+        return Err(AxError::BadAddress);
+    }
+    let capacity = sockaddr_capacity(addr_ptr, addrlen_ptr)?;
+    let mut buf = alloc::vec![0u8; len];
+    let (n, address) = match &*socket {
+        Socket::Tcp(socket) => {
+            if len == 0 {
+                return Ok(0);
+            }
+            let n = api::ax_tcp_recv(socket, &mut buf)?;
+            (n, api::ax_tcp_peer_addr(socket).ok())
+        }
+        Socket::Udp(socket) => {
+            let (n, addr) = recv_udp(socket, &mut buf)?;
+            (n, Some(addr))
+        }
+    };
+    if n != 0 {
+        let pcb = crate::task::current_pcb();
+        let guard = pcb.lock();
+        guard.aspace.lock().write(VirtAddr::from_usize(buf_ptr), &buf[..n])
+            .map_err(|_| AxError::BadAddress)?;
+    }
+    if let (Some(capacity), Some(address)) = (capacity, address) {
+        write_sockaddr(addr_ptr, addrlen_ptr, capacity, address)?;
+    }
+    Ok(n as isize)
+}
+
 pub fn sys_send(fd: usize, buf_ptr: usize, len: usize, flags: usize) -> AxResult<isize> {
     sys_sendto(fd, buf_ptr, len, flags, 0, 0)
 }
 
-/// sys_recv: Receive a message from a connected socket.
 pub fn sys_recv(fd: usize, buf_ptr: usize, len: usize, flags: usize) -> AxResult<isize> {
     sys_recvfrom(fd, buf_ptr, len, flags, 0, 0)
 }
 
-/// sys_shutdown: Shut down part of a full-duplex connection.
+/// Full-duplex shutdown is supported by the TCP backend.
 pub fn sys_shutdown(fd: usize, how: usize) -> AxResult<isize> {
-    axlog::debug!("sys_shutdown <= fd={}, how={}", fd, how);
-    // For now, just close the socket
-    let _ = Socket::from_fd(fd)?;
+    let socket = Socket::from_fd(fd)?;
+    if how > SHUT_RDWR {
+        return Err(AxError::InvalidInput);
+    }
+    socket.peer_addr()?;
+    match &*socket {
+        Socket::Tcp(socket) if how == SHUT_RDWR => api::ax_tcp_shutdown(socket)?,
+        _ => return Err(AxError::from(LinuxError::EOPNOTSUPP)),
+    }
     Ok(0)
 }
 
-/// sys_getsockname: Get the local address of a socket.
 pub fn sys_getsockname(fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> AxResult<isize> {
-    axlog::debug!("sys_getsockname <= fd={}, addr_ptr={:#x}, addrlen_ptr={:#x}", fd, addr_ptr, addrlen_ptr);
-
     let socket = Socket::from_fd(fd)?;
-    let local_addr = match &*socket {
-        Socket::TcpListener(s) => s.lock().local_addr().ok(),
-        Socket::TcpStream(s) => s.lock().local_addr().ok(),
-        Socket::Udp(s) => s.lock().local_addr().ok(),
-    };
-
-    if let Some(addr) = local_addr {
-        if addr_ptr != 0 {
-            write_sockaddr(addr_ptr, addr)?;
-        }
-        if addrlen_ptr != 0 {
-            let pcb = crate::task::current_pcb();
-            let pcb_guard = pcb.lock();
-            let mut aspace = pcb_guard.aspace.lock();
-            let len = 16u32;
-            let _ = aspace.write(VirtAddr::from_usize(addrlen_ptr), &len.to_ne_bytes());
-        }
-    }
-
+    let capacity = sockaddr_capacity(addr_ptr, addrlen_ptr)?.ok_or(AxError::BadAddress)?;
+    write_sockaddr(addr_ptr, addrlen_ptr, capacity, socket.local_addr()?)?;
     Ok(0)
 }
 
-/// sys_getpeername: Get the peer address of a socket.
 pub fn sys_getpeername(fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> AxResult<isize> {
-    axlog::debug!("sys_getpeername <= fd={}, addr_ptr={:#x}, addrlen_ptr={:#x}", fd, addr_ptr, addrlen_ptr);
-
     let socket = Socket::from_fd(fd)?;
-    let peer_addr = match &*socket {
-        Socket::TcpStream(s) => s.lock().peer_addr().ok(),
-        Socket::Udp(s) => s.lock().peer_addr().ok(),
-        _ => return Err(AxError::InvalidInput),
-    };
-
-    if let Some(addr) = peer_addr {
-        if addr_ptr != 0 {
-            write_sockaddr(addr_ptr, addr)?;
-        }
-        if addrlen_ptr != 0 {
-            let pcb = crate::task::current_pcb();
-            let pcb_guard = pcb.lock();
-            let mut aspace = pcb_guard.aspace.lock();
-            let len = 16u32;
-            let _ = aspace.write(VirtAddr::from_usize(addrlen_ptr), &len.to_ne_bytes());
-        }
-    }
-
+    let capacity = sockaddr_capacity(addr_ptr, addrlen_ptr)?.ok_or(AxError::BadAddress)?;
+    write_sockaddr(addr_ptr, addrlen_ptr, capacity, socket.peer_addr()?)?;
     Ok(0)
 }
 
-/// sys_setsockopt: Set options on a socket (stub).
 pub fn sys_setsockopt(fd: usize, level: usize, optname: usize, optval_ptr: usize, optlen: usize) -> AxResult<isize> {
     axlog::debug!("sys_setsockopt <= fd={}, level={}, optname={}, optval_ptr={:#x}, optlen={}",
         fd, level, optname, optval_ptr, optlen);
-    // Stub: most socket options are not critical for basic functionality
+    Socket::from_fd(fd)?;
     Ok(0)
 }
 
-/// sys_getsockopt: Get options on a socket (stub).
-pub fn sys_getsockopt(fd: usize, level: usize, optname: usize, optval_ptr: usize, optlen_ptr: usize) -> AxResult<isize> {
-    axlog::debug!("sys_getsockopt <= fd={}, level={}, optname={}, optval_ptr={:#x}, optlen_ptr={:#x}",
-        fd, level, optname, optval_ptr, optlen_ptr);
-    // Stub: return default values for common options
-    Ok(0)
-}
-
-// ============================================================
-// Helpers
-// ============================================================
-
-/// Format a SocketAddr as a string for axstd's connect/bind calls.
-fn format_addr(addr: SocketAddr) -> alloc::string::String {
-    match addr {
-        SocketAddr::V4(v4) => alloc::format!("{}:{}", v4.ip(), v4.port()),
-        SocketAddr::V6(v6) => alloc::format!("[{}]:{}", v6.ip(), v6.port()),
+// SOCKOPT fields here are at most four bytes, so validating both endpoints
+// checks every PTE they can touch. Use the logical area to allow writable COW.
+fn check_sockopt_span(
+    aspace: &axmm::AddrSpace,
+    ptr: usize,
+    len: usize,
+    access: MappingFlags,
+) -> AxResult<()> {
+    if len == 0 {
+        return Ok(());
     }
+    let end = ptr.checked_add(len).ok_or(AxError::BadAddress)?;
+    let start = VirtAddr::from_usize(ptr);
+    if ptr == 0 || start < aspace.base() || VirtAddr::from_usize(end) > aspace.end()
+        || !aspace.can_access_range(start, len, MappingFlags::USER | access)
+    {
+        return Err(AxError::BadAddress);
+    }
+    let pte_access = MappingFlags::USER | (access & MappingFlags::READ);
+    for addr in [start, VirtAddr::from_usize(end - 1)] {
+        let (_, flags, _) = aspace.query(addr).map_err(|_| AxError::BadAddress)?;
+        if !flags.contains(pte_access) {
+            return Err(AxError::BadAddress);
+        }
+    }
+    Ok(())
+}
+
+pub fn sys_getsockopt(
+    fd: usize,
+    level: usize,
+    optname: usize,
+    optval_ptr: usize,
+    optlen_ptr: usize,
+) -> AxResult<isize> {
+    const SOL_SOCKET: usize = 1;
+    const SO_ERROR: usize = 4;
+    let socket = Socket::from_fd(fd)?;
+    if (level, optname) != (SOL_SOCKET, SO_ERROR) {
+        axlog::debug!("sys_getsockopt <= fd={}, level={}, optname={}", fd, level, optname);
+        return Ok(0);
+    }
+
+    let pcb = crate::task::current_pcb();
+    let mut raw_len = [0u8; core::mem::size_of::<i32>()];
+    {
+        let guard = pcb.lock();
+        let aspace = guard.aspace.lock();
+        check_sockopt_span(&aspace, optlen_ptr, raw_len.len(), MappingFlags::READ)?;
+        aspace.read(VirtAddr::from_usize(optlen_ptr), &mut raw_len)
+            .map_err(|_| AxError::BadAddress)?;
+    }
+    let len = i32::from_ne_bytes(raw_len);
+    if len < 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let copied_len = (len as usize).min(raw_len.len());
+
+    // Advance the connection before taking the address-space lock. The
+    // copy-out transaction below holds no interface or socket-set lock.
+    if let Socket::Tcp(tcp) = socket.as_ref() {
+        poll_interfaces()?;
+        api::ax_tcp_poll(tcp)?;
+    }
+
+    let guard = pcb.lock();
+    let mut aspace = guard.aspace.lock();
+    check_sockopt_span(&aspace, optval_ptr, copied_len, MappingFlags::WRITE)?;
+    check_sockopt_span(&aspace, optlen_ptr, raw_len.len(), MappingFlags::WRITE)?;
+    let mut copyout = |errno: i32| {
+        if copied_len != 0
+            && aspace.write(VirtAddr::from_usize(optval_ptr), &errno.to_ne_bytes()[..copied_len]).is_err()
+        {
+            return false;
+        }
+        aspace.write(VirtAddr::from_usize(optlen_ptr), &(copied_len as i32).to_ne_bytes()).is_ok()
+    };
+
+    let copied = match socket.as_ref() {
+        Socket::Tcp(tcp) => api::ax_tcp_copy_connect_error(tcp, &mut |error| {
+            copyout(error.map_or(0, |error| LinuxError::from(AxError::from(error)).code() as i32))
+        }),
+        Socket::Udp(_) => copyout(0),
+    };
+    if !copied {
+        return Err(AxError::BadAddress);
+    }
+    Ok(0)
 }

@@ -1,8 +1,9 @@
-use core::cell::UnsafeCell;
+use alloc::collections::BTreeSet;
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use axerrno::{AxError, AxResult, ax_err, ax_err_type};
+use axhal::time::monotonic_time_nanos;
 use axio::PollState;
 use axsync::Mutex;
 
@@ -11,19 +12,40 @@ use smoltcp::socket::tcp::{self, ConnectError, State};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 
 use super::addr::{UNSPECIFIED_ENDPOINT, endpoint_to_sockaddr, sockaddr_to_endpoint};
+use super::listen_table::ListenKey;
 use super::{ETH0, LISTEN_TABLE, SOCKET_SET, SocketSetWrapper};
 
-// State transitions:
-// CLOSED -(connect)-> BUSY -> CONNECTING -> CONNECTED -(shutdown)-> BUSY -> CLOSED
-//       |
-//       |-(listen)-> BUSY -> LISTENING -(shutdown)-> BUSY -> CLOSED
-//       |
-//        -(bind)-> BUSY -> CLOSED
+// A successful active connect ends in CONNECTED. An asynchronous failure stays
+// CONNECT_FAILED after SO_ERROR is consumed, until a new attempt starts.
+// A blocking failure is held separately until its owning call returns.
 const STATE_CLOSED: u8 = 0;
 const STATE_BUSY: u8 = 1;
 const STATE_CONNECTING: u8 = 2;
 const STATE_CONNECTED: u8 = 3;
 const STATE_LISTENING: u8 = 4;
+const STATE_CONNECTING_NONBLOCK: u8 = 5;
+const STATE_CONNECT_FAILED: u8 = 6;
+const STATE_BLOCKING_CONNECT_FAILED: u8 = 7;
+
+const ACTIVE_CONNECT_TIMEOUT_NANOS: u64 = 75_000_000_000;
+
+struct ConnectAttempt {
+    deadline_nanos: u64,
+    error: Option<AxError>,
+    asynchronous_failure: bool,
+}
+
+impl ConnectAttempt {
+    const IDLE: Self = Self {
+        deadline_nanos: 0,
+        error: None,
+        asynchronous_failure: false,
+    };
+}
+
+// The existing listener table has one slot per port. Reserve that port at
+// bind time, including for clients that haven't connected yet.
+static BOUND_PORTS: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
 
 /// A TCP socket that provides POSIX-like APIs.
 ///
@@ -37,23 +59,27 @@ const STATE_LISTENING: u8 = 4;
 /// [`accept`]: TcpSocket::accept
 pub struct TcpSocket {
     state: AtomicU8,
-    handle: UnsafeCell<Option<SocketHandle>>,
-    local_addr: UnsafeCell<IpEndpoint>,
-    peer_addr: UnsafeCell<IpEndpoint>,
+    handle: Mutex<Option<SocketHandle>>,
+    listener: Mutex<Option<ListenKey>>,
+    binding: Mutex<Option<IpEndpoint>>,
+    local_addr: Mutex<IpEndpoint>,
+    peer_addr: Mutex<IpEndpoint>,
     nonblock: AtomicBool,
+    connect_attempt: Mutex<ConnectAttempt>,
 }
-
-unsafe impl Sync for TcpSocket {}
 
 impl TcpSocket {
     /// Creates a new TCP socket.
     pub const fn new() -> Self {
         Self {
             state: AtomicU8::new(STATE_CLOSED),
-            handle: UnsafeCell::new(None),
-            local_addr: UnsafeCell::new(UNSPECIFIED_ENDPOINT),
-            peer_addr: UnsafeCell::new(UNSPECIFIED_ENDPOINT),
+            handle: Mutex::new(None),
+            listener: Mutex::new(None),
+            binding: Mutex::new(None),
+            local_addr: Mutex::new(UNSPECIFIED_ENDPOINT),
+            peer_addr: Mutex::new(UNSPECIFIED_ENDPOINT),
             nonblock: AtomicBool::new(false),
+            connect_attempt: Mutex::new(ConnectAttempt::IDLE),
         }
     }
 
@@ -65,32 +91,33 @@ impl TcpSocket {
     ) -> Self {
         Self {
             state: AtomicU8::new(STATE_CONNECTED),
-            handle: UnsafeCell::new(Some(handle)),
-            local_addr: UnsafeCell::new(local_addr),
-            peer_addr: UnsafeCell::new(peer_addr),
+            handle: Mutex::new(Some(handle)),
+            listener: Mutex::new(None),
+            binding: Mutex::new(None),
+            local_addr: Mutex::new(local_addr),
+            peer_addr: Mutex::new(peer_addr),
             nonblock: AtomicBool::new(false),
+            connect_attempt: Mutex::new(ConnectAttempt::IDLE),
         }
     }
 
-    /// Returns the local address and port, or
-    /// [`Err(NotConnected)`](AxError::NotConnected) if not connected.
+    /// Returns the local address once bound, listening or connected.
     pub fn local_addr(&self) -> AxResult<SocketAddr> {
         match self.get_state() {
-            STATE_CONNECTED | STATE_LISTENING => {
-                Ok(endpoint_to_sockaddr(unsafe { self.local_addr.get().read() }))
+            STATE_CONNECTED | STATE_CONNECTING | STATE_CONNECTING_NONBLOCK | STATE_LISTENING => {
+                Ok(endpoint_to_sockaddr(*self.local_addr.lock()))
             }
-            _ => Err(AxError::NotConnected),
+            _ => self.binding.lock().as_ref().copied().map(endpoint_to_sockaddr)
+                .ok_or(AxError::NotConnected),
         }
     }
 
-    /// Returns the remote address and port, or
-    /// [`Err(NotConnected)`](AxError::NotConnected) if not connected.
+    /// Returns the remote address of a connected socket.
     pub fn peer_addr(&self) -> AxResult<SocketAddr> {
-        match self.get_state() {
-            STATE_CONNECTED | STATE_LISTENING => {
-                Ok(endpoint_to_sockaddr(unsafe { self.peer_addr.get().read() }))
-            }
-            _ => Err(AxError::NotConnected),
+        if self.is_connected() {
+            Ok(endpoint_to_sockaddr(*self.peer_addr.lock()))
+        } else {
+            Err(AxError::NotConnected)
         }
     }
 
@@ -113,104 +140,106 @@ impl TcpSocket {
         self.nonblock.store(nonblocking, Ordering::Release);
     }
 
-    /// Connects to the given address and port.
-    ///
-    /// The local port is generated automatically.
+    /// Connects to the given address and port, binding an ephemeral port first if needed.
     pub fn connect(&self, remote_addr: SocketAddr) -> AxResult {
-        self.update_state(STATE_CLOSED, STATE_CONNECTING, || {
-            // SAFETY: no other threads can read or write these fields.
-            let handle = unsafe { self.handle.get().read() }
-                .unwrap_or_else(|| SOCKET_SET.add(SocketSetWrapper::new_tcp_socket()));
+        let nonblocking = self.is_nonblocking();
+        let target = if nonblocking { STATE_CONNECTING_NONBLOCK } else { STATE_CONNECTING };
 
-            // TODO: check remote addr unreachable
-            let bound_endpoint = self.bound_endpoint()?;
-            let iface = &ETH0.iface;
-            let (local_endpoint, remote_endpoint) = SOCKET_SET
-                .with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
-                    socket
-                        .connect(iface.lock().context(), remote_addr, bound_endpoint)
-                        .or_else(|e| match e {
-                            ConnectError::InvalidState => {
-                                ax_err!(BadState, "socket connect() failed")
-                            }
-                            ConnectError::Unaddressable => {
-                                ax_err!(ConnectionRefused, "socket connect() failed")
-                            }
-                        })?;
-                    Ok((
-                        socket.local_endpoint().unwrap(),
-                        socket.remote_endpoint().unwrap(),
-                    ))
-                })?;
-            unsafe {
-                // SAFETY: no other threads can read or write these fields as we
-                // have changed the state to `BUSY`.
-                self.local_addr.get().write(local_endpoint);
-                self.peer_addr.get().write(remote_endpoint);
-                self.handle.get().write(Some(handle));
-            }
-            Ok(())
-        })
-        .unwrap_or_else(|_| ax_err!(AlreadyExists, "socket connect() failed: already connected"))?; // EISCONN
-
-        // Here our state must be `CONNECTING`, and only one thread can run here.
-        if self.is_nonblocking() {
-            Err(AxError::WouldBlock)
-        } else {
-            self.block_on(|| {
-                let PollState { writable, .. } = self.poll_connect()?;
-                if !writable {
-                    Err(AxError::WouldBlock)
-                } else if self.get_state() == STATE_CONNECTED {
-                    Ok(())
-                } else {
-                    ax_err!(ConnectionRefused, "socket connect() failed")
+        loop {
+            let expected = if self.get_state() == STATE_CONNECT_FAILED {
+                STATE_CONNECT_FAILED
+            } else {
+                STATE_CLOSED
+            };
+            match self.start_connect(expected, target, remote_addr) {
+                Ok(result) => {
+                    result?;
+                    break;
                 }
-            })
+                Err(STATE_CLOSED | STATE_CONNECT_FAILED) => continue,
+                Err(STATE_CONNECTED) => return Err(AxError::AlreadyConnected),
+                Err(STATE_CONNECTING | STATE_CONNECTING_NONBLOCK) => {
+                    SOCKET_SET.poll_interfaces();
+                    match self.refresh_connect_state()? {
+                        STATE_CONNECTED => return Ok(()),
+                        STATE_CONNECT_FAILED => {
+                            if let Some(error) = self.latched_connect_error() {
+                                return Err(error);
+                            }
+                        }
+                        STATE_CLOSED => {}
+                        _ => return Err(AxError::ResourceBusy),
+                    }
+                }
+                Err(STATE_BUSY | STATE_BLOCKING_CONNECT_FAILED) => return Err(AxError::ResourceBusy),
+                Err(_) => return Err(AxError::InvalidInput),
+            }
+        }
+
+        if nonblocking {
+            // Start NIC progress for the queued SYN before returning to userspace.
+            SOCKET_SET.poll_interfaces();
+            return Err(AxError::InProgress);
+        }
+
+        loop {
+            SOCKET_SET.poll_interfaces();
+            match self.refresh_connect_state()? {
+                STATE_CONNECTED => return Ok(()),
+                STATE_BLOCKING_CONNECT_FAILED => {
+                    return Err(self.take_latched_error(STATE_BLOCKING_CONNECT_FAILED)
+                        .unwrap_or(AxError::BadState));
+                }
+                STATE_CONNECTING | STATE_BUSY => axtask::yield_now(),
+                _ => return Err(AxError::ConnectionRefused),
+            }
         }
     }
 
-    /// Binds an unbound socket to the given address and port.
+    /// Copy SO_ERROR while serializing its consumption across descriptor aliases.
     ///
-    /// If the given port is 0, it generates one automatically.
-    ///
-    /// It's must be called before [`listen`](Self::listen) and
-    /// [`accept`](Self::accept).
-    pub fn bind(&self, mut local_addr: SocketAddr) -> AxResult {
-        self.update_state(STATE_CLOSED, STATE_CLOSED, || {
-            // TODO: check addr is available
-            if local_addr.port() == 0 {
-                local_addr.set_port(get_ephemeral_port()?);
-            }
-            // SAFETY: no other threads can read or write `self.local_addr` as we
-            // have changed the state to `BUSY`.
-            unsafe {
-                let old = self.local_addr.get().read();
-                if old != UNSPECIFIED_ENDPOINT {
-                    return ax_err!(InvalidInput, "socket bind() failed: already bound");
-                }
-                self.local_addr.get().write(sockaddr_to_endpoint(local_addr));
-            }
-            Ok(())
-        })
-        .unwrap_or_else(|_| ax_err!(InvalidInput, "socket bind() failed: already bound"))
+    /// Advance the transport before entering this transaction. The callback
+    /// only performs the output operation and does not call back into this socket.
+    pub fn copy_connect_error(&self, copyout: &mut dyn FnMut(Option<AxError>) -> bool) -> bool {
+        let mut attempt = self.connect_attempt.lock();
+        let error = if attempt.asynchronous_failure { attempt.error } else { None };
+        if !copyout(error) {
+            return false;
+        }
+        if error.is_some() {
+            attempt.error = None;
+        }
+        true
     }
 
-    /// Starts listening on the bound address and port.
-    ///
-    /// It's must be called after [`bind`](Self::bind) and before
-    /// [`accept`](Self::accept).
-    pub fn listen(&self) -> AxResult {
-        self.update_state(STATE_CLOSED, STATE_LISTENING, || {
-            let bound_endpoint = self.bound_endpoint()?;
-            unsafe {
-                (*self.local_addr.get()).port = bound_endpoint.port;
+    /// Binds an unbound TCP socket to a local address and port.
+    pub fn bind(&self, local_addr: SocketAddr) -> AxResult {
+        self.update_state(STATE_CLOSED, STATE_CLOSED, || {
+            let endpoint = sockaddr_to_endpoint(local_addr);
+            if !endpoint.addr.is_unspecified() && !ETH0.iface.lock().has_ip_addr(endpoint.addr) {
+                return Err(AxError::NoSuchDevice);
             }
-            LISTEN_TABLE.listen(bound_endpoint)?;
-            debug!("TCP socket listening on {}", bound_endpoint);
+            self.reserve_binding(endpoint)?;
             Ok(())
         })
-        .unwrap_or(Ok(())) // ignore simultaneous `listen`s.
+        .unwrap_or(Err(AxError::InvalidInput))
+    }
+
+    /// Starts accepting connections on the local address and port.
+    pub fn listen(&self) -> AxResult {
+        match self.update_state(STATE_CLOSED, STATE_LISTENING, || {
+            let endpoint = self.bound_endpoint()?;
+            let binding = (*self.binding.lock()).ok_or(AxError::BadState)?;
+            let key = LISTEN_TABLE.listen(endpoint)?;
+            *self.listener.lock() = Some(key);
+            *self.local_addr.lock() = binding;
+            debug!("TCP socket listening on {}", endpoint);
+            Ok(())
+        }) {
+            Ok(result) => result,
+            Err(STATE_LISTENING) => Ok(()),
+            Err(_) => Err(AxError::InvalidInput),
+        }
     }
 
     /// Accepts a new connection.
@@ -224,10 +253,9 @@ impl TcpSocket {
             return ax_err!(InvalidInput, "socket accept() failed: not listen");
         }
 
-        // SAFETY: `self.local_addr` should be initialized after `bind()`.
-        let local_port = unsafe { self.local_addr.get().read().port };
+        let key = (*self.listener.lock()).ok_or(AxError::InvalidInput)?;
         self.block_on(|| {
-            let (handle, (local_addr, peer_addr)) = LISTEN_TABLE.accept(local_port)?;
+            let (handle, (local_addr, peer_addr)) = LISTEN_TABLE.accept(key)?;
             debug!("TCP socket accepted a new connection {}", peer_addr);
             Ok(TcpSocket::new_connected(handle, local_addr, peer_addr))
         })
@@ -237,14 +265,12 @@ impl TcpSocket {
     pub fn shutdown(&self) -> AxResult {
         // stream
         self.update_state(STATE_CONNECTED, STATE_CLOSED, || {
-            // SAFETY: `self.handle` should be initialized in a connected socket, and
-            // no other threads can read or write it.
-            let handle = unsafe { self.handle.get().read().unwrap() };
+            let handle = self.socket_handle()?;
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
                 debug!("TCP socket {}: shutting down", handle);
                 socket.close();
             });
-            unsafe { self.local_addr.get().write(UNSPECIFIED_ENDPOINT) }; // clear bound address
+            *self.peer_addr.lock() = UNSPECIFIED_ENDPOINT;
             SOCKET_SET.poll_interfaces();
             Ok(())
         })
@@ -252,11 +278,10 @@ impl TcpSocket {
 
         // listener
         self.update_state(STATE_LISTENING, STATE_CLOSED, || {
-            // SAFETY: `self.local_addr` should be initialized in a listening socket,
-            // and no other threads can read or write it.
-            let local_port = unsafe { self.local_addr.get().read().port };
-            unsafe { self.local_addr.get().write(UNSPECIFIED_ENDPOINT) }; // clear bound address
-            LISTEN_TABLE.unlisten(local_port);
+            let key = self.listener.lock().take();
+            if let Some(key) = key {
+                LISTEN_TABLE.unlisten(key);
+            }
             SOCKET_SET.poll_interfaces();
             Ok(())
         })
@@ -269,13 +294,19 @@ impl TcpSocket {
     /// Receives data from the socket, stores it in the given buffer.
     pub fn recv(&self, buf: &mut [u8]) -> AxResult<usize> {
         if self.is_connecting() {
-            return Err(AxError::WouldBlock);
-        } else if !self.is_connected() {
+            SOCKET_SET.poll_interfaces();
+            if matches!(
+                self.refresh_connect_state()?,
+                STATE_CONNECTING | STATE_CONNECTING_NONBLOCK | STATE_BUSY
+            ) {
+                return Err(AxError::WouldBlock);
+            }
+        }
+        if !self.is_connected() {
             return ax_err!(NotConnected, "socket recv() failed");
         }
 
-        // SAFETY: `self.handle` should be initialized in a connected socket.
-        let handle = unsafe { self.handle.get().read().unwrap() };
+        let handle = self.socket_handle()?;
         self.block_on(|| {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
                 if !socket.is_active() {
@@ -302,13 +333,19 @@ impl TcpSocket {
     /// Transmits data in the given buffer.
     pub fn send(&self, buf: &[u8]) -> AxResult<usize> {
         if self.is_connecting() {
-            return Err(AxError::WouldBlock);
-        } else if !self.is_connected() {
+            SOCKET_SET.poll_interfaces();
+            if matches!(
+                self.refresh_connect_state()?,
+                STATE_CONNECTING | STATE_CONNECTING_NONBLOCK | STATE_BUSY
+            ) {
+                return Err(AxError::WouldBlock);
+            }
+        }
+        if !self.is_connected() {
             return ax_err!(NotConnected, "socket send() failed");
         }
 
-        // SAFETY: `self.handle` should be initialized in a connected socket.
-        let handle = unsafe { self.handle.get().read().unwrap() };
+        let handle = self.socket_handle()?;
         self.block_on(|| {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
                 if !socket.is_active() || !socket.may_send() {
@@ -331,10 +368,13 @@ impl TcpSocket {
 
     /// Whether the socket is readable or writable.
     pub fn poll(&self) -> AxResult<PollState> {
-        match self.get_state() {
-            STATE_CONNECTING => self.poll_connect(),
-            STATE_CONNECTED => self.poll_stream(),
+        match self.refresh_connect_state()? {
+            STATE_CONNECTED => self.poll_stream(false),
             STATE_LISTENING => self.poll_listener(),
+            STATE_CONNECT_FAILED | STATE_BLOCKING_CONNECT_FAILED => Ok(PollState {
+                readable: false,
+                writable: true,
+            }),
             _ => Ok(PollState {
                 readable: false,
                 writable: false,
@@ -342,9 +382,41 @@ impl TcpSocket {
         }
     }
 
+    /// Sample data readiness, a pending SO_ERROR, and asynchronous failure.
+    pub fn poll_with_connect_status(&self) -> AxResult<(PollState, bool, bool)> {
+        self.refresh_connect_state()?;
+        let state = {
+            let attempt = self.connect_attempt.lock();
+            let state = self.get_state();
+            if attempt.asynchronous_failure {
+                // An unsuccessful retry may temporarily own STATE_BUSY. Until
+                // a new attempt is published, the old terminal result still applies.
+                return Ok((
+                    PollState { readable: false, writable: true },
+                    attempt.error.is_some(),
+                    true,
+                ));
+            }
+            state
+        };
+
+        let idle = PollState { readable: false, writable: false };
+        let readiness = match state {
+            STATE_CONNECTED => self.poll_stream(true)?,
+            STATE_LISTENING => match self.poll_listener() {
+                // A listener may close between sampling its state and checking its key.
+                Err(AxError::InvalidInput) => idle,
+                other => other?,
+            },
+            STATE_BLOCKING_CONNECT_FAILED => PollState { readable: false, writable: true },
+            _ => idle,
+        };
+        Ok((readiness, false, false))
+    }
+
     /// Checks if Nagle's algorithm is enabled for this TCP socket.
     pub fn nodelay(&self) -> AxResult<bool> {
-        if let Some(h) = unsafe { self.handle.get().read() } {
+        if let Some(h) = *self.handle.lock() {
             Ok(SOCKET_SET.with_socket::<tcp::Socket, _, _>(h, |socket| socket.nagle_enabled()))
         } else {
             ax_err!(NotConnected, "socket is not connected")
@@ -353,7 +425,7 @@ impl TcpSocket {
 
     /// Enables or disables Nagle's algorithm for this TCP socket.
     pub fn set_nodelay(&self, enabled: bool) -> AxResult<()> {
-        if let Some(h) = unsafe { self.handle.get().read() } {
+        if let Some(h) = *self.handle.lock() {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(h, |socket| {
                 socket.set_nagle_enabled(enabled);
             });
@@ -365,7 +437,7 @@ impl TcpSocket {
 
     /// Returns the maximum capacity of the receive buffer in bytes.
     pub fn recv_capacity(&self) -> AxResult<usize> {
-        if let Some(h) = unsafe { self.handle.get().read() } {
+        if let Some(h) = *self.handle.lock() {
             Ok(SOCKET_SET.with_socket::<tcp::Socket, _, _>(h, |socket| socket.recv_capacity()))
         } else {
             ax_err!(NotConnected, "socket is not connected")
@@ -374,7 +446,7 @@ impl TcpSocket {
 
     /// Returns the maximum capacity of the send buffer in bytes.
     pub fn send_capacity(&self) -> AxResult<usize> {
-        if let Some(h) = unsafe { self.handle.get().read() } {
+        if let Some(h) = *self.handle.lock() {
             Ok(SOCKET_SET.with_socket::<tcp::Socket, _, _>(h, |socket| socket.send_capacity()))
         } else {
             ax_err!(NotConnected, "socket is not connected")
@@ -425,7 +497,7 @@ impl TcpSocket {
 
     #[inline]
     fn is_connecting(&self) -> bool {
-        self.get_state() == STATE_CONNECTING
+        matches!(self.get_state(), STATE_CONNECTING | STATE_CONNECTING_NONBLOCK)
     }
 
     #[inline]
@@ -438,57 +510,164 @@ impl TcpSocket {
         self.get_state() == STATE_LISTENING
     }
 
+    fn socket_handle(&self) -> AxResult<SocketHandle> {
+        (*self.handle.lock()).ok_or(AxError::NotConnected)
+    }
+
+    fn reserve_binding(&self, mut addr: IpEndpoint) -> AxResult<IpEndpoint> {
+        let mut binding = self.binding.lock();
+        if binding.is_some() {
+            return Err(AxError::InvalidInput);
+        }
+        let mut ports = BOUND_PORTS.lock();
+        if addr.port == 0 {
+            addr.port = get_ephemeral_port(&ports)?;
+        }
+        if !ports.insert(addr.port) {
+            return Err(AxError::AddrInUse);
+        }
+        *binding = Some(addr);
+        Ok(addr)
+    }
+
     fn bound_endpoint(&self) -> AxResult<IpListenEndpoint> {
-        // SAFETY: no other threads can read or write `self.local_addr`.
-        let local_addr = unsafe { self.local_addr.get().read() };
-        let port = if local_addr.port != 0 {
-            local_addr.port
-        } else {
-            get_ephemeral_port()?
+        let binding = *self.binding.lock();
+        let local_addr = match binding {
+            Some(addr) => addr,
+            None => self.reserve_binding(UNSPECIFIED_ENDPOINT)?,
         };
-        assert_ne!(port, 0);
-        let addr = if !local_addr.addr.is_unspecified() {
-            Some(local_addr.addr)
-        } else {
-            None
-        };
-        Ok(IpListenEndpoint { addr, port })
+        let addr = (!local_addr.addr.is_unspecified()).then_some(local_addr.addr);
+        Ok(IpListenEndpoint { addr, port: local_addr.port })
     }
 
-    fn poll_connect(&self) -> AxResult<PollState> {
-        // SAFETY: `self.handle` should be initialized above.
-        let handle = unsafe { self.handle.get().read().unwrap() };
-        let writable =
-            SOCKET_SET.with_socket::<tcp::Socket, _, _>(handle, |socket| match socket.state() {
-                State::SynSent => false, // wait for connection
-                State::Established => {
-                    self.set_state(STATE_CONNECTED); // connected
-                    debug!(
-                        "TCP socket {}: connected to {}",
-                        handle,
-                        socket.remote_endpoint().unwrap(),
-                    );
-                    true
-                }
-                _ => {
-                    unsafe {
-                        self.local_addr.get().write(UNSPECIFIED_ENDPOINT);
-                        self.peer_addr.get().write(UNSPECIFIED_ENDPOINT);
-                    }
-                    self.set_state(STATE_CLOSED); // connection failed
-                    true
-                }
+    fn start_connect(&self, expected: u8, target: u8, remote_addr: SocketAddr) -> Result<AxResult, u8> {
+        self.state.compare_exchange(expected, STATE_BUSY, Ordering::Acquire, Ordering::Acquire)?;
+
+        if expected == STATE_CONNECT_FAILED {
+            let attempt = self.connect_attempt.lock();
+            // Check the latch under ownership of this attempt transition. An
+            // earlier read of FAILED may refer to a different attempt.
+            if let Some(error) = attempt.error {
+                self.set_state(expected);
+                return Ok(Err(error));
+            }
+        }
+
+        let result = (|| {
+            let endpoint = self.bound_endpoint()?;
+            let handle = *self.handle.lock().get_or_insert_with(|| {
+                SOCKET_SET.add(SocketSetWrapper::new_tcp_socket())
             });
-        Ok(PollState {
-            readable: false,
-            writable,
-        })
+            let mut iface = ETH0.iface.lock();
+            let (local_addr, peer_addr) = SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(
+                handle,
+                |socket| {
+                    socket.connect(iface.context(), remote_addr, endpoint)
+                        .map_err(|error| match error {
+                            ConnectError::InvalidState => AxError::BadState,
+                            ConnectError::Unaddressable => AxError::ConnectionRefused,
+                        })?;
+                    Ok((socket.local_endpoint().unwrap(), socket.remote_endpoint().unwrap()))
+                },
+            )?;
+            drop(iface);
+            *self.local_addr.lock() = local_addr;
+            *self.peer_addr.lock() = peer_addr;
+            Ok(())
+        })();
+
+        if result.is_ok() {
+            let mut attempt = self.connect_attempt.lock();
+            *attempt = ConnectAttempt {
+                deadline_nanos: monotonic_time_nanos().saturating_add(ACTIVE_CONNECT_TIMEOUT_NANOS),
+                ..ConnectAttempt::IDLE
+            };
+            // Clear the terminal fact together with publication of the new attempt.
+            self.set_state(target);
+        } else {
+            self.set_state(expected);
+        }
+        Ok(result)
     }
 
-    fn poll_stream(&self) -> AxResult<PollState> {
-        // SAFETY: `self.handle` should be initialized in a connected socket.
-        let handle = unsafe { self.handle.get().read().unwrap() };
+    fn latched_connect_error(&self) -> Option<AxError> {
+        let attempt = self.connect_attempt.lock();
+        if attempt.asynchronous_failure { attempt.error } else { None }
+    }
+
+    fn take_latched_error(&self, expected: u8) -> Option<AxError> {
+        let mut attempt = self.connect_attempt.lock();
+        if self.get_state() != expected {
+            return None;
+        }
+        let error = attempt.error.take();
+        self.set_state(STATE_CLOSED);
+        error
+    }
+
+    fn refresh_connect_state(&self) -> AxResult<u8> {
+        let pending = self.get_state();
+        if !matches!(pending, STATE_CONNECTING | STATE_CONNECTING_NONBLOCK) {
+            return Ok(pending);
+        }
+
+        let handle = self.socket_handle()?;
+        if let Err(state) = self.state.compare_exchange(
+            pending, STATE_BUSY, Ordering::Acquire, Ordering::Acquire,
+        ) {
+            return Ok(state);
+        }
+
+        let deadline = self.connect_attempt.lock().deadline_nanos;
+        let progress = SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
+            match socket.state() {
+                State::SynSent | State::SynReceived => {
+                    if monotonic_time_nanos() >= deadline {
+                        socket.abort();
+                        Err(AxError::TimedOut)
+                    } else {
+                        Ok(false)
+                    }
+                }
+                State::Established | State::CloseWait => Ok(true),
+                _ => Err(AxError::ConnectionRefused),
+            }
+        });
+        match progress {
+            Ok(false) => {
+                self.set_state(pending);
+                Ok(pending)
+            }
+            Ok(true) => {
+                let mut attempt = self.connect_attempt.lock();
+                *attempt = ConnectAttempt::IDLE;
+                self.set_state(STATE_CONNECTED);
+                Ok(STATE_CONNECTED)
+            }
+            Err(error) => {
+                let local = (*self.binding.lock()).unwrap_or(UNSPECIFIED_ENDPOINT);
+                *self.local_addr.lock() = local;
+                *self.peer_addr.lock() = UNSPECIFIED_ENDPOINT;
+                let asynchronous_failure = pending == STATE_CONNECTING_NONBLOCK;
+                let next = if asynchronous_failure {
+                    STATE_CONNECT_FAILED
+                } else {
+                    STATE_BLOCKING_CONNECT_FAILED
+                };
+                let mut attempt = self.connect_attempt.lock();
+                *attempt = ConnectAttempt { deadline_nanos: 0, error: Some(error), asynchronous_failure };
+                self.set_state(next);
+                Ok(next)
+            }
+        }
+    }
+
+    fn poll_stream(&self, require_connected: bool) -> AxResult<PollState> {
+        let handle = self.socket_handle()?;
         SOCKET_SET.with_socket::<tcp::Socket, _, _>(handle, |socket| {
+            if require_connected && !self.is_connected() {
+                return Ok(PollState { readable: false, writable: false });
+            }
             Ok(PollState {
                 readable: !socket.may_recv() || socket.can_recv(),
                 writable: !socket.may_send() || socket.can_send(),
@@ -497,10 +676,9 @@ impl TcpSocket {
     }
 
     fn poll_listener(&self) -> AxResult<PollState> {
-        // SAFETY: `self.local_addr` should be initialized in a listening socket.
-        let local_addr = unsafe { self.local_addr.get().read() };
+        let key = (*self.listener.lock()).ok_or(AxError::InvalidInput)?;
         Ok(PollState {
-            readable: LISTEN_TABLE.can_accept(local_addr.port)?,
+            readable: LISTEN_TABLE.can_accept(key)?,
             writable: false,
         })
     }
@@ -515,6 +693,7 @@ impl TcpSocket {
         F: FnMut() -> AxResult<T>,
     {
         if self.is_nonblocking() {
+            SOCKET_SET.poll_interfaces();
             f()
         } else {
             loop {
@@ -532,21 +711,22 @@ impl TcpSocket {
 impl Drop for TcpSocket {
     fn drop(&mut self) {
         self.shutdown().ok();
-        // Safe because we have mut reference to `self`.
-        if let Some(handle) = unsafe { self.handle.get().read() } {
+        if let Some(handle) = self.handle.lock().take() {
             SOCKET_SET.remove(handle);
+        }
+        if let Some(binding) = self.binding.lock().take() {
+            BOUND_PORTS.lock().remove(&binding.port);
         }
     }
 }
 
-fn get_ephemeral_port() -> AxResult<u16> {
+fn get_ephemeral_port(ports: &BTreeSet<u16>) -> AxResult<u16> {
     const PORT_START: u16 = 0xc000;
     const PORT_END: u16 = 0xffff;
     static CURR: Mutex<u16> = Mutex::new(PORT_START);
 
     let mut curr = CURR.lock();
     let mut tries = 0;
-    // TODO: more robust
     while tries <= PORT_END - PORT_START {
         let port = *curr;
         if *curr == PORT_END {
@@ -554,7 +734,7 @@ fn get_ephemeral_port() -> AxResult<u16> {
         } else {
             *curr += 1;
         }
-        if LISTEN_TABLE.can_listen(port) {
+        if !ports.contains(&port) {
             return Ok(port);
         }
         tries += 1;

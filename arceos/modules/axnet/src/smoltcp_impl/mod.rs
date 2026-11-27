@@ -14,7 +14,7 @@ use axdriver_net::{DevError, NetBufPtr};
 use axhal::time::{NANOS_PER_MICROS, wall_time_nanos};
 use axsync::Mutex;
 use lazyinit::LazyInit;
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{self, AnySocket};
 use smoltcp::time::Instant;
@@ -48,7 +48,8 @@ const TCP_RX_BUF_LEN: usize = 64 * 1024;
 const TCP_TX_BUF_LEN: usize = 64 * 1024;
 const UDP_RX_BUF_LEN: usize = 64 * 1024;
 const UDP_TX_BUF_LEN: usize = 64 * 1024;
-const LISTEN_QUEUE_SIZE: usize = 512;
+const LISTEN_QUEUE_SIZE: usize = 16;
+const INGRESS_BUDGET: usize = 64;
 
 static LISTEN_TABLE: LazyInit<ListenTable> = LazyInit::new();
 static SOCKET_SET: LazyInit<SocketSetWrapper> = LazyInit::new();
@@ -176,7 +177,20 @@ impl InterfaceWrapper {
         let mut iface = self.iface.lock();
         let mut sockets = sockets.lock();
         let timestamp = Self::current_time();
-        iface.poll(timestamp, dev.deref_mut(), &mut sockets);
+        LISTEN_TABLE.maintain(&mut sockets);
+        for _ in 0..INGRESS_BUDGET {
+            match iface.poll_ingress_single(timestamp, dev.deref_mut(), &mut sockets) {
+                PollIngressSingleResult::None => break,
+                PollIngressSingleResult::PacketProcessed => {}
+                PollIngressSingleResult::SocketStateChanged => {
+                    // A passive socket may have consumed a SYN. Replenish it
+                    // before processing further frames for the same endpoint.
+                    LISTEN_TABLE.maintain(&mut sockets);
+                }
+            }
+        }
+        iface.poll_egress(timestamp, dev.deref_mut(), &mut sockets);
+        LISTEN_TABLE.maintain(&mut sockets);
     }
 }
 
@@ -274,25 +288,6 @@ impl TxToken for AxNetTxToken<'_> {
         dev.transmit(tx_buf).unwrap();
         ret
     }
-}
-
-fn snoop_tcp_packet(buf: &[u8], sockets: &mut SocketSet<'_>) -> Result<(), smoltcp::wire::Error> {
-    use smoltcp::wire::{EthernetFrame, IpEndpoint, IpProtocol, Ipv4Packet, TcpPacket};
-
-    let ether_frame = EthernetFrame::new_checked(buf)?;
-    let ipv4_packet = Ipv4Packet::new_checked(ether_frame.payload())?;
-
-    if ipv4_packet.next_header() == IpProtocol::Tcp {
-        let tcp_packet = TcpPacket::new_checked(ipv4_packet.payload())?;
-        let src_addr = IpEndpoint::new(ipv4_packet.src_addr().into(), tcp_packet.src_port());
-        let dst_addr = IpEndpoint::new(ipv4_packet.dst_addr().into(), tcp_packet.dst_port());
-        let is_first = tcp_packet.syn() && !tcp_packet.ack();
-        if is_first {
-            // create a socket for the first incoming TCP packet, as the later accept() returns.
-            LISTEN_TABLE.incoming_tcp_packet(src_addr, dst_addr, sockets);
-        }
-    }
-    Ok(())
 }
 
 /// Poll the network stack.
