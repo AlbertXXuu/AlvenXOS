@@ -1,6 +1,10 @@
 
-//! Stub trap module for non-RISC-V architectures.
-//! Provides the same public API as the RISC-V trap module, but with stub implementations.
+//! Stub trap module for architectures without a real trap implementation.
+//!
+//! Only `riscv64` (`src/trap/`) and `loongarch64` (`src/trap_la64/`) have real
+//! trap entry code; this module keeps the crate compiling elsewhere and makes
+//! the missing functionality fail loudly at run time instead of silently
+//! misbehaving.
 
 #[repr(C)]
 #[derive(Debug)]

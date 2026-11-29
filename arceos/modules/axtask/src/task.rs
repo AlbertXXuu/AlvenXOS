@@ -1,6 +1,8 @@
 use alloc::{boxed::Box, string::String, sync::Arc};
 use core::ops::Deref;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering,
+};
 use core::{alloc::Layout, cell::UnsafeCell, fmt, ptr::NonNull};
 
 #[cfg(feature = "preempt")]
@@ -41,6 +43,14 @@ pub struct TaskInner {
     name: String,
     is_idle: bool,
     is_init: bool,
+
+    /// CFS nice value (`-20..=19`, lower = higher weight).
+    ///
+    /// It is stored on the task (instead of only in the scheduler's
+    /// `axsched::CFSTask`) so that a task created with a non-default nice
+    /// value can hand it to the scheduler when it is added to a run queue.
+    /// [`crate::set_priority`] keeps it in sync for the current task.
+    nice: AtomicIsize,
 
     entry: Option<*mut dyn FnOnce()>,
     state: AtomicU8,
@@ -219,6 +229,27 @@ impl TaskInner {
     pub fn set_cpumask(&self, cpumask: AxCpuMask) {
         *self.cpumask.lock() = cpumask
     }
+
+    /// Gets the CFS nice value (`-20..=19`) of the task.
+    ///
+    /// It is only meaningful for schedulers that weight tasks differently
+    /// (i.e. `sched-cfs`); the FIFO and round-robin schedulers ignore it.
+    #[inline]
+    pub fn nice(&self) -> isize {
+        self.nice.load(Ordering::Acquire)
+    }
+
+    /// Sets the CFS nice value (`-20..=19`) of the task, clamping out-of-range
+    /// values.
+    ///
+    /// This must be called **before** the task is added to a run queue (i.e.
+    /// between [`TaskInner::new`] and [`crate::spawn_task`]), where
+    /// `AxRunQueueRef::add_task` forwards it to the scheduler. To change the
+    /// nice value of a *running* task use [`crate::set_priority`].
+    #[inline]
+    pub fn set_nice(&mut self, nice: isize) {
+        self.nice.store(nice.clamp(-20, 19), Ordering::Release);
+    }
 }
 
 // private methods
@@ -231,6 +262,7 @@ impl TaskInner {
             name,
             is_idle: false,
             is_init: false,
+            nice: AtomicIsize::new(0),
             entry: None,
             state: AtomicU8::new(TaskState::Ready as u8),
             // By default, the task is allowed to run on all CPUs.

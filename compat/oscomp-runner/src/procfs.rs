@@ -13,6 +13,8 @@
 //! | `/proc/self/stat` | the 52 fields of `proc(5)`, mostly zeros |
 //! | `/proc/self/status` | the `key:<tab>value` lines programs usually grep |
 //! | `/proc/meminfo` | system-wide memory figures (from the allocator) |
+//! | `/proc/devices` | 阶段 8：字符/块/网络设备注册表（见 [`crate::drivers`]） |
+//! | `/proc/interrupts` | 阶段 8：中断源与触发次数（[`crate::drivers::irqstat`]） |
 //! | `/proc`, `/proc/self`, `/proc/thread-self`, `/proc/<tgid>` | directories |
 //!
 //! Only the **calling** process is visible (`self`, `thread-self` and its own
@@ -87,6 +89,28 @@ pub fn is_self_exe(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> b
     matches!(split(guard, path), Some(("exe", _)))
 }
 
+/// 维度五：解析 `/proc/<pid>/task[/<tid>]` 的后缀。
+///
+/// 返回 `Some("")` 表示路径就是 `.../task` 本身，`Some(tid)` 表示某一层
+/// 子目录，`None` 表示这不是 task 路径。
+fn task_rest<'a>(path: &'a str) -> Option<&'a str> {
+    for prefix in [
+        "/proc/self/task",
+        "/proc/thread-self/task",
+        "/proc/1/task",
+    ] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return Some("");
+            }
+            if let Some(r) = rest.strip_prefix('/') {
+                return Some(r);
+            }
+        }
+    }
+    None
+}
+
 /// Looks up `path`, reporting whether it is a directory and how big it is.
 ///
 /// `None` means "not a file this module serves"; the caller then falls back to
@@ -103,6 +127,29 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
             size: meminfo().len() as u64,
         });
     }
+    // 阶段 8：设备表与中断表。两者都是系统级的（不属于任何进程），大小按
+    // 伪文件惯例报 0 —— 真正的内容在 `read` 时才生成。
+    if path == "/proc/devices" || path == "/proc/interrupts" {
+        return Some(ProcEntry {
+            is_dir: false,
+            size: 0,
+        });
+    }
+    // 维度五：`/proc/sys/kernel` 目录链。
+    if path == "/proc/sys" || path == "/proc/sys/kernel" {
+        return Some(ProcEntry { is_dir: true, size: 512 });
+    }
+    // 维度五：`/proc/sys/kernel/pid_max`、`/proc/sys/kernel/threads-max`。
+    if path == "/proc/sys/kernel/pid_max" || path == "/proc/sys/kernel/threads-max" {
+        return Some(ProcEntry { is_dir: false, size: 6 });
+    }
+    // 维度五：`/proc/<pid>/task` 目录与 `/proc/<pid>/task/<tid>` 子目录。
+    if let Some(rest) = task_rest(path) {
+        if rest.is_empty() || !rest.contains('/') {
+            return Some(ProcEntry { is_dir: true, size: 512 });
+        }
+        return None;
+    }
     let (name, _) = split(guard, path)?;
     if name.is_empty() {
         // "/proc/self", "/proc/thread-self", "/proc/<tgid>".
@@ -112,11 +159,30 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         return None;
     }
     match name {
+        // 伪文件的大小：Linux 里 `/proc/<pid>/{stat,status,cmdline}` 的 `st_size`
+        // 也是 0。这里返回 0 而不是真的去生成一份内容来数字节 —— 生成过程会
+        // 去读 fd 表、信号掩码等（`FDSize`/`SigBlk`），在 `open` 的调用栈上
+        // 持有 PCB 锁时调用很容易变成重入。真正的内容由 `read` 生成。
         "cmdline" | "comm" | "stat" | "status" => Some(ProcEntry {
             is_dir: false,
-            size: content(guard, path).map(|c| c.len() as u64).unwrap_or(0),
+            size: 0,
         }),
         _ => None,
+    }
+}
+
+/// `/proc/<pid>/stat` 与 `status` 里的单字母状态。
+///
+/// 维度二：`Stopped`/`Traced` 现在真的会出现（以前这两个状态根本不存在），
+/// 所以映射必须覆盖六态，否则 `ps` 看到的永远是 `R`。
+fn state_char(s: crate::process::ProcessState) -> char {
+    use crate::process::ProcessState;
+    match s {
+        ProcessState::Ready | ProcessState::Running => 'R',
+        ProcessState::Blocked => 'S',
+        ProcessState::Stopped => 'T',
+        ProcessState::Traced => 't',
+        ProcessState::Exited => 'Z',
     }
 }
 
@@ -134,7 +200,33 @@ pub fn entries(
         names.push((guard.tgid.to_string(), true));
         // System-wide files live next to the PID entries.
         names.push((String::from("meminfo"), false));
+        // 阶段 8：设备表（`/proc/devices`）与中断表（`/proc/interrupts`）。
+        names.push((String::from("devices"), false));
+        names.push((String::from("interrupts"), false));
         return Some(names);
+    }
+    // 维度五：`/proc/<pid>/task` 列出线程组里的每个 TID（`ps -T` 的输入）。
+    if let Some(rest) = task_rest(path) {
+        if rest.is_empty() {
+            let group = guard.thread_group.lock();
+            return Some(
+                group
+                    .threads
+                    .iter()
+                    .map(|t| (t.to_string(), true))
+                    .collect(),
+            );
+        }
+        return None;
+    }
+    if path == "/proc/sys" {
+        return Some(alloc::vec![(String::from("kernel"), true)]);
+    }
+    if path == "/proc/sys/kernel" {
+        return Some(alloc::vec![
+            (String::from("pid_max"), false),
+            (String::from("threads-max"), false),
+        ]);
     }
     let (name, _) = split(guard, path)?;
     if !name.is_empty() {
@@ -155,6 +247,22 @@ pub fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Optio
     // System-wide file, not tied to a process (see `lookup()`).
     if path == "/proc/meminfo" {
         return Some(meminfo());
+    }
+    // 阶段 8：设备注册表与中断计数。两者都不需要 PCB，直接由各自的模块
+    // 渲染成文本（`/proc/devices`、`/proc/interrupts`）。
+    if path == "/proc/devices" {
+        return Some(crate::drivers::proc_devices().into_bytes());
+    }
+    if path == "/proc/interrupts" {
+        return Some(crate::drivers::irqstat::proc_interrupts().into_bytes());
+    }
+    if path == "/proc/sys/kernel/pid_max" || path == "/proc/sys/kernel/threads-max" {
+        return Some(b"32768\n".to_vec());
+    }
+    if task_rest(path).is_some() {
+        // `task/<tid>/...`：本实现在这里不给内容（避免跨线程取样时的锁序
+        // 问题），但目录本身与 TID 列表是完整的。
+        return Some(Vec::new());
     }
     let (name, is_thread) = split(guard, path)?;
     // `/proc/self` is the process, `/proc/thread-self` the calling thread: they
@@ -181,9 +289,12 @@ pub fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Optio
             out.push('\n');
         }
         "stat" => {
-            // proc(5): `pid (comm) state ppid pgrp session ...`, 52 fields in
-            // total. Everything except the identity fields is reported as zero:
-            // the runner keeps no per-process accounting (yet).
+            // proc(5): `pid (comm) state ppid pgrp session ...`，共 52 个字段。
+            //
+            // 维度五：以前除身份字段外全是 0（"进程没有被观测的能力"）。
+            // 现在把 PCB 上真实存在的量填进去：状态、utime/stime、nice、
+            // 线程数、vsize/rss、starttime、信号掩码、stime、堆/栈边界。
+            // `ps`/`top` 依赖的正是这些字段。
             let ppid = guard.ppid;
             let (pgrp, sid) = {
                 let group = guard.thread_group.lock();
@@ -195,22 +306,44 @@ pub fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Optio
                 .saturating_sub(0x1_0000)
                 .max(4096);
             let rss = vsize / 4096;
+            let state_ch = state_char(guard.state);
+            let utime = guard.model.utime_ticks;
+            let stime = guard.model.stime_ticks;
+            let nice = guard.model.nice;
+            let starttime = guard.model.start_ticks;
+            let (ctty, fg) = {
+                let session = guard.model.session.lock();
+                (session.ctty.unwrap_or(0), session.foreground)
+            };
+            let pending = guard.pending_signals.lock().bits();
+            let blocked = guard.signal_mask.lock().bits();
             out.push_str(&alloc::format!(
-                "{pid} ({comm}) R {ppid} {pgrp} {sid} 0 -1 0 0 0 0 0 0 0 0 0 \
-                 20 0 {threads} 0 0 {vsize} {rss} 18446744073709551615 \
-                 0x10000 {heap} {stack} 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 \
-                 {heap} {brk} {heap} {args} {args} {args} {args} 0 0",
+                "{pid} ({comm}) {st} {ppid} {pgrp} {sid} {ctty} {fg} 0 0 0 0 0 \
+                 {utime} {stime} 0 0 {prio} {nice} {threads} 0 {starttime} \
+                 {vsize} {rss} 18446744073709551615 0 0 {stack} 0 0 {pending} \
+                 {blocked} 0 0 0 0 0 17 0 0 0 0 {heap} {brk} {heap} {args} {args} \
+                 {args} {args} 0",
                 pid = pid,
                 comm = comm,
+                st = state_ch,
                 ppid = ppid,
                 pgrp = pgrp,
                 sid = sid,
+                ctty = ctty,
+                fg = fg,
+                utime = utime,
+                stime = stime,
+                prio = 20 + nice,
+                nice = nice,
                 threads = threads,
+                starttime = starttime,
                 vsize = vsize,
                 rss = rss,
+                stack = guard.user_stack_base.as_usize(),
+                pending = pending,
+                blocked = blocked,
                 heap = guard.heap_base.as_usize(),
                 brk = guard.brk.as_usize(),
-                stack = guard.user_stack_base.as_usize(),
                 args = guard.user_stack_base.as_usize() + 0x1000,
             ));
             out.push('\n');
@@ -227,28 +360,76 @@ pub fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Optio
                 .saturating_sub(0x1_0000)
                 .max(4096)
                 / 1024;
+            // 维度一：身份不再是一排 0，而是 `cred` 的真实内容。
+            let c = guard.model.cred;
+            let tracer = guard.model.ptrace.tracer.unwrap_or(0);
+            let pending = guard.pending_signals.lock().bits();
+            let blocked = guard.signal_mask.lock().bits();
+            let rt_len = guard.model.rt_pending.lock().len();
+            let fd_limit = guard.fd_table.lock().limit;
+            let (sig_ign, sig_cgt) = {
+                let actions = guard.signal_actions.lock();
+                let mut ig = 0u64;
+                let mut cg = 0u64;
+                for (i, a) in actions.iter().enumerate() {
+                    if i >= 64 {
+                        break;
+                    }
+                    if a.handler == 1 {
+                        ig |= 1u64 << i;
+                    } else if a.handler > 1 {
+                        cg |= 1u64 << i;
+                    }
+                }
+                (ig, cg)
+            };
+            let st = state_char(guard.state);
             out.push_str(&alloc::format!(
                 "Name:\t{comm}\n\
-                 State:\tR (running)\n\
+                 State:\t{st}\n\
                  Tgid:\t{tgid}\n\
+                 Ngid:\t0\n\
                  Pid:\t{pid}\n\
                  PPid:\t{ppid}\n\
+                 TracerPid:\t{tracer}\n\
+                 Uid:\t{uid}\t{euid}\t{suid}\t{fsuid}\n\
+                 Gid:\t{gid}\t{egid}\t{sgid}\t{fsgid}\n\
+                 FDSize:\t{fd_limit}\n\
                  Pgid:\t{pgrp}\n\
                  Sid:\t{sid}\n\
-                 Uid:\t0\t0\t0\t0\n\
-                 Gid:\t0\t0\t0\t0\n\
-                 FDSize:\t1024\n\
-                 Threads:\t{threads}\n\
                  VmSize:\t{vsize_kb} kB\n\
-                 VmRSS:\t{vsize_kb} kB\n",
+                 VmRSS:\t{vsize_kb} kB\n\
+                 Threads:\t{threads}\n\
+                 SigQ:\t{rt_len}/256\n\
+                 SigPnd:\t{pending:016x}\n\
+                 ShdPnd:\t{pending:016x}\n\
+                 SigBlk:\t{blocked:016x}\n\
+                 SigIgn:\t{sig_ign:016x}\n\
+                 SigCgt:\t{sig_cgt:016x}\n",
                 comm = comm,
+                st = st,
                 tgid = guard.tgid,
                 pid = pid,
                 ppid = ppid,
+                tracer = tracer,
+                uid = c.uid,
+                euid = c.euid,
+                suid = c.suid,
+                fsuid = c.fsuid,
+                gid = c.gid,
+                egid = c.egid,
+                sgid = c.sgid,
+                fsgid = c.fsgid,
+                fd_limit = fd_limit,
                 pgrp = pgrp,
                 sid = sid,
-                threads = threads,
                 vsize_kb = vsize_kb,
+                threads = threads,
+                rt_len = rt_len,
+                pending = pending,
+                blocked = blocked,
+                sig_ign = sig_ign,
+                sig_cgt = sig_cgt,
             ));
         }
         _ => return None,

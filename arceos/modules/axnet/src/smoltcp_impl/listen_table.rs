@@ -1,5 +1,5 @@
-use alloc::{boxed::Box, collections::VecDeque};
-use core::ops::{Deref, DerefMut};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use core::ops::DerefMut;
 
 use axerrno::{AxError, AxResult, ax_err};
 use axsync::Mutex;
@@ -79,34 +79,71 @@ impl ListenTable {
     }
 
     pub fn can_accept(&self, port: u16) -> AxResult<bool> {
-        if let Some(entry) = self.tcp[port as usize].lock().deref() {
-            Ok(entry.syn_queue.iter().any(|&handle| is_connected(handle)))
-        } else {
-            ax_err!(InvalidInput, "socket accept() failed: not listen")
-        }
+        // Note: `is_connected` takes the *socket-set* lock, and `poll()` takes
+        // that lock before it ever reaches this port's lock. Asking for it while
+        // holding the port lock would therefore deadlock as soon as a SYN for
+        // this port is being snooped on another CPU; emptying the queue first
+        // (and putting it back afterwards) breaks that cycle.
+        let queued = self.take_queue(port)?;
+        let any = queued.iter().any(|&handle| is_connected(handle));
+        self.restore_queue(port, queued);
+        Ok(any)
     }
 
     pub fn accept(&self, port: u16) -> AxResult<(SocketHandle, (IpEndpoint, IpEndpoint))> {
-        if let Some(entry) = self.tcp[port as usize].lock().deref_mut() {
-            let syn_queue = &mut entry.syn_queue;
-            let (idx, addr_tuple) = syn_queue
-                .iter()
-                .enumerate()
-                .find_map(|(idx, &handle)| {
-                    is_connected(handle).then(|| (idx, get_addr_tuple(handle)))
-                })
-                .ok_or(AxError::WouldBlock)?; // wait for connection
-            if idx > 0 {
-                warn!(
-                    "slow SYN queue enumeration: index = {}, len = {}!",
-                    idx,
-                    syn_queue.len()
-                );
+        let queued = self.take_queue(port)?;
+        let mut pending = Vec::new();
+        let mut accepted: Option<(SocketHandle, (IpEndpoint, IpEndpoint))> = None;
+        for handle in queued {
+            if accepted.is_some() || !is_connected(handle) {
+                // Already found a connection (or this one is still in the
+                // handshake): it stays queued.
+                pending.push(handle);
+            } else if let Some(addr_tuple) = get_addr_tuple(handle) {
+                accepted = Some((handle, addr_tuple));
+            } else {
+                // The connection died before anybody accepted it (peer reset,
+                // interface went down); drop the socket instead of keeping a
+                // corpse in the queue forever.
+                SOCKET_SET.remove(handle);
             }
-            let handle = syn_queue.swap_remove_front(idx).unwrap();
-            Ok((handle, addr_tuple))
-        } else {
-            ax_err!(InvalidInput, "socket accept() failed: not listen")
+        }
+        self.restore_queue(port, pending);
+        accepted.ok_or(AxError::WouldBlock) // wait for a connection
+    }
+
+    /// Empty the SYN queue of `port` and hand the handles to the caller.
+    ///
+    /// The caller examines them *without* holding the port lock, because that
+    /// examination needs the socket-set lock, which the packet path acquires in
+    /// the opposite order.
+    fn take_queue(&self, port: u16) -> AxResult<Vec<SocketHandle>> {
+        let mut slot = self.tcp[port as usize].lock();
+        match slot.as_mut() {
+            Some(entry) => Ok(core::mem::take(&mut entry.syn_queue).into_iter().collect()),
+            None => ax_err!(InvalidInput, "socket accept() failed: not listen"),
+        }
+    }
+
+    /// Put handles that were not handed out back at the front of the queue, in
+    /// their original order; anything queued in the meantime stays behind them.
+    fn restore_queue(&self, port: u16, handles: Vec<SocketHandle>) {
+        let mut orphaned = Vec::new();
+        {
+            let mut slot = self.tcp[port as usize].lock();
+            match slot.as_mut() {
+                Some(entry) => {
+                    for handle in handles.into_iter().rev() {
+                        entry.syn_queue.push_front(handle);
+                    }
+                }
+                // The socket stopped listening while the queue was out: nobody
+                // will ever accept these.
+                None => orphaned = handles,
+            }
+        }
+        for handle in orphaned {
+            SOCKET_SET.remove(handle);
         }
     }
 
@@ -124,6 +161,22 @@ impl ListenTable {
             if entry.syn_queue.len() >= LISTEN_QUEUE_SIZE {
                 // SYN queue is full, drop the packet
                 warn!("SYN queue overflow!");
+                return;
+            }
+            // A retransmitted SYN (the peer has not seen our SYN-ACK yet) must
+            // continue on the socket that is already queued for that peer --
+            // creating another one would let `accept()` hand out two sockets for
+            // one connection, and the extra socket would keep re-answering the
+            // handshake forever.
+            //
+            // The lookups go through the borrowed `sockets` (not `SOCKET_SET`)
+            // on purpose: the caller is inside `InterfaceWrapper::poll`, which
+            // already holds the socket-set lock.
+            let duplicated = entry.syn_queue.iter().any(|&handle| {
+                sockets.get::<tcp::Socket>(handle).remote_endpoint() == Some(src)
+            });
+            if duplicated {
+                trace!("duplicate SYN from {}, ignored", src);
                 return;
             }
             let mut socket = SocketSetWrapper::new_tcp_socket();
@@ -145,11 +198,13 @@ fn is_connected(handle: SocketHandle) -> bool {
     })
 }
 
-fn get_addr_tuple(handle: SocketHandle) -> (IpEndpoint, IpEndpoint) {
+/// The `(local, remote)` endpoint pair of a queued socket, or `None` if the
+/// connection has already been torn down and no longer reports endpoints.
+fn get_addr_tuple(handle: SocketHandle) -> Option<(IpEndpoint, IpEndpoint)> {
     SOCKET_SET.with_socket::<tcp::Socket, _, _>(handle, |socket| {
-        (
-            socket.local_endpoint().unwrap(),
-            socket.remote_endpoint().unwrap(),
-        )
+        Some((
+            socket.local_endpoint()?,
+            socket.remote_endpoint()?,
+        ))
     })
 }

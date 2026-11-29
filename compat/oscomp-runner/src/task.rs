@@ -274,10 +274,20 @@ pub fn current_user_token() -> usize {
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
 
-    // Construct satp value: mode=8 (Sv39), ASID=0, PPN=page_table_root
     let root = pcb_guard.page_table_root.lock();
-    let ppn = (*root as usize) >> 12;
-    (8usize << 60) | ppn
+    let root_pa = *root as usize;
+    // RISC-V `satp` is mode|ASID|PPN; LoongArch writes the page-table root
+    // *address* straight into `PGDL` (the low 12 bits must be zero, which is
+    // guaranteed by the page alignment of the root table).
+    #[cfg(target_arch = "riscv64")]
+    {
+        let ppn = root_pa >> 12;
+        (8usize << 60) | ppn
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        root_pa
+    }
 }
 
 // ============================================================
@@ -295,18 +305,37 @@ pub fn current_add_signal(signum: usize) {
 }
 
 /// Send a signal to a specific process.
+///
+/// 维度二：作业控制信号（`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`）与
+/// `SIGCONT` 不走 pending 位图，而是直接驱动状态机：
+///
+/// * 停止信号 → [`stop_group`]：整组进入 `Stopped`，线程在下一次返回用户态时
+///   挂起，父进程的 `wait4(WUNTRACED)` 能收到；
+/// * `SIGCONT` → [`continue_group`]：清掉停机状态、记一次 `WCONTINUED` 事件，
+///   然后**继续**走位图投递，这样用户装了 `SIGCONT` handler 也能收到。
 pub fn send_signal_to(pid: Pid, signum: usize) -> bool {
     if signum == 0 || signum > 64 { return false; }
     let pm = process::process_manager().lock();
-    if let Some(pcb) = pm.get(pid) {
-        let pcb_guard = pcb.lock();
-        let mut pending = pcb_guard.pending_signals.lock();
-        pending.add(signum as i32);
-        axlog::debug!("Signal {} sent to pid {}, pending={:#x}", signum, pid, pending.bits());
-        true
-    } else {
-        false
+    let Some(pcb) = pm.get(pid) else { return false };
+    let tgid = pcb.lock().tgid;
+    drop(pm);
+
+    if signal_stops(signum) {
+        stop_group(tgid, signum);
+        return true;
     }
+    if signum == SIGCONT {
+        continue_group(tgid);
+        // 落到下面：SIGCONT 仍然要能递送给用户 handler。
+    }
+
+    let pcb = process::process_manager().lock().get(pid);
+    let Some(pcb) = pcb else { return false };
+    let pcb_guard = pcb.lock();
+    let mut pending = pcb_guard.pending_signals.lock();
+    pending.add(signum as i32);
+    axlog::debug!("Signal {} sent to pid {}, pending={:#x}", signum, pid, pending.bits());
+    true
 }
 
 /// Send a signal to every thread of the thread group `tgid` (组播).
@@ -324,6 +353,16 @@ pub fn send_signal_to_group(tgid: Pid, signum: usize) -> bool {
     if threads.is_empty() {
         return false;
     }
+
+    // 维度二：停止 / 继续信号先驱动状态机，再考虑位图投递。
+    if signal_stops(signum) {
+        stop_group(tgid, signum);
+        return true;
+    }
+    if signum == SIGCONT {
+        continue_group(tgid);
+    }
+
     for (tid, pcb) in &threads {
         let pcb_guard = pcb.lock();
         let mut pending = pcb_guard.pending_signals.lock();
@@ -415,12 +454,38 @@ pub fn deliver_signal(trap_cx: &mut TrapContext) -> bool {
     let pcb = current_pcb();
     let signum = {
         let pcb_guard = pcb.lock();
-        let pending = pcb_guard.pending_signals.lock();
+        let mut pending = pcb_guard.pending_signals.lock();
         let mask = pcb_guard.signal_mask.lock();
-        let deliverable = pending.difference(&mask);
+        let mut deliverable = pending.difference(&mask);
 
         if deliverable.is_empty() {
             return false;
+        }
+
+        // 维度二：默认动作既不是"终止"也不是"停机"的信号（`SIGCONT`、
+        // `SIGCHLD`、`SIGURG`、`SIGWINCH`），若没装 handler 就等于忽略。
+        // 必须把位清掉，否则它会永远挂在 pending 位图里，被误当成"有信号
+        // 待处理"，`sigsuspend`/`rt_sigtimedwait` 也会立刻返回。
+        {
+            let actions = pcb_guard.signal_actions.lock();
+            let mut ignored = 0u64;
+            for s in 1..=31usize {
+                if deliverable.contains(s as i32)
+                    && actions[s - 1].handler == SIG_DFL
+                    && !signal_default_terminates(s)
+                    && !signal_stops(s)
+                {
+                    ignored |= signal_to_bit(s);
+                }
+            }
+            if ignored != 0 {
+                let bits = pending.bits() & !ignored;
+                pending.set_bits(bits);
+                deliverable = pending.difference(&mask);
+                if deliverable.is_empty() {
+                    return false;
+                }
+            }
         }
 
         // Find the lowest-numbered deliverable signal
@@ -869,3 +934,262 @@ pub fn suspend_current_and_run_next() {
         None => crate::trace_log!("resume: kernel task"),
     }
 }
+
+// ============================================================
+// 维度二：作业控制（Stopped）与 ptrace（Traced）的停机/恢复
+// ============================================================
+
+/// 这个信号是不是"作业控制停止信号"。
+///
+/// Linux 的四个：`SIGSTOP`（不可捕获）、`SIGTSTP`（tty 的 Ctrl-Z）、
+/// `SIGTTIN`（后台进程读终端）、`SIGTTOU`（后台进程写终端）。
+/// 它们走的是**停止**语义，而不是"默认忽略"或"终止"，所以不能进
+/// [`check_fatal_signals`] 的终止表，也不能只往 pending 位图里塞一位。
+pub fn signal_stops(signum: usize) -> bool {
+    matches!(signum, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)
+}
+
+/// 唤醒 `ppid` 的 `wait4()` 等待队列（停机/继续/退出都要通知父进程）。
+fn wake_waiter(ppid: Pid) {
+    if let Some(wq) = process::process_manager().lock().group_wait_queue(ppid) {
+        wq.notify_all(true);
+    }
+}
+
+/// 维度二：让 `tgid` 整个线程组停下，停机原因记为 `signum`。
+///
+/// 记账是"每个线程一份"（`model.stop_signal`），因为调度器按线程调度；真正
+/// 的挂起发生在每个线程下一次回到 trap 返回路径时
+/// （[`stop_self_if_requested`]），这样连"正阻塞在 syscall 里"的线程也会在
+/// syscall 返回时停住。
+pub fn stop_group(tgid: Pid, signum: usize) {
+    let threads = process::process_manager().lock().threads_of(tgid);
+    let mut parent = None;
+    for (tid, pcb) in &threads {
+        let wq = {
+            let mut g = pcb.lock();
+            if g.state == process::ProcessState::Exited {
+                continue;
+            }
+            g.model.stop_signal = signum;
+            g.model.stop_reported = false;
+            g.state = process::ProcessState::Stopped;
+            parent = Some(g.ppid);
+            g.wait_queue.clone()
+        };
+        crate::trace_log!("jobctl: tid{} of group {} stopped by SIG{}", tid, tgid, signum);
+        wq.notify_all(true);
+    }
+    if let Some(ppid) = parent {
+        wake_waiter(ppid);
+    }
+}
+
+/// 维度二：`SIGCONT` —— 恢复 `tgid`，返回被恢复的线程数。
+///
+/// 恢复时给每个线程记一次 `continue_events`，`wait4(WCONTINUED)` 消费它，
+/// 这就是 `WIFCONTINUED` 的来源。
+pub fn continue_group(tgid: Pid) -> usize {
+    let threads = process::process_manager().lock().threads_of(tgid);
+    let mut resumed = 0;
+    let mut parent = None;
+    for (_, pcb) in &threads {
+        let wq = {
+            let mut g = pcb.lock();
+            if g.state == process::ProcessState::Exited {
+                continue;
+            }
+            let was_stopped = matches!(
+                g.state,
+                process::ProcessState::Stopped | process::ProcessState::Traced
+            );
+            g.model.stop_signal = 0;
+            g.model.stop_reported = false;
+            g.model.ptrace.cont();
+            if was_stopped {
+                g.state = process::ProcessState::Ready;
+                g.model.continue_events += 1;
+                resumed += 1;
+            }
+            parent = Some(g.ppid);
+            g.wait_queue.clone()
+        };
+        wq.notify_all(true);
+    }
+    if let Some(ppid) = parent {
+        wake_waiter(ppid);
+    }
+    resumed
+}
+
+/// 维度二：一个线程组里还有没有"停着"的成员（孤儿停止组判定用）。
+pub fn group_has_stopped_member(tgid: Pid) -> bool {
+    process::process_manager()
+        .lock()
+        .threads_of(tgid)
+        .iter()
+        .any(|(_, pcb)| {
+            matches!(
+                pcb.lock().state,
+                process::ProcessState::Stopped | process::ProcessState::Traced
+            )
+        })
+}
+
+
+/// 维度二：当前线程在返回用户态之前，检查是否被要求停机。
+///
+/// 三个来源，优先级从高到低：
+///
+/// 1. **`SIGKILL`**：即使进程已经停住也必须能死 —— 这是"stop 住的进程收不到
+///    `SIGKILL` 会永久卡住"那个 bug 的修复点；
+/// 2. **ptrace 停机**（`PTRACE_ATTACH` / 断点 / `PTRACE_SYSCALL`）；
+/// 3. **作业控制停机**（`SIGSTOP` 家族）。
+///
+/// 挂起方式：把 PCB 状态发布成 `Stopped`/`Traced`、唤醒父进程的 `wait4()`，
+/// 然后在自己 PCB 的等待队列上以 10 ms 为周期等待。用 `wait_timeout` 而不是
+/// 一次性 `wait()`，是因为"谁来唤醒我"取决于另一个进程的 syscall
+/// （`SIGCONT`/`PTRACE_CONT`），轮询让这条路径不依赖唤醒顺序也一定收敛。
+pub fn stop_self_if_requested() {
+    loop {
+        let pcb = current_pcb();
+        let (job_sig, trace_stop, kill_pending, ppid, wq) = {
+            let g = pcb.lock();
+            let kill = g.pending_signals.lock().bits() & signal_to_bit(SIGKILL) != 0;
+            (g.model.stop_signal, g.model.ptrace.stop, kill, g.ppid, g.wait_queue.clone())
+        };
+
+        if kill_pending {
+            // 维度二的隐藏 bug：SIGKILL 必须能杀掉已停的进程。
+            exit_current_and_run_next_by_signal(SIGKILL);
+        }
+
+        if job_sig == 0 && trace_stop == crate::cred::TraceStop::None {
+            let mut g = pcb.lock();
+            if matches!(
+                g.state,
+                process::ProcessState::Stopped | process::ProcessState::Traced
+            ) {
+                g.state = process::ProcessState::Ready;
+            }
+            return;
+        }
+
+        let state = if trace_stop != crate::cred::TraceStop::None {
+            process::ProcessState::Traced
+        } else {
+            process::ProcessState::Stopped
+        };
+        {
+            let mut g = pcb.lock();
+            if g.state != state {
+                g.state = state;
+                crate::trace_log!("jobctl: pid{} parked ({:?}, sig={})", g.pid, state, job_sig);
+            }
+        }
+        wake_waiter(ppid);
+        // 10 ms 轮询：不占满 CPU，也不依赖别人精确唤醒。
+        wq.wait_timeout(core::time::Duration::from_millis(10));
+    }
+}
+
+/// 维度二：登记一次 ptrace 停机（`PTRACE_ATTACH`、断点、`PTRACE_SYSCALL`）。
+pub fn ptrace_stop(target_tid: Pid, signum: usize) -> bool {
+    let Some(pcb) = process::process_manager().lock().get(target_tid) else {
+        return false;
+    };
+    let ppid = {
+        let mut g = pcb.lock();
+        g.model.ptrace.stop = crate::cred::TraceStop::Signal(signum);
+        g.model.ptrace.stop_signal = signum;
+        g.state = process::ProcessState::Traced;
+        g.ppid
+    };
+    wake_waiter(ppid);
+    true
+}
+
+/// 维度三：给当前线程记一次 CPU 时间。
+///
+/// 由 trap 路径按"两次 trap 之间的墙钟时间"调用：`user` 为 `true` 表示这段
+/// 时间花在用户态（`utime`），否则记 `stime`。单位是 100 Hz 的 tick，
+/// 与 `times(2)` / `getrusage(2)` 的口径一致。
+pub fn account_cpu_time(user: bool, ticks: u64) {
+    if ticks == 0 {
+        return;
+    }
+    let Some(pid) = try_current_pid() else {
+        return;
+    };
+    let pcb = process::process_manager().lock().get(pid);
+    if let Some(pcb) = pcb {
+        let mut p = pcb.lock();
+        if user {
+            p.model.utime_ticks += ticks;
+        } else {
+            p.model.stime_ticks += ticks;
+        }
+    }
+}
+
+/// 维度三：内核态 tick —— **无锁**累加，可在任意持锁点被调用。
+///
+/// 内核态时钟中断可能发生在某个 syscall 正持有 `PCB`/fd 表锁的时候，因此
+/// 这里绝不能去 `process_manager().lock()` 或 `pcb.lock()`（那会立刻触发
+/// `axstd::sync::Mutex` 的重入断言："tried to acquire mutex it already owns"）。
+/// 计数先挂到当前任务的 `TaskExtImpl::kernel_ticks` 上，等回到
+/// [`flush_kernel_ticks`] 再入账。
+pub fn note_kernel_tick() {
+    let task = axtask::current();
+    // SAFETY: `task_ext_ptr()` 只读取任务里的扩展指针，不做任何加锁；为空
+    // 说明当前是 idle/内核线程，直接丢弃这次 tick。
+    let ptr = unsafe { task.task_ext_ptr() } as *mut crate::TaskExtImpl;
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: 扩展的内存由任务持有，任务在跑就说明它还活着；`AtomicU64`
+    // 的读改写不需要独占访问。
+    unsafe {
+        (*ptr)
+            .kernel_ticks
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 维度三：把该任务累计的内核态 tick 写进 `ProcModel::stime_ticks`。
+///
+/// 调用点必须在**不持有任何 PCB/fd 锁**的地方（`trap_handler` 返回用户态
+/// 之前），这样 `pcb.lock()` 不会重入。
+pub fn flush_kernel_ticks() {
+    let task = axtask::current();
+    let ptr = unsafe { task.task_ext_ptr() } as *mut crate::TaskExtImpl;
+    if ptr.is_null() {
+        return;
+    }
+    let ticks = unsafe {
+        (*ptr)
+            .kernel_ticks
+            .swap(0, core::sync::atomic::Ordering::Relaxed)
+    };
+    if ticks != 0 {
+        account_cpu_time(false, ticks);
+    }
+}
+
+/// 维度三：`times(2)` / `getrusage(2)` 汇总整个线程组的 CPU 时间（tick）。
+///
+/// 返回 `(utime, stime, cutime, cstime)`：前两项是本组所有线程之和，
+/// 后两项是"已回收子进程"的累计值（本项目不保存子进程的死后统计，
+/// 所以用 0；这是明确的简化，而不是假值）。
+pub fn group_cpu_times(tgid: Pid) -> (u64, u64, u64, u64) {
+    let threads = process::process_manager().lock().threads_of(tgid);
+    let mut utime = 0;
+    let mut stime = 0;
+    for (_, pcb) in threads {
+        let g = pcb.lock();
+        utime += g.model.utime_ticks;
+        stime += g.model.stime_ticks;
+    }
+    (utime, stime, 0, 0)
+}
+

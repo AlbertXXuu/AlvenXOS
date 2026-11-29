@@ -239,7 +239,20 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
             self.inner.cpu_id
         );
         assert!(task.is_ready());
-        self.inner.scheduler.lock().add_task(task);
+        let nice = task.nice();
+        let mut scheduler = self.inner.scheduler.lock();
+        scheduler.add_task(task.clone());
+        // The scheduler starts every task at nice 0; propagate the value the
+        // creator stored on the task (`TaskInner::set_nice`) so that a child
+        // inherits its parent's weight. `set_priority` is the only weighting
+        // hook in `axsched`, and FIFO/RR report `false` (unsupported).
+        if nice != 0 && !scheduler.set_priority(&task, nice) {
+            warn!(
+                "scheduler does not support priority (nice={}), ignored for {}",
+                nice,
+                task.id_name()
+            );
+        }
     }
 
     /// Unblock one task by inserting it into the run queue.

@@ -5,6 +5,14 @@
 .macro LOAD_GP n
     ld x\n, \n*8(sp)
 .endm
+// Floating-point registers live after the 39 integer state words (see
+// `TrapContext` in `context.rs`): f[n] is at index 39+n, fcsr at index 71.
+.macro SAVE_FP n
+    fsd f\n, (39+\n)*8(sp)
+.endm
+.macro LOAD_FP n
+    fld f\n, (39+\n)*8(sp)
+.endm
     .section .text.trampoline
     .globl __alltraps
     .globl __restore
@@ -39,6 +47,30 @@ __alltraps:
     # read user stack from sscratch and save it in TrapContext
     csrr t2, sscratch
     sd t2, 2*8(sp)
+    # ---- floating-point state ----
+    # `sstatus.FS` (bits 14:13) must be non-zero before any f instruction is
+    # executed: with FS == Off the CPU raises an illegal-instruction trap.
+    # User tasks are created with FS = Initial, so their FP registers are
+    # always saved here; a trap that arrives before the FPU was enabled
+    # (FS == Off) simply leaves the all-zero FP area untouched.
+    csrr t0, sstatus
+    srli t0, t0, 13
+    andi t0, t0, 0x3
+    beqz t0, 1f
+    # The crate is assembled with the target's default extensions; spell out
+    # `+d` so the FP instructions are accepted regardless of how the
+    # assembler was invoked.
+    .option push
+    .option arch, +d
+    .set n, 0
+    .rept 32
+        SAVE_FP %n
+        .set n, n+1
+    .endr
+    frcsr t0
+    sd t0, 71*8(sp)
+    .option pop
+1:
     # Restore the kernel thread pointer and (critically) the kernel gp /
     # per-CPU base before running Rust trap code. User glibc owns gp.
     ld tp, 37*8(sp)
@@ -79,6 +111,23 @@ __restore:
     ori t0, t0, 0x20
     csrw sstatus, t0
     csrw sepc, t1
+    # ---- restore the floating-point state ----
+    # `sstatus` has just been restored, so FS now reflects the saved value.
+    # t0 is only used as scratch here; x5 is reloaded from the context below.
+    srli t0, t0, 13
+    andi t0, t0, 0x3
+    beqz t0, 2f
+    .option push
+    .option arch, +d
+    .set n, 0
+    .rept 32
+        LOAD_FP %n
+        .set n, n+1
+    .endr
+    ld t0, 71*8(sp)
+    fscsr t0
+    .option pop
+2:
     # restore general purpose registers except x0/sp/tp
     ld x1, 1*8(sp)
     ld x3, 3*8(sp)

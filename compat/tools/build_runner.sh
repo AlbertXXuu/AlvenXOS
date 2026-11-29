@@ -6,7 +6,11 @@ ARCEOS_DIR="$ROOT/arceos"
 APP_DIR="$ROOT/compat/oscomp-runner"
 ARCH="${1:-riscv64}"
 TARGET="${2:-build}"
-FEATURES="alloc,fs,myfs,paging,irq,multitask"
+# `sched-cfs` turns on preemptive scheduling: `axtask/sched-cfs` implies
+# `axtask/preempt`, so `on_timer_tick()` -> `scheduler_timer_tick()` can
+# actually set `preempt_pending` and rotate tasks. Without it the system runs
+# the FIFO cooperative scheduler (no time slice, `sched_yield()` only).
+FEATURES="alloc,fs,myfs,paging,irq,multitask,sched-cfs"
 OUT_CONFIG="$ROOT/.axconfig-${ARCH}.toml"
 
 find_cargo() {

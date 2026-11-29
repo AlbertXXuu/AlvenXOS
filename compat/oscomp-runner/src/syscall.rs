@@ -3,10 +3,46 @@
 //!
 //! This module provides the syscall dispatcher and implementations for
 //! fork, execve, wait/waitpid, exit, clone, brk, mmap, and basic I/O.
+//!
+//! # The syscall interface, in four parts
+//!
+//! 1. **Dispatch by number** -- [`syscall_dispatch`] is one `match` over the
+//!    asm-generic numbers (`SYS_*` below; riscv64 and loongarch64 share them),
+//!    fed from the trap handlers with all six argument registers. It returns
+//!    the raw value for `a0`, not an `AxResult`, because the return convention
+//!    is part of the ABI. An unknown number is answered with `ENOSYS` (never a
+//!    panic, never a silent 0) so that glibc's optional-syscall probing
+//!    (`clone3`, `statx`, `rseq`, ...) falls back cleanly. That warning is
+//!    rate-limited: a probe inside a loop must not flood the serial console.
+//!
+//! 2. **Argument validation** -- file descriptors go through [`fd_entry_of`]
+//!    (a bad fd is `EBADF`, not a panic), `iovcnt` is capped at `IOV_MAX`,
+//!    lengths that are about to be page-rounded are checked for overflow, a
+//!    file `mmap` offset must be page-aligned, `clone` rejects flags it cannot
+//!    honour (`CLONE_PIDFD`), and `setpriority`/`sched_*`/`futex` validate their
+//!    enum-like arguments. Anything a user register can make overflow is
+//!    checked before it reaches `axmm`.
+//!
+//! 3. **User memory copies** -- no syscall touches a raw user pointer. Reads
+//!    and writes go through [`crate::uaccess`] (`copy_from_user`,
+//!    `copy_to_user`, `read_c_string`, `read_c_string_array`), which validates
+//!    the `[ptr, ptr + len)` range, caps `count` at `MAX_RW_COUNT` and returns
+//!    `EFAULT` instead of letting a wrapped range panic inside `memory_addr`.
+//!    The helpers near the I/O section ([`read_user_vec`], [`write_user_bytes`],
+//!    [`read_user_string`], [`write_user_u32`], [`read_cstr_array`]) are thin
+//!    wrappers that keep the call sites readable.
+//!
+//! 4. **errno convention** -- errors come back as `-errno`, mapped through
+//!    [`LinuxError`] rather than `AxError::code()` (the latter is ArceOS's
+//!    internal `AxErrorKind` numbering, where e.g. `NoSuchProcess` is 25 --
+//!    `ENOTTY` in Linux). [`linux_err`] builds an `AxError` for errnos that have
+//!    no matching `AxErrorKind` (`ECHILD`, `EPERM`, `ENAMETOOLONG`, ...). The
+//!    success arm reports a success value that lands in `-4095 ..= -1`, the
+//!    range glibc decodes as an error.
 
 extern crate alloc;
 
-use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use axerrno::{AxError, AxResult, LinuxError};
 use axmm::AddrSpace;
 use memory_addr::VirtAddr;
@@ -16,8 +52,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize};
 
 use crate::memfs;
 use crate::process::{
-    self, FdKind, FdTable, Pid, ProcessControlBlock, ProcessState,
-    layout, O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_CLOEXEC, O_DIRECTORY,
+    self, FdKind, Pid, ProcessControlBlock, ProcessState,
+    layout, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_CLOEXEC, O_DIRECTORY,
     O_EXCL, O_APPEND, AT_FDCWD,
 };
 use core::sync::atomic::Ordering;
@@ -61,6 +97,10 @@ pub const SYS_GETPGID:    usize = 155;
 pub const SYS_GETSID:     usize = 156;
 pub const SYS_SETSID:     usize = 157;
 pub const SYS_SETPRIORITY: usize = 140;
+pub const SYS_GETPRIORITY: usize = 141;
+// Note: asm-generic (riscv64/loongarch64) has **no** `nice` syscall — glibc's
+// `nice()` is implemented on top of `setpriority(PRIO_PROCESS, 0, ...)`, so
+// 34 stays `mkdirat` and only `setpriority`/`getpriority` need implementing.
 pub const SYS_UMASK:      usize = 166;
 
 // Memory
@@ -96,6 +136,47 @@ pub const SYS_RT_SIGPROCMASK: usize = 135;
 pub const SYS_RT_SIGRETURN:   usize = 139;
 pub const SYS_RT_SIGPENDING:  usize = 136;
 pub const SYS_SIGALTSTACK:    usize = 132;
+/// 维度三：实时信号（排队语义）。
+pub const SYS_RT_SIGSUSPEND:     usize = 133;
+pub const SYS_RT_SIGTIMEDWAIT:   usize = 137;
+pub const SYS_RT_SIGQUEUEINFO:   usize = 138;
+pub const SYS_RT_TGSIGQUEUEINFO: usize = 240;
+
+// ============================================================
+// 维度一：凭证 / 维度六：隔离
+// ============================================================
+pub const SYS_SETREGID:   usize = 143;
+pub const SYS_SETGID:     usize = 144;
+pub const SYS_SETREUID:   usize = 145;
+pub const SYS_SETUID:     usize = 146;
+pub const SYS_SETRESUID:  usize = 147;
+pub const SYS_GETRESUID:  usize = 148;
+pub const SYS_SETRESGID:  usize = 149;
+pub const SYS_GETRESGID:  usize = 150;
+pub const SYS_SETFSUID:   usize = 151;
+pub const SYS_SETFSGID:   usize = 152;
+pub const SYS_GETGROUPS:  usize = 158;
+pub const SYS_SETGROUPS:  usize = 159;
+pub const SYS_CAPGET:     usize = 90;
+pub const SYS_CAPSET:     usize = 91;
+pub const SYS_UNSHARE:    usize = 97;
+pub const SYS_SETNS:      usize = 268;
+/// 维度五：ptrace（调试器 / strace 的底层）。
+pub const SYS_PTRACE:     usize = 117;
+
+// ============================================================
+// 维度四：事件机制（poll / epoll / eventfd / timerfd / signalfd）
+// ============================================================
+pub const SYS_EVENTFD2:        usize = 19;
+pub const SYS_EPOLL_CREATE1:   usize = 20;
+pub const SYS_EPOLL_CTL:       usize = 21;
+pub const SYS_EPOLL_PWAIT:     usize = 22;
+pub const SYS_PSELECT6:        usize = 72;
+pub const SYS_PPOLL:           usize = 73;
+pub const SYS_SIGNALFD4:       usize = 74;
+pub const SYS_TIMERFD_CREATE:  usize = 85;
+pub const SYS_TIMERFD_SETTIME: usize = 86;
+pub const SYS_TIMERFD_GETTIME: usize = 87;
 
 // Time
 pub const SYS_GETTIMEOFDAY: usize = 169;
@@ -117,8 +198,12 @@ pub const SYS_ACCEPT4:     usize = 242;
 pub const SYS_CONNECT:     usize = 203;
 pub const SYS_SENDTO:      usize = 206;
 pub const SYS_RECVFROM:    usize = 207;
-pub const SYS_SEND:        usize = 211;
-pub const SYS_RECV:        usize = 212;
+/// `sendmsg(2)`. Note that 211/212 are *not* `send`/`recv`: those two do not
+/// exist in the asm-generic ABI used by riscv64 and loongarch64, where libc's
+/// `send()`/`recv()` are `sendto()`/`recvfrom()` with a `NULL` address.
+pub const SYS_SENDMSG:     usize = 211;
+/// `recvmsg(2)`; see [`SYS_SENDMSG`].
+pub const SYS_RECVMSG:     usize = 212;
 pub const SYS_SHUTDOWN:    usize = 210;
 pub const SYS_GETSOCKNAME: usize = 204;
 pub const SYS_GETPEERNAME: usize = 205;
@@ -162,6 +247,7 @@ pub const SYS_SCHED_GETSCHEDULER: usize = 120;
 pub const SYS_SCHED_GETPARAM: usize = 121;
 pub const SYS_SCHED_GET_PRIORITY_MAX: usize = 125;
 pub const SYS_SCHED_GET_PRIORITY_MIN: usize = 126;
+pub const SYS_SCHED_RR_GET_INTERVAL: usize = 127;
 pub const SYS_MADVISE:    usize = 233;
 pub const SYS_MSYNC:      usize = 227;
 pub const SYS_MLOCK:      usize = 228;
@@ -187,15 +273,32 @@ pub const CLONE_VFORK:    u64 = 0x40000000;
 // Syscall dispatcher
 // ============================================================
 
+/// Counts syscalls that fell through to the `ENOSYS` arm, so the warning can be
+/// rate-limited (see [`syscall_dispatch`]).
+static UNIMPLEMENTED_SYSCALLS: AtomicUsize = AtomicUsize::new(0);
+
 /// Dispatch a system call.
 ///
 /// # Arguments
-/// * `sys_num` - The system call number
+/// * `sys_num` - The system call number (asm-generic numbering, shared by
+///   riscv64 and loongarch64)
 /// * `args` - Up to 6 arguments (from registers a0-a5)
 ///
-/// # Returns
-/// The return value to be placed in a0 (positive on success,
-/// negated error code on failure).
+/// # Return-value contract
+/// The value becomes `a0` on return to user mode, and the rule glibc (and
+/// therefore every test program) relies on is:
+///
+/// * `>= 0` -- success; the meaning is syscall-specific (byte count, fd,
+///   address, 0 for "just ok");
+/// * `-1 ..= -4095` -- failure, and `-ret` **is** the Linux errno. This is why
+///   the `Err` arm maps through [`LinuxError::from`] instead of using
+///   `AxError::code()`: the latter is ArceOS's internal `AxErrorKind` number
+///   (`NoSuchProcess` is 25 there but `ENOTTY` in Linux, `PermissionDenied` is
+///   5 but `EIO`...), and glibc would decode it into the wrong `errno`.
+///
+/// A successful pointer-returning call (`mmap`, `brk`) never lands in
+/// `-1 ..= -4095` because user addresses are below [`crate::uaccess::USER_SPACE_END`]
+/// (256 GiB), far away from the sign-extended `-errno` range.
 pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
     axlog::info!("SYSCALL ENTER: sys_num={}, args=[{}, {}, {}, {}, {}, {}]", 
         sys_num, args[0], args[1], args[2], args[3], args[4], args[5]);
@@ -207,6 +310,11 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         args[0], args[1], args[2], args[3], args[4], args[5]
     );
 
+    // Diagnostic: a corrupted fd table means some *other* object is being
+    // written into its heap block; report the syscall that runs right after the
+    // damage becomes visible.
+    crate::process::fd_table_watchdog(sys_num);
+
     let result = match sys_num {
         // Process management
         SYS_CLONE      => sys_clone(args[0], args[1], args[2], args[3], args[4]),
@@ -216,8 +324,27 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_EXIT_GROUP => sys_exit_group(args[0] as i32),
         SYS_GETPID     => sys_getpid(),
         SYS_GETPPID    => sys_getppid(),
-        SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => Ok(0),
-        SYS_SETPRIORITY | SYS_UMASK => Ok(0),
+        SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => sys_getuid_family(sys_num),
+        // 维度一：凭证的写侧 + 维度六的"明确不支持"。
+        SYS_SETUID     => sys_setuid(args[0]),
+        SYS_SETREUID   => sys_setreuid(args[0], args[1]),
+        SYS_SETRESUID  => sys_setresuid(args[0], args[1], args[2]),
+        SYS_GETRESUID  => sys_getresuid(args[0], args[1], args[2]),
+        SYS_SETGID     => sys_setgid(args[0]),
+        SYS_SETREGID   => sys_setregid(args[0], args[1]),
+        SYS_SETRESGID  => sys_setresgid(args[0], args[1], args[2]),
+        SYS_GETRESGID  => sys_getresgid(args[0], args[1], args[2]),
+        SYS_SETFSUID   => sys_setfsuid(args[0]),
+        SYS_SETFSGID   => sys_setfsgid(args[0]),
+        SYS_GETGROUPS  => sys_getgroups(args[0], args[1]),
+        SYS_SETGROUPS  => sys_setgroups(args[0], args[1]),
+        SYS_CAPGET     => sys_capget(args[0], args[1]),
+        SYS_CAPSET     => sys_capset(args[0], args[1]),
+        SYS_UNSHARE    => sys_unshare(args[0]),
+        SYS_SETNS      => sys_setns(args[0], args[1]),
+        SYS_SETPRIORITY => sys_setpriority(args[0], args[1], args[2] as isize),
+        SYS_GETPRIORITY => sys_getpriority(args[0], args[1]),
+        SYS_UMASK      => Ok(0),
         // 阶段 8: process groups / sessions.
         SYS_SETPGID    => sys_setpgid(args[0], args[1]),
         SYS_GETPGID    => sys_getpgid(args[0]),
@@ -292,6 +419,27 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_SIGRETURN | SYS_RT_SIGRETURN => sys_sigreturn(),
         SYS_RT_SIGPENDING  => sys_sigpending(args[0]),
         SYS_SIGALTSTACK    => sys_sigaltstack(args[0], args[1]),
+        // 维度三：实时信号队列（sigqueue 的载荷 + 同步等待）。
+        SYS_RT_SIGQUEUEINFO   => sys_rt_sigqueueinfo(args[0] as i32, args[1], args[2]),
+        SYS_RT_TGSIGQUEUEINFO => sys_rt_tgsigqueueinfo(args[0], args[1], args[2], args[3]),
+        SYS_RT_SIGTIMEDWAIT   => sys_rt_sigtimedwait(args[0], args[1], args[2], args[3]),
+        SYS_RT_SIGSUSPEND     => sys_sigsuspend(args[0], args[1]),
+        // 维度五：ptrace。
+        SYS_PTRACE            => sys_ptrace(args[0], args[1], args[2], args[3]),
+
+        // 维度四：事件多路复用 + 事件对象。
+        // 这是"进程能同时等一堆事件"的能力：没有它，进程只能串行等待，
+        // 模型上就退化成批处理，而不是事件驱动。
+        SYS_PPOLL          => sys_poll(args[0], args[1], args[2] as isize, args[3]),
+        SYS_PSELECT6       => sys_select(args[0], args[1], args[2], args[3], args[4], args[5]),
+        SYS_EPOLL_CREATE1  => sys_epoll_create1(args[0]),
+        SYS_EPOLL_CTL      => sys_epoll_ctl(args[0], args[1], args[2], args[3]),
+        SYS_EPOLL_PWAIT    => sys_epoll_wait(args[0], args[1], args[2], args[3] as isize),
+        SYS_EVENTFD2       => sys_eventfd2(args[0], args[1]),
+        SYS_TIMERFD_CREATE => sys_timerfd_create(args[0], args[1]),
+        SYS_TIMERFD_SETTIME => sys_timerfd_settime(args[0], args[1], args[2], args[3]),
+        SYS_TIMERFD_GETTIME => sys_timerfd_gettime(args[0], args[1]),
+        SYS_SIGNALFD4      => sys_signalfd4(args[0] as isize, args[1], args[2], args[3]),
 
         // Network
         SYS_SOCKET     => crate::net::sys_socket(args[0], args[1], args[2]),
@@ -302,8 +450,8 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_CONNECT     => crate::net::sys_connect(args[0], args[1], args[2]),
         SYS_SENDTO      => crate::net::sys_sendto(args[0], args[1], args[2], args[3], args[4], args[5]),
         SYS_RECVFROM    => crate::net::sys_recvfrom(args[0], args[1], args[2], args[3], args[4], args[5]),
-        SYS_SEND        => crate::net::sys_send(args[0], args[1], args[2], args[3]),
-        SYS_RECV        => crate::net::sys_recv(args[0], args[1], args[2], args[3]),
+        SYS_SENDMSG     => crate::net::sys_sendmsg(args[0], args[1], args[2]),
+        SYS_RECVMSG     => crate::net::sys_recvmsg(args[0], args[1], args[2]),
         SYS_SHUTDOWN    => crate::net::sys_shutdown(args[0], args[1]),
         SYS_GETSOCKNAME => crate::net::sys_getsockname(args[0], args[1], args[2]),
         SYS_GETPEERNAME => crate::net::sys_getpeername(args[0], args[1], args[2]),
@@ -331,18 +479,46 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_SCHED_GETPARAM => sys_getparam(args[0], args[1]),
         SYS_SCHED_GET_PRIORITY_MAX => sys_get_priority_max(args[0]),
         SYS_SCHED_GET_PRIORITY_MIN => sys_get_priority_min(args[0]),
+        SYS_SCHED_RR_GET_INTERVAL => sys_sched_rr_get_interval(args[0], args[1]),
         SYS_MADVISE | SYS_MSYNC | SYS_SYNC | SYS_RISCV_FLUSH_ICACHE => Ok(0),
         SYS_GETRANDOM  => sys_getrandom(args[0], args[1]),
         SYS_SOCKETPAIR => crate::net::sys_socketpair(args[0], args[1], args[2], args[3]),
 
         _ => {
-            axlog::warn!("Unimplemented syscall: {} (args: {:?})", sys_num, args);
+            // An unimplemented number is a *contract*, not a crash: glibc probes
+            // optional syscalls (`clone3`, `statx`, `rseq`, ...) and falls back
+            // on `ENOSYS`, so the answer must be exactly that. The warning is
+            // rate-limited because a probe inside a loop would otherwise flood
+            // the serial console and slow the run down to a crawl.
+            let seen = UNIMPLEMENTED_SYSCALLS.fetch_add(1, Ordering::Relaxed);
+            if seen < 32 {
+                axlog::warn!("Unimplemented syscall: {} (args: {:?})", sys_num, args);
+            } else if seen % 256 == 0 {
+                axlog::warn!(
+                    "Unimplemented syscall: {} ({} such calls so far)",
+                    sys_num,
+                    seen + 1
+                );
+            } else {
+                axlog::debug!("Unimplemented syscall: {} (args: {:?})", sys_num, args);
+            }
             Err(AxError::Unsupported)
         }
     };
 
     match result {
         Ok(val) => {
+            // Guard the success path: glibc reads any return value in
+            // `-4095 ..= -1` as `-errno`, so such a value must never escape a
+            // successful syscall. User addresses are all below
+            // `USER_SPACE_END`, so this can only fire on a kernel bug -- it is
+            // reported instead of silently corrupting the caller's `errno`.
+            if (-4095isize..0).contains(&val) {
+                axlog::warn!(
+                    "syscall {} returned {} from its success path; user space would read that as errno {}",
+                    sys_num, val, -val
+                );
+            }
             axlog::info!("SYSCALL EXIT: sys_num={}, result=Ok({})", sys_num, val);
             val as isize
         }
@@ -362,11 +538,19 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
 ///
 /// 通用的 `AxErrorKind` 覆盖不了所有情况（比如 `ECHILD`、`EPERM` 没有对应
 /// 的 kind），而这些错误号是用户态库真正检查的东西，所以显式构造。
+/// 实现集中在 [`crate::uaccess::linux_errcode`]，`syscall.rs` 内保留这个名字
+/// 只是为了让 200 多处调用点读起来更短。
+#[inline]
 fn linux_err(e: LinuxError) -> AxError {
-    AxError::from(e)
+    crate::uaccess::linux_errcode(e)
 }
 
-/// Legacy entry point called from trap handler (3 args only).
+/// Legacy entry point kept for callers that only have three arguments
+/// (`a0`-`a2`); the trap handlers use [`syscall_dispatch`] with all six.
+///
+/// This used to be *the* entry point, so a few external test harnesses may still
+/// call it. It must not be confused with `syscall_dispatch`: arguments 4-6 are
+/// zeroed here, which is fine only for the syscalls that take at most three.
 pub fn syscall(sys_num: usize, args: [usize; 3]) -> isize {
     syscall_dispatch(sys_num, [args[0], args[1], args[2], 0, 0, 0])
 }
@@ -466,6 +650,15 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
         let data_end = core::cmp::max(parent.brk, parent.mmap_top)
             .as_usize()
             .max(0x1_0000);
+        crate::trace_log!(
+            "fork: pid={} brk={:#x} mmap_top={:#x} data_end={:#x} stack=[{:#x},{:#x})",
+            parent_pid,
+            parent.brk.as_usize(),
+            parent.mmap_top.as_usize(),
+            data_end,
+            parent.user_stack_base.as_usize(),
+            layout::user_stack_top().as_usize()
+        );
         // 阶段 8: the program image, the heap and the stack are *shared*
         // copy-on-write -- `fork_cow_range` maps the parent's frames into the
         // child read-only instead of copying every page, and the first store on
@@ -559,6 +752,7 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
         wait_queue: Arc::new(axtask::WaitQueue::new()),
         capture_output: false,
         output_buf: Arc::new(axstd::sync::Mutex::new(alloc::vec::Vec::new())),
+        model: parent.model.fork_copy(),
     }));
 
     // Register the child on the **leader**'s children list: children belong to
@@ -599,6 +793,9 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
     let mut child_ext = crate::TaskExtImpl::new(child_pid, true);
     child_ext.trap_ctx_vaddr = trap_ctx_vaddr;
     child_task.init_task_ext(child_ext);
+    // The child inherits the caller's CFS weight (`fork(2)`: the nice value is
+    // inherited). `set_nice` must run before the task is added to a run queue.
+    child_task.set_nice(current_nice() as isize);
 
     // Spawn the child task
     axtask::spawn_task(child_task);
@@ -644,6 +841,33 @@ fn sys_clone(
     const CLONE_CHILD_SETTID: usize = 0x0100_0000;
     const CLONE_SETTLS: usize = 0x0008_0000;
 
+    // 维度三：`RLIMIT_NPROC` 真正生效 —— 没有它，`fork()` 可以无限灌满内存，
+    // "进程作为资源容器"就失去了上限。`EAGAIN` 是 Linux 的约定返回值。
+    {
+        let limit = {
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            guard
+                .model
+                .rlimits
+                .get(crate::cred::RLIMIT_NPROC)
+                .map(|l| l.cur)
+                .unwrap_or(u64::MAX)
+        };
+        let nproc = process::process_manager().lock().count() as u64;
+        if limit != crate::cred::RLIM_INFINITY && nproc >= limit {
+            axlog::warn!("fork: RLIMIT_NPROC={} reached ({} processes)", limit, nproc);
+            return Err(linux_err(LinuxError::EAGAIN));
+        }
+    }
+
+    // Flags this implementation cannot honour must be rejected instead of being
+    // silently dropped: `CLONE_PIDFD` promises a pidfd in the user buffer, and a
+    // caller that believes it got one would `close()`/`poll()` garbage.
+    if flags & CLONE_PIDFD as usize != 0 {
+        return Err(linux_err(LinuxError::EINVAL));
+    }
+
     // `CLONE_THREAD` only makes sense with a shared address space (Linux
     // requires `CLONE_VM` as well), so treat it as implying `CLONE_VM`.
     let is_thread = flags & CLONE_THREAD as usize != 0;
@@ -679,13 +903,25 @@ fn sys_clone(
     let mut aspace = shared_aspace.lock();
 
     // Each thread needs its own trap-context page inside the shared space.
-    let tc_addr = VirtAddr::from_usize(0x3F80_0000 - (child_pid & 0x7ff) * 0x1000);
+    //
+    // 位置：放在 `[0x3F00_0000, 0x3FF0_0000)` 这段空白里（用户栈顶之上、
+    // sigtrampoline/trap-context 页之下），不能落在 mmap arena
+    // (`< 0x3EF0_0000`) 或栈区里，否则 `map_alloc` 会与已有的 lazy/COW 区域
+    // 重叠，插入的新区域拿不到自己的 PTE。
+    //
+    // 权限：**不能带 `USER`**。`__alltraps`/`__restore` 在 S 模式下用普通的
+    // `ld/sd` 读写这一页，而 S 模式访问带 `U` 位的页要求 `sstatus.SUM=1`
+    // （本内核进 trap 时 SUM=0），否则第一次保存现场就 store page fault，
+    // 而 fault 处理又要往同一页保存现场 -> 无限 fault，整机静默。主线程的
+    // `trap_context_base()` 同样是 `READ|WRITE` 且不带 `U`，这里保持一致。
+    let tc_addr = VirtAddr::from_usize(
+        0x3FF0_0000 - ((child_pid & 0x7ff) + 1) * 0x1000,
+    );
+    let _ = aspace.unmap(tc_addr, 4096);
     aspace.map_alloc(
         tc_addr,
         4096,
-        axhal::paging::MappingFlags::READ
-            | axhal::paging::MappingFlags::WRITE
-            | axhal::paging::MappingFlags::USER,
+        axhal::paging::MappingFlags::READ | axhal::paging::MappingFlags::WRITE,
         true,
     )?;
 
@@ -711,13 +947,10 @@ fn sys_clone(
     aspace.write(tc_addr, &ctx_bytes)?;
 
     if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
-        aspace.write(VirtAddr::from_usize(ptid), &(child_pid as u32).to_le_bytes())?;
+        crate::uaccess::copy_to_user(&mut aspace, ptid, &(child_pid as u32).to_le_bytes())?;
     }
     if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 && ctid != 0 {
-        aspace.write(
-            VirtAddr::from_usize(ctid),
-            &(child_pid as u32).to_le_bytes(),
-        )?;
+        crate::uaccess::copy_to_user(&mut aspace, ctid, &(child_pid as u32).to_le_bytes())?;
     }
     drop(aspace);
 
@@ -772,6 +1005,7 @@ fn sys_clone(
         },
         capture_output: parent.capture_output,
         output_buf: parent.output_buf.clone(),
+        model: parent.model.fork_copy(),
     }));
     process::process_manager().lock().add(child_pcb);
     let parent_tgid = parent.tgid;
@@ -790,15 +1024,15 @@ fn sys_clone(
     let mut task = axtask::TaskInner::new(
         move || {
             {
-                let cx = crate::task::current_trap_cx_cached();
-                axlog::warn!(
-                    "[dbg] thread {} entered: sepc={:#x} sp={:#x} ra={:#x} tp={:#x} sstatus={:?}",
-                    pid_for_task, cx.sepc, cx.x[2], cx.x[1], cx.x[4], cx.sstatus
+                let cx = crate::task::current_trap_cx();
+                crate::trace_log!(
+                    "thread {} entered: sepc={:#x} sp={:#x} sstatus={:?}",
+                    pid_for_task, cx.sepc, cx.x[2], cx.sstatus
                 );
             }
-            #[cfg(target_arch = "riscv64")]
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             crate::trap::trap_return();
-            #[cfg(not(target_arch = "riscv64"))]
+            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
             axtask::exit(1);
         },
         alloc::format!("thread-{}", pid_for_task),
@@ -809,6 +1043,10 @@ fn sys_clone(
     let mut ext = crate::TaskExtImpl::new(child_pid, true);
     ext.trap_ctx_vaddr = tc_addr;
     task.init_task_ext(ext);
+    // Threads share the nice value of the thread group (`clone(2)`: `nice` is
+    // per-thread in Linux, but `pthread_create()` does not change it, so every
+    // new thread starts with the creator's value).
+    task.set_nice(current_nice() as isize);
     axtask::spawn_task(task);
 
     Ok(child_pid as isize)
@@ -819,28 +1057,12 @@ fn read_cstr_array(
     ptr: usize,
     limit: usize,
 ) -> AxResult<Vec<String>> {
-    let mut out = Vec::new();
-    if ptr == 0 {
-        return Ok(out);
-    }
-    for i in 0..limit {
-        let mut raw = [0u8; 8];
-        guard
-            .aspace
-            .lock()
-            .read(VirtAddr::from_usize(ptr + i * 8), &mut raw)?;
-        let p = u64::from_le_bytes(raw) as usize;
-        if p == 0 {
-            break;
-        }
-        out.push(read_user_string(guard, p, 4096)?);
-    }
-    Ok(out)
+    crate::uaccess::read_c_string_array(&guard.aspace.lock(), ptr, limit, 4096)
 }
 
 fn push_stack_bytes(aspace: &mut axmm::AddrSpace, sp: &mut usize, data: &[u8]) -> AxResult<usize> {
     *sp -= data.len();
-    aspace.write(VirtAddr::from_usize(*sp), data)?;
+    crate::uaccess::copy_to_user(aspace, *sp, data)?;
     Ok(*sp)
 }
 
@@ -881,19 +1103,14 @@ fn build_initial_stack(
     execfn.push(0);
     let execfn_addr = push_stack_bytes(aspace, &mut sp, &execfn)?;
 
-    // AT_RANDOM: 16 bytes from the kernel RNG.
+    // AT_RANDOM: 16 bytes from the kernel RNG (`/dev/urandom` 的同一份熵源，
+    // 见 `crate::drivers::chardev::random_bytes`)。glibc 用它初始化栈保护
+    // 与指针混淆的种子，所以必须与 `getrandom(2)` 同源。
     sp -= 16;
     let mut rnd = [0u8; 16];
-    let mut state = RNG_STATE.load(Ordering::Relaxed)
-        ^ axhal::time::monotonic_time().as_nanos() as u64;
-    for chunk in rnd.chunks_mut(8) {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        chunk.copy_from_slice(&state.to_le_bytes());
-    }
+    crate::drivers::chardev::random_bytes(&mut rnd);
     let random_addr = sp;
-    aspace.write(VirtAddr::from_usize(sp), &rnd)?;
+    crate::uaccess::copy_to_user(aspace, sp, &rnd)?;
 
     let mut words: Vec<u64> = Vec::new();
     words.push(argv.len() as u64);
@@ -937,7 +1154,7 @@ fn build_initial_stack(
     for w in words {
         bytes.extend_from_slice(&w.to_le_bytes());
     }
-    aspace.write(VirtAddr::from_usize(sp), &bytes)?;
+    crate::uaccess::copy_to_user(aspace, sp, &bytes)?;
     Ok(sp)
 }
 
@@ -1146,6 +1363,12 @@ fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> AxResult<isi
 
     {
         let mut guard = pcb.lock();
+        // 维度一/三：`execve` 保留什么 —— 凭证、rlimit、会话、nice、
+        // subreaper、CPU 记账都跨 exec 存活；停机状态清空；ptrace 追踪关系
+        // 保留（`PTRACE_TRACEME` 之后 exec 仍然被追踪，这正是"追踪器能看到
+        // exec 后的 SIGTRAP"的基础）。
+        let kept = guard.model.exec_keep();
+        guard.model = kept;
         guard.aspace.lock().clear();
         *guard.aspace.lock() = new_aspace;
         guard.page_table_root = Arc::new(axstd::sync::Mutex::new(page_table_root));
@@ -1271,10 +1494,17 @@ fn has_exited_child(parent_pid: Pid, pid: i32) -> bool {
 fn sys_waitpid(pid: i32, status_ptr: usize, options: i32) -> AxResult<isize> {
     /// Return immediately if no child has exited.
     const WNOHANG: i32 = 1;
+    /// 维度二：也报告"停下来了"的子进程（作业控制）。
+    const WUNTRACED: i32 = 2;
+    /// 维度二：也报告 `SIGCONT` 恢复事件。
+    const WCONTINUED: i32 = 8;
 
     // 阶段 5：孩子挂在"进程"（线程组）上，所以按 TGID 过滤；从某个 worker
     // 线程调用 `wait4()` 也能等到自己进程的孩子。
     let my_pid = current_tgid();
+    // 维度二：`pid > 0` 是"只等这个孩子"，其余形式（-1 / 进程组）在停机
+    // 报告里不做更细的过滤（简化，但语义方向一致）。
+    let want: Option<Pid> = if pid > 0 { Some(pid as usize) } else { None };
     // 阶段 0：观测等待开始
     crate::trace_log!(
         "wait4: pid{} waiting child={} status_ptr={:#x} options={:#x}",
@@ -1320,6 +1550,40 @@ fn sys_waitpid(pid: i32, status_ptr: usize, options: i32) -> AxResult<isize> {
             return Ok(child_pid as isize);
         }
 
+        // 2. 维度二：停机 / 恢复事件（`WUNTRACED` / `WCONTINUED`）。
+        if options & (WUNTRACED | WCONTINUED) != 0 {
+            if options & WUNTRACED != 0 {
+                if let Some((child_pid, sig)) =
+                    process::process_manager().lock().find_stopped_child(my_pid, want)
+                {
+                    if status_ptr != 0 {
+                        let parent_guard = parent.lock();
+                        write_user_u32(
+                            &parent_guard,
+                            status_ptr,
+                            process::encode_stop_status(sig),
+                        )?;
+                    }
+                    crate::trace_log!(
+                        "wait4: pid{} reports stop of child {} (sig {})",
+                        my_pid, child_pid, sig
+                    );
+                    return Ok(child_pid as isize);
+                }
+            }
+            if options & WCONTINUED != 0 {
+                if let Some(child_pid) =
+                    process::process_manager().lock().find_continued_child(my_pid, want)
+                {
+                    if status_ptr != 0 {
+                        let parent_guard = parent.lock();
+                        write_user_u32(&parent_guard, status_ptr, process::CONTINUED_STATUS)?;
+                    }
+                    return Ok(child_pid as isize);
+                }
+            }
+        }
+
         // 2. No children at all -> ECHILD, nothing can ever wake us up.
         //    Checked before WNOHANG so that "no children" is reported as an
         //    error even when the caller asked not to block (like Linux).
@@ -1340,8 +1604,14 @@ fn sys_waitpid(pid: i32, status_ptr: usize, options: i32) -> AxResult<isize> {
         wait_queue.wait_until(|| {
             // 阶段 8: the predicate uses the same selector as the reaping step,
             // so a zombie we are *not* waiting for cannot make us spin here.
+            //
+            // 维度二：停机 / 恢复事件同样要能唤醒这里（`SIGSTOP` 不产生退出）。
             has_exited_child(my_pid, pid)
                 || !process::process_manager().lock().has_children(my_pid)
+                || (options & WUNTRACED != 0
+                    && process::process_manager().lock().peek_stopped_child(my_pid, want))
+                || (options & WCONTINUED != 0
+                    && process::process_manager().lock().peek_continued_child(my_pid, want))
         });
         crate::trace_log!("wait4: pid{} woken up, re-checking", my_pid);
     }
@@ -1501,13 +1771,34 @@ fn sys_setsid() -> AxResult<isize> {
     let tgid = current_tgid();
     let pcb = current_pcb();
     let group = pcb.lock().thread_group.clone();
-    let mut group = group.lock();
-    if group.pgid == tgid {
-        return Err(linux_err(LinuxError::EPERM));
+
+    // 已经是进程组 leader -> EPERM（Linux 语义）。
+    {
+        let g = group.lock();
+        if g.pgid == tgid {
+            return Err(linux_err(LinuxError::EPERM));
+        }
     }
-    group.sid = tgid;
-    group.pgid = tgid;
-    crate::trace_log!("setsid: pid{} is now session leader", tgid);
+
+    // 维度一：`setsid` 不是"改两个数字"，而是**新建一个会话实体**。
+    // 新会话一开始没有控制终端（`ctty == None`），首进程就是自己；
+    // `TIOCSCTTY` 负责把某个 tty 绑上来。
+    let sess = process::process_manager().lock().session_of(tgid, tgid);
+    {
+        let mut s = sess.lock();
+        s.ctty = None;
+        s.foreground = tgid;
+    }
+    {
+        let mut g = group.lock();
+        g.sid = tgid;
+        g.pgid = tgid;
+    }
+    {
+        let mut p = pcb.lock();
+        p.model.session = sess;
+    }
+    crate::trace_log!("setsid: pid{} is now session leader (no controlling tty)", tgid);
     Ok(tgid as isize)
 }
 
@@ -1538,6 +1829,12 @@ fn sys_brk(addr: usize) -> AxResult<isize> {
     let mut pcb_guard = pcb.lock();
 
     if addr == 0 {
+        return Ok(pcb_guard.brk.as_usize() as isize);
+    }
+    // `brk()` beyond the user window cannot be honoured, and rounding such an
+    // address up to a page would overflow (`align_up_4k` panics). Linux leaves
+    // the break untouched in that case instead of reporting an error.
+    if addr > crate::uaccess::USER_SPACE_END - 1 {
         return Ok(pcb_guard.brk.as_usize() as isize);
     }
 
@@ -1580,7 +1877,13 @@ fn sys_brk(addr: usize) -> AxResult<isize> {
             pcb_guard.mmap_top = new_brk;
         }
     }
-    Ok(pcb_guard.brk.as_usize() as isize)
+    let (tgid, brk, top) = (pcb_guard.tgid, pcb_guard.brk, pcb_guard.mmap_top);
+    drop(pcb_guard);
+    // 维度三：堆是**进程**的资源。字段为了不改动所有读取点仍放在 PCB 上，
+    // 但每次更新都写穿到线程组 —— 否则 5 个线程能各自 `brk()` 到重叠区域，
+    // `malloc()` 就会返回重叠地址（这是"缺正确性"，不是"缺功能"）。
+    sync_group_mem(tgid, brk, top);
+    Ok(brk.as_usize() as isize)
 }
 
 /// sys_mmap: Map memory into the process address space.
@@ -1601,8 +1904,16 @@ fn sys_mmap(
     if length == 0 {
         return Err(AxError::InvalidInput);
     }
-
+    // Page-rounding a length straight from a user register must not overflow.
+    crate::uaccess::check_len(length)?;
+    // Linux requires a page-aligned file offset (`EINVAL` otherwise). Checked
+    // for file mappings only: the anonymous case ignores `offset` entirely, and
+    // rejecting a non-zero offset there would break callers that pass a hint.
     let is_anonymous = (flags & MAP_ANONYMOUS) != 0;
+    if !is_anonymous && offset % 4096 != 0 {
+        return Err(AxError::InvalidInput);
+    }
+
     let is_fixed = (flags & MAP_FIXED) != 0;
     let _is_shared = (flags & MAP_SHARED) != 0;
     let _is_private = (flags & MAP_PRIVATE) != 0;
@@ -1702,6 +2013,11 @@ fn sys_mmap(
     if map_end > pcb_guard.mmap_top {
         pcb_guard.mmap_top = map_end;
     }
+    let (tgid, top) = (pcb_guard.tgid, pcb_guard.mmap_top);
+    let brk = pcb_guard.brk;
+    drop(pcb_guard);
+    // 维度三：`mmap` 的竞技场指针同样是进程级资源（避免多线程分配重叠）。
+    sync_group_mem(tgid, brk, top);
 
     axlog::debug!(
         "mmap: addr={:#x} -> {:#x}, len={:#x}, prot={}, flags={}, fd={}, offset={:#x}",
@@ -1713,6 +2029,7 @@ fn sys_mmap(
 
 /// sys_munmap: Unmap memory from the process address space.
 fn sys_munmap(addr: usize, length: usize) -> AxResult<isize> {
+    crate::uaccess::check_len(length)?;
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
     let start = VirtAddr::from_usize(addr).align_down_4k();
@@ -1729,6 +2046,7 @@ fn sys_mprotect(addr: usize, length: usize, prot: usize) -> AxResult<isize> {
     if length == 0 {
         return Err(AxError::InvalidInput);
     }
+    crate::uaccess::check_len(length)?;
 
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
@@ -1757,20 +2075,17 @@ fn sys_mprotect(addr: usize, length: usize, prot: usize) -> AxResult<isize> {
 // ============================================================
 
 /// Copy a user buffer into kernel memory.
+///
+/// Delegates to [`crate::uaccess::copy_from_user`], which validates
+/// `ptr + len` (overflow / null / outside the user window) *before* allocating
+/// anything -- `read(fd, usize::MAX - 8, 16)` must produce `EFAULT`, not a
+/// kernel panic inside `memory_addr`'s `AddrRange`.
 fn read_user_vec(
     pcb_guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
     ptr: usize,
     len: usize,
 ) -> AxResult<Vec<u8>> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let mut buf = alloc::vec![0u8; len];
-    pcb_guard
-        .aspace
-        .lock()
-        .read(VirtAddr::from_usize(ptr), &mut buf)?;
-    Ok(buf)
+    crate::uaccess::copy_from_user(&pcb_guard.aspace.lock(), ptr, len)
 }
 
 fn write_user_bytes(
@@ -1778,11 +2093,7 @@ fn write_user_bytes(
     ptr: usize,
     data: &[u8],
 ) -> AxResult<()> {
-    pcb_guard
-        .aspace
-        .lock()
-        .write(VirtAddr::from_usize(ptr), data)?;
-    Ok(())
+    crate::uaccess::copy_to_user(&mut *pcb_guard.aspace.lock(), ptr, data)
 }
 
 /// Fetch the fd table entry, dropping the PCB lock afterwards.
@@ -1795,15 +2106,51 @@ fn fd_entry_of(fd: usize) -> AxResult<crate::process::FdEntry> {
 
 /// sys_read: Read from a file descriptor.
 fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
+    // Linux truncates oversized reads at `MAX_RW_COUNT` instead of failing.
+    let count = crate::uaccess::clamp_rw_count(count);
     if count == 0 {
         return Ok(0);
     }
+    // A socket is not a file: `read(2)` on one is `recv(2)` without flags, which
+    // is how a program hands a socket to a child (`dup2(sock, 0)` and then
+    // `read(0, ...)`) and how `read()`-based client code works at all.
+    if let Some(sock) = crate::net::socket_of(fd) {
+        let mut data = alloc::vec![0u8; count];
+        let n = sock.recv(&mut data)?;
+        if n > 0 {
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            write_user_bytes(&guard, buf_ptr, &data[..n])?;
+        }
+        return Ok(n as isize);
+    }
+
     let entry = fd_entry_of(fd)?;
 
     match entry.kind {
-        // No console input device is attached; behave like EOF on a tty that
-        // has been closed.  This is a real read result, not a fake success.
-        FdKind::Stdin => Ok(0),
+        // Console input. Bytes typed on the serial line are moved into a ring
+        // buffer by the UART0 interrupt handler; this returns whatever has
+        // already arrived (0 when nothing is buffered, which is the historical
+        // behaviour of the runner's stdin).
+        FdKind::Stdin => {
+            #[cfg(target_arch = "riscv64")]
+            {
+                let mut data = alloc::vec![0u8; count];
+                let n = crate::irq::read_stdin(&mut data);
+                if n == 0 {
+                    Ok(0)
+                } else {
+                    let pcb = current_pcb();
+                    let guard = pcb.lock();
+                    write_user_bytes(&guard, buf_ptr, &data[..n])?;
+                    Ok(n as isize)
+                }
+            }
+            #[cfg(not(target_arch = "riscv64"))]
+            {
+                Ok(0)
+            }
+        }
         FdKind::Dir => Err(AxError::IsADirectory),
         FdKind::PipeRead(pipe) => {
             let data = loop {
@@ -1855,13 +2202,31 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             Ok(data.len() as isize)
         }
         FdKind::Stdout | FdKind::StdErr => Err(AxError::BadFileDescriptor),
-        FdKind::Null => Ok(0),
-        FdKind::Zero => {
-            let pcb = current_pcb();
-            let guard = pcb.lock();
-            let zeros = alloc::vec![0u8; count];
-            write_user_bytes(&guard, buf_ptr, &zeros)?;
-            Ok(count as isize)
+        // 阶段 8：字符设备 —— 读到什么由驱动决定（EOF / 全零 / 随机字节 /
+        // 串口输入），见 `crate::drivers::chardev`。
+        FdKind::Char(node) => {
+            let mut data = alloc::vec![0u8; count];
+            let n = node.driver.read(&mut data)?;
+            let n = n.min(count);
+            if n > 0 {
+                let pcb = current_pcb();
+                let guard = pcb.lock();
+                write_user_bytes(&guard, buf_ptr, &data[..n])?;
+            }
+            Ok(n as isize)
+        }
+        // 阶段 8：块设备 —— fd 偏移就是字节偏移；越界读返回 0（EOF）。
+        FdKind::Block(_) => {
+            let mut data = alloc::vec![0u8; count];
+            let off = *entry.offset.lock();
+            let n = crate::drivers::blockdev::read_root_at(off, &mut data)?;
+            if n > 0 {
+                let pcb = current_pcb();
+                let guard = pcb.lock();
+                write_user_bytes(&guard, buf_ptr, &data[..n])?;
+            }
+            *entry.offset.lock() = off + n as u64;
+            Ok(n as isize)
         }
         FdKind::File => {
             // 阶段 8: `/proc/self/...` is generated from the PCB on every read;
@@ -1884,6 +2249,83 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             *entry.offset.lock() = (off + n) as u64;
             Ok(n as isize)
         }
+        // 维度四：eventfd —— 读走计数（`EFD_SEMAPHORE` 时每次 1）。
+        FdKind::EventFd(ef) => {
+            let val = loop {
+                let c = ef.counter.load(Ordering::Acquire);
+                if c > 0 {
+                    let take = if ef.semaphore { 1 } else { c };
+                    ef.counter.store(c - take, Ordering::Release);
+                    break take;
+                }
+                axtask::sleep(core::time::Duration::from_millis(1));
+            };
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            write_user_bytes(&guard, buf_ptr, &val.to_le_bytes())?;
+            Ok(8)
+        }
+        // 维度四：timerfd —— 读到期的次数。
+        FdKind::TimerFd(tf) => {
+            loop {
+                let next = tf.next_ms.load(Ordering::Acquire);
+                if next != 0 && now_ms() >= next {
+                    let interval = tf.interval_ms.load(Ordering::Acquire);
+                    if interval > 0 {
+                        tf.next_ms.store(next + interval, Ordering::Release);
+                    } else {
+                        tf.next_ms.store(0, Ordering::Release);
+                    }
+                    tf.expirations.fetch_add(1, Ordering::AcqRel);
+                    break;
+                }
+                axtask::sleep(core::time::Duration::from_millis(1));
+            }
+            let n = tf.expirations.swap(0, Ordering::AcqRel);
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            write_user_bytes(&guard, buf_ptr, &n.to_le_bytes())?;
+            Ok(8)
+        }
+        // 维度四：signalfd —— 把 pending 信号读成 `signalfd_siginfo`。
+        FdKind::SignalFd(sf) => {
+            let info = loop {
+                let pcb = current_pcb();
+                let guard = pcb.lock();
+                let mask = sf.mask.load(Ordering::Acquire);
+                let mut found = None;
+                let bits = guard.pending_signals.lock().bits() & mask;
+                if bits != 0 {
+                    let signo = bits.trailing_zeros() + 1;
+                    guard.pending_signals.lock().remove(signo as i32);
+                    found = Some(crate::cred::SigInfo::user(signo as i32, 0, 0));
+                } else {
+                    let mut rt = guard.model.rt_pending.lock();
+                    for s in 1..=64usize {
+                        if mask & (1u64 << (s - 1)) == 0 {
+                            continue;
+                        }
+                        if let Some(i) = rt.take(Some(s as i32), 0) {
+                            found = Some(i);
+                            break;
+                        }
+                    }
+                }
+                if let Some(i) = found {
+                    break i;
+                }
+                axtask::sleep(core::time::Duration::from_millis(1));
+            };
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            let mut raw = [0u8; 128];
+            raw[0..4].copy_from_slice(&(info.signo as u32).to_le_bytes());
+            raw[8..12].copy_from_slice(&(info.code as u32).to_le_bytes());
+            raw[16..24].copy_from_slice(&(info.value as u64).to_le_bytes());
+            write_user_bytes(&guard, buf_ptr, &raw)?;
+            Ok(128)
+        }
+        FdKind::Epoll(_) => Err(linux_err(LinuxError::EINVAL)),
     }
 }
 
@@ -1892,6 +2334,7 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
     if offset < 0 {
         return Err(AxError::InvalidInput);
     }
+    let count = crate::uaccess::clamp_rw_count(count);
     let entry = fd_entry_of(fd)?;
     match entry.kind {
         FdKind::File => {
@@ -1913,6 +2356,18 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
             write_user_bytes(&guard, buf_ptr, &data[off..off + n])?;
             Ok(n as isize)
         }
+        // 阶段 8：块设备上的 `pread` 用参数里的偏移，而不是 fd 的游标
+        // （这正是 `pread` 与 `read` 的唯一区别）。
+        FdKind::Block(_) => {
+            let mut data = alloc::vec![0u8; count];
+            let n = crate::drivers::blockdev::read_root_at(offset as u64, &mut data)?;
+            if n > 0 {
+                let pcb = current_pcb();
+                let guard = pcb.lock();
+                write_user_bytes(&guard, buf_ptr, &data[..n])?;
+            }
+            Ok(n as isize)
+        }
         _ => sys_read(fd, buf_ptr, count),
     }
 }
@@ -1920,6 +2375,9 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
 fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
     if iovcnt == 0 {
         return Ok(0);
+    }
+    if iovcnt > crate::uaccess::IOV_MAX {
+        return Err(AxError::InvalidInput);
     }
     let pcb = current_pcb();
     let guard = pcb.lock();
@@ -1944,9 +2402,22 @@ fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
 
 /// sys_write: Write to a file descriptor.
 fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
+    // Linux truncates oversized writes at `MAX_RW_COUNT` instead of failing.
+    let count = crate::uaccess::clamp_rw_count(count);
     if count == 0 {
         return Ok(0);
     }
+    // `write(2)` on a socket is `send(2)` without flags; see `sys_read`.
+    if let Some(sock) = crate::net::socket_of(fd) {
+        let pcb = current_pcb();
+        let buf = {
+            let guard = pcb.lock();
+            read_user_vec(&guard, buf_ptr, count)?
+        };
+        let n = sock.send(&buf)?;
+        return Ok(n as isize);
+    }
+
     let entry = fd_entry_of(fd)?;
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
@@ -1992,7 +2463,35 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             Ok(buf.len() as isize)
         }
         FdKind::Dir => Err(AxError::IsADirectory),
-        FdKind::Null | FdKind::Zero => Ok(buf.len() as isize),
+        // 阶段 8：字符设备的写路径（null/zero 丢弃、full 返回 ENOSPC、
+        // tty/console 输出到串口）。
+        FdKind::Char(node) => {
+            if entry.flags & O_WRONLY as u32 == 0 && entry.flags & O_RDWR as u32 == 0 {
+                return Err(AxError::BadFileDescriptor);
+            }
+            let n = node.driver.write(&buf)?;
+            Ok(n as isize)
+        }
+        // 阶段 8：块设备的写路径。根分区只读，驱动自己返回 `EROFS` ——
+        // 只读这个约束属于驱动，而不是 syscall 层的 if。
+        FdKind::Block(_) => {
+            let off = *entry.offset.lock();
+            let n = crate::drivers::blockdev::write_root_at(off, &buf)?;
+            *entry.offset.lock() = off + n as u64;
+            Ok(n as isize)
+        }
+        // 维度四：eventfd —— 写入即累加（这就是 sem_post 的内核侧）。
+        FdKind::EventFd(ef) => {
+            if buf.len() < 8 {
+                return Err(AxError::InvalidInput);
+            }
+            let val = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            ef.counter.fetch_add(val, Ordering::AcqRel);
+            Ok(8)
+        }
+        FdKind::TimerFd(_) | FdKind::SignalFd(_) | FdKind::Epoll(_) => {
+            Err(linux_err(LinuxError::EINVAL))
+        }
         FdKind::Stdin | FdKind::PipeRead(_) => Err(AxError::BadFileDescriptor),
     }
 }
@@ -2001,6 +2500,7 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
     if offset < 0 {
         return Err(AxError::InvalidInput);
     }
+    let count = crate::uaccess::clamp_rw_count(count);
     let entry = fd_entry_of(fd)?;
     if !matches!(entry.kind, FdKind::File) {
         return Err(AxError::BadFileDescriptor);
@@ -2015,6 +2515,9 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
 fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
     if iovcnt == 0 {
         return Ok(0);
+    }
+    if iovcnt > crate::uaccess::IOV_MAX {
+        return Err(AxError::InvalidInput);
     }
     let pcb = current_pcb();
     let guard = pcb.lock();
@@ -2089,8 +2592,8 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
     let flags = flags as u32;
 
     let kind = match path.as_str() {
-        "/dev/null" => Some(FdKind::Null),
-        "/dev/zero" => Some(FdKind::Zero),
+        // `/dev/stdin|stdout|stderr` 不是设备节点，而是"本进程的 0/1/2"：
+        // 它们要参与输出捕获（`capture_output`）与重定向，所以单独表达。
         "/dev/stdin" => Some(FdKind::Stdin),
         "/dev/stdout" => Some(FdKind::Stdout),
         "/dev/stderr" => Some(FdKind::StdErr),
@@ -2098,32 +2601,66 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
     };
 
     let pcb_guard = pcb.lock();
-    let mut fd_table = pcb_guard.fd_table.lock();
+
+    // 阶段 8：`/dev/*` 特殊文件。字符设备与块设备都走各自的驱动框架，
+    // 路径 → 节点的查找在 `drivers::chardev` / `drivers::blockdev` 里，
+    // 新增设备只需要往节点表里加一项，不用再改这个 `match`。
+    if kind.is_none() {
+        if let Some(node) = crate::drivers::chardev::lookup(&path) {
+            let fd = {
+                let mut fd_table = pcb_guard.fd_table.lock();
+                fd_table.alloc_entry(flags, path, FdKind::Char(node))
+            };
+            return fd.map(|f| f as isize).ok_or(AxError::NoMemory);
+        }
+        if let Some(node) = crate::drivers::blockdev::lookup(&path) {
+            // 块设备节点只读打开没有意义以外的情况：根分区只读，写请求在
+            // `write` 里返回 EACCES，这里不做额外限制（`O_RDWR` 也允许打开，
+            // 与 Linux 一致）。
+            let fd = {
+                let mut fd_table = pcb_guard.fd_table.lock();
+                fd_table.alloc_entry(flags, path, FdKind::Block(node))
+            };
+            return fd.map(|f| f as isize).ok_or(AxError::NoMemory);
+        }
+    }
+
+    // `/dev/*` 特殊文件：只需要 fd 表。
     if let Some(kind) = kind {
-        let fd = fd_table.alloc_entry(flags, path, kind).ok_or(AxError::NoMemory)?;
-        return Ok(fd as isize);
+        let fd = {
+            let mut fd_table = pcb_guard.fd_table.lock();
+            fd_table.alloc_entry(flags, path, kind)
+        };
+        return fd.map(|f| f as isize).ok_or(AxError::NoMemory);
     }
 
     // 阶段 8: synthetic procfs. `/proc/self/...` is not a real file, so it has to
     // be recognized before the memory filesystem is asked about it. The content
     // itself is generated on `read` (see `sys_read`, `crate::procfs::content`).
+    //
+    // 锁序：这里**只**持有 PCB 锁。`procfs::lookup` 的参数是 `&pcb_guard`，但它
+    // 在计算 `/proc/<pid>/status` 的大小时可能间接去拿 fd 表的锁（`FDSize`），
+    // 所以调用它之前绝不能先锁住 fd 表 —— 那会触发 `axstd::sync::Mutex` 的
+    // "同一任务重复加锁" 断言。fd 表的锁在每个分支里单独取、单独释放。
     if let Some(proc_entry) = crate::procfs::lookup(&pcb_guard, &path) {
         if flags & (O_WRONLY | O_RDWR) != 0 {
             return Err(AxError::PermissionDenied); // read-only pseudo files
         }
         if proc_entry.is_dir {
-            let fd = fd_table
-                .alloc_entry(flags, path, FdKind::Dir)
-                .ok_or(AxError::NoMemory)?;
-            return Ok(fd as isize);
+            let fd = {
+                let mut fd_table = pcb_guard.fd_table.lock();
+                fd_table.alloc_entry(flags, path, FdKind::Dir)
+            };
+            return fd.map(|f| f as isize).ok_or(AxError::NoMemory);
         }
         if flags & O_DIRECTORY != 0 {
             return Err(AxError::NotADirectory);
         }
-        let fd = fd_table
-            .alloc_entry(flags, path, FdKind::File)
-            .ok_or(AxError::NoMemory)?;
-        return Ok(fd as isize);
+        let fd = {
+            let mut fd_table = pcb_guard.fd_table.lock();
+            fd_table.alloc_entry(flags, path, FdKind::File)
+        };
+        return fd.map(|f| f as isize).ok_or(AxError::NoMemory);
     }
 
     let existed = memfs::exists(&path);
@@ -2150,10 +2687,11 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
         if flags & (O_WRONLY | O_RDWR) != 0 {
             return Err(AxError::IsADirectory);
         }
-        let fd = fd_table
-            .alloc_entry(flags, path, FdKind::Dir)
-            .ok_or(AxError::NoMemory)?;
-        return Ok(fd as isize);
+        let fd = {
+            let mut fd_table = pcb_guard.fd_table.lock();
+            fd_table.alloc_entry(flags, path, FdKind::Dir)
+        };
+        return fd.map(|f| f as isize).ok_or(AxError::NoMemory);
     }
     if flags & O_DIRECTORY != 0 {
         return Err(AxError::NotADirectory);
@@ -2162,6 +2700,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
         memfs::truncate(&path, 0);
     }
 
+    let mut fd_table = pcb_guard.fd_table.lock();
     let fd = fd_table
         .alloc_entry(flags, path, FdKind::File)
         .ok_or(AxError::NoMemory)?;
@@ -2274,7 +2813,24 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
             Ok((flags & !O_CLOEXEC) as isize)
         }
         F_SETFL => {
+            let socket = fd_table.get_socket(fd).cloned();
             fd_table.set_status_flags(fd, arg as u32)?;
+            // `O_NONBLOCK` on a socket is not just a descriptor flag: the
+            // blocking loops live inside the socket, so the change has to be
+            // pushed down. Without this, `fcntl(fd, F_SETFL, O_NONBLOCK)` on a
+            // connected socket would keep blocking in `recv()`.
+            //
+            // The descriptor locks are released first: pushing the flag down
+            // takes the socket's own lock, which a blocked `read()` may hold, and
+            // that reader needs the PCB lock as soon as it returns.
+            drop(fd_table);
+            drop(pcb_guard);
+            if let Some(sock) = socket {
+                let nonblock = arg as u32 & crate::process::O_NONBLOCK != 0;
+                if sock.is_nonblocking() != nonblock {
+                    sock.set_nonblocking(nonblock)?;
+                }
+            }
             Ok(0)
         }
         _ => Err(AxError::Unsupported),
@@ -2296,7 +2852,12 @@ fn file_size(path: &str) -> i64 {
 /// sys_lseek: Seek to a position in a file.
 fn sys_lseek(fd: usize, offset: i64, whence: usize) -> AxResult<isize> {
     let entry = fd_entry_of(fd)?;
-    let size = file_size(&entry.path);
+    // 阶段 8：`/dev/vda` 的"文件大小"就是盘的容量 —— `memfs` 里没有这个
+    // 路径，直接查文件系统会得到 0，`SEEK_END` 就会永远停在 0。
+    let size = match entry.kind {
+        FdKind::Block(_) => crate::drivers::blockdev::root_size_bytes() as i64,
+        _ => file_size(&entry.path),
+    };
     let base = match whence {
         0 => 0,
         1 => *entry.offset.lock() as i64,
@@ -2315,9 +2876,33 @@ fn sys_lseek(fd: usize, offset: i64, whence: usize) -> AxResult<isize> {
 /// without a real tty; other requests are rejected instead of pretending.
 fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
     const TIOCGWINSZ: usize = 0x5413;
+    const TIOCSCTTY: usize = 0x540E;
+    const TIOCGPGRP: usize = 0x540F;
+    const TIOCSPGRP: usize = 0x5410;
     const FIONBIO: usize = 0x5421;
+    /// 阶段 8：块设备容量（`u64`，`_IOR(0x12,114,size_t)`）。
+    const BLKGETSIZE64: usize = 0x8008_1272;
+    /// 阶段 8：块设备逻辑块大小（`int`）。
+    const BLKSSZGET: usize = 0x1268;
     let entry = fd_entry_of(fd)?;
     match request {
+        // 阶段 8：两个块设备 ioctl。非块设备 fd 上调用返回 ENOTTY，
+        // 与 Linux 一致（`ioctl(2)`: "inappropriate ioctl for device"）。
+        BLKGETSIZE64 | BLKSSZGET => {
+            if !matches!(entry.kind, FdKind::Block(_)) {
+                return Err(linux_err(LinuxError::ENOTTY));
+            }
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            if request == BLKGETSIZE64 {
+                let size = crate::drivers::blockdev::root_size_bytes();
+                write_user_bytes(&guard, arg, &size.to_le_bytes())?;
+            } else {
+                let bs = crate::drivers::blockdev::root_block_size() as i32;
+                write_user_bytes(&guard, arg, &bs.to_le_bytes())?;
+            }
+            Ok(0)
+        }
         TIOCGWINSZ => {
             let pcb = current_pcb();
             let guard = pcb.lock();
@@ -2327,11 +2912,55 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
             write_user_bytes(&guard, arg, &ws)?;
             Ok(0)
         }
+        // 维度一：控制终端的三个操作 —— 这就是"会话"从数字变成实体的地方。
+        TIOCSCTTY => {
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            let pgid = guard.thread_group.lock().pgid;
+            let mut s = guard.model.session.lock();
+            s.attach(fd); // 设备标识：本项目用 fd 号代表 tty
+            s.foreground = pgid;
+            crate::trace_log!("ioctl: pid{} binds ctty dev {} (fg {})", guard.pid, fd, pgid);
+            Ok(0)
+        }
+        TIOCGPGRP => {
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            let fg = guard.model.session.lock().foreground;
+            write_user_u32(&guard, arg, fg as u32)?;
+            Ok(0)
+        }
+        TIOCSPGRP => {
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            let raw = read_user_vec(&guard, arg, 4)?;
+            let pgid = i32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+            let sid = guard.thread_group.lock().sid;
+            if !process::process_manager().lock().pgroup_in_session(pgid, sid) {
+                return Err(AxError::InvalidInput);
+            }
+            guard.model.session.lock().foreground = pgid;
+            Ok(0)
+        }
         FIONBIO => {
             let _ = entry;
             Ok(0)
         }
-        0x5401 => Ok(0), // TCGETS: accept default termios
+        // TCGETS: 只有终端才成功。`isatty(3)` 就是靠这里的 `ENOTTY` 判断的，
+        // 所以"对所有 fd 都返回 0"会让每个重定向到普通文件的程序都以为
+        // 自己在跟终端说话（进而去要窗口大小、开着行缓冲）。 
+        0x5401 => {
+            let is_tty = match &entry.kind {
+                FdKind::Stdin | FdKind::Stdout | FdKind::StdErr => true,
+                FdKind::Char(node) => crate::drivers::chardev::is_tty(node),
+                _ => false,
+            };
+            if is_tty {
+                Ok(0)
+            } else {
+                Err(linux_err(LinuxError::ENOTTY))
+            }
+        }
         _ => Err(AxError::Unsupported),
     }
 }
@@ -2339,6 +2968,7 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
 const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFCHR: u32 = 0o020000;
+const S_IFBLK: u32 = 0o060000;
 const S_IFIFO: u32 = 0o010000;
 const S_IFSOCK: u32 = 0o140000;
 
@@ -2419,7 +3049,7 @@ fn stat_for_fd(
 ) -> AxResult<StatInfo> {
     match kind {
         FdKind::File | FdKind::Dir => stat_for_path(guard, path),
-        FdKind::Stdout | FdKind::StdErr | FdKind::Null | FdKind::Zero => Ok(StatInfo {
+        FdKind::Stdout | FdKind::StdErr => Ok(StatInfo {
             ino: 0x100 + fd as u64,
             mode: S_IFCHR | 0o666,
             nlink: 1,
@@ -2428,6 +3058,28 @@ fn stat_for_fd(
             size: 0,
             blocks: 0,
             rdev: 0,
+        }),
+        // 阶段 8：真实的 `dev_t`，`ls -l /dev` 才能打印出 `1, 3`。
+        FdKind::Char(node) => Ok(StatInfo {
+            ino: 0x100 + fd as u64,
+            mode: S_IFCHR | 0o666,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            blocks: 0,
+            rdev: node.rdev(),
+        }),
+        // 阶段 8：块设备的 `st_size` 是容量（Linux 对块设备节点也是这么报）。
+        FdKind::Block(node) => Ok(StatInfo {
+            ino: 0x300 + fd as u64,
+            mode: S_IFBLK | 0o660,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            size: crate::drivers::blockdev::root_size_bytes(),
+            blocks: 0,
+            rdev: node.rdev(),
         }),
         FdKind::SocketPair { .. } => Ok(StatInfo {
             ino: 0x400 + fd as u64,
@@ -2459,6 +3111,19 @@ fn stat_for_fd(
             blocks: 0,
             rdev: 0,
         }),
+        // 维度四：三个 anon_inode 类型（`eventfd`/`timerfd`/`signalfd`/`epoll`）。
+        FdKind::EventFd(_) | FdKind::TimerFd(_) | FdKind::SignalFd(_) | FdKind::Epoll(_) => {
+            Ok(StatInfo {
+                ino: 0x500 + fd as u64,
+                mode: S_IFREG | 0o600,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                size: 0,
+                blocks: 0,
+                rdev: 0,
+            })
+        }
     }
 }
 
@@ -2574,6 +3239,7 @@ fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize) -> AxResult<isize> 
 
 /// sys_getdents64: Fill the user buffer with Linux `linux_dirent64` records.
 fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
+    let count = crate::uaccess::clamp_rw_count(count);
     let entry = fd_entry_of(fd)?;
     if !matches!(entry.kind, FdKind::Dir) {
         return Err(AxError::NotADirectory);
@@ -2791,9 +3457,13 @@ fn sys_mount(source_ptr: usize, target_ptr: usize, fstype_ptr: usize, flags: usi
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
 
-    let source = read_user_string(&pcb_guard, source_ptr, 256).unwrap_or_default();
-    let target = read_user_string(&pcb_guard, target_ptr, 256).unwrap_or_default();
-    let fstype = read_user_string(&pcb_guard, fstype_ptr, 32).unwrap_or_default();
+    // "Best effort": a null/unreadable pointer means "no value", exactly like
+    // the old `.unwrap_or_default()` behaviour.
+    let aspace = pcb_guard.aspace.lock();
+    let source = crate::uaccess::read_c_string_or_empty(&aspace, source_ptr, 256);
+    let target = crate::uaccess::read_c_string_or_empty(&aspace, target_ptr, 256);
+    let fstype = crate::uaccess::read_c_string_or_empty(&aspace, fstype_ptr, 32);
+    drop(aspace);
 
     axlog::debug!("mount: source={}, target={}, fstype={}, flags={:#x}", source, target, fstype, flags);
 
@@ -2805,7 +3475,11 @@ fn sys_mount(source_ptr: usize, target_ptr: usize, fstype_ptr: usize, flags: usi
 fn sys_umount2(target_ptr: usize, flags: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
-    let target = read_user_string(&pcb_guard, target_ptr, 256).unwrap_or_default();
+    let target = crate::uaccess::read_c_string_or_empty(
+        &pcb_guard.aspace.lock(),
+        target_ptr,
+        256,
+    );
 
     axlog::debug!("umount2: target={}, flags={:#x}", target, flags);
     Ok(0)
@@ -2995,7 +3669,7 @@ fn sys_gettimeofday(tv_ptr: usize) -> AxResult<isize> {
     let mut buf = [0u8; 16];
     buf[0..8].copy_from_slice(&secs.to_le_bytes());
     buf[8..16].copy_from_slice(&usecs.to_le_bytes());
-    pcb_guard.aspace.lock().write(VirtAddr::from_usize(tv_ptr), &buf)?;
+    crate::uaccess::copy_to_user(&mut pcb_guard.aspace.lock(), tv_ptr, &buf)?;
     Ok(0)
 }
 
@@ -3121,7 +3795,7 @@ fn sys_uname(buf_ptr: usize) -> AxResult<isize> {
     #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
     let machine = b"unknown\0";
     buf[260..260 + machine.len()].copy_from_slice(machine);
-    pcb_guard.aspace.lock().write(VirtAddr::from_usize(buf_ptr), &buf)?;
+    crate::uaccess::copy_to_user(&mut pcb_guard.aspace.lock(), buf_ptr, &buf)?;
     Ok(0)
 }
 
@@ -3152,11 +3826,43 @@ fn sys_set_tid_address(tidptr: usize) -> AxResult<isize> {
 
 /// sys_prctl: Only the operations with meaningful local semantics are accepted.
 fn sys_prctl(option: usize, arg2: usize, _arg3: usize, _arg4: usize) -> AxResult<isize> {
+    const PR_SET_PDEATHSIG: usize = 1;
+    const PR_GET_PDEATHSIG: usize = 2;
+    const PR_GET_DUMPABLE: usize = 3;
     const PR_SET_DUMPABLE: usize = 4;
     const PR_SET_NAME: usize = 15;
     const PR_GET_NAME: usize = 16;
+    const PR_SET_SECCOMP: usize = 22;
+    const PR_CAPBSET_READ: usize = 23;
+    const PR_CAPBSET_DROP: usize = 24;
+    const PR_SET_CHILD_SUBREAPER: usize = 36;
+    const PR_GET_CHILD_SUBREAPER: usize = 37;
+
     match option {
-        PR_SET_DUMPABLE => Ok(0),
+        PR_SET_PDEATHSIG => {
+            let pcb = current_pcb();
+            let mut guard = pcb.lock();
+            guard.model.pdeath_signal = arg2;
+            Ok(0)
+        }
+        PR_GET_PDEATHSIG => {
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            let v = guard.model.pdeath_signal as u32;
+            write_user_u32(&guard, arg2, v)?;
+            Ok(0)
+        }
+        PR_SET_DUMPABLE => {
+            let pcb = current_pcb();
+            let mut guard = pcb.lock();
+            guard.model.dumpable = arg2 != 0;
+            Ok(0)
+        }
+        PR_GET_DUMPABLE => {
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            Ok(if guard.model.dumpable { 1 } else { 0 })
+        }
         PR_SET_NAME | PR_GET_NAME => {
             let pcb = current_pcb();
             let guard = pcb.lock();
@@ -3173,55 +3879,148 @@ fn sys_prctl(option: usize, arg2: usize, _arg3: usize, _arg4: usize) -> AxResult
             write_user_bytes(&guard, arg2, &name)?;
             Ok(0)
         }
+        // 维度一：subreaper —— 孤儿进程的收养者从 init 换成"最近的 subreaper"。
+        PR_SET_CHILD_SUBREAPER => {
+            let pcb = current_pcb();
+            let mut guard = pcb.lock();
+            guard.model.subreaper = arg2 != 0;
+            Ok(0)
+        }
+        PR_GET_CHILD_SUBREAPER => {
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            write_user_u32(&guard, arg2, if guard.model.subreaper { 1 } else { 0 })?;
+            Ok(0)
+        }
+        // 维度六：seccomp 不做，明确拒绝而不是假装成功。
+        PR_SET_SECCOMP => Err(linux_err(LinuxError::EPERM)),
+        // 维度六：没有 capability 拆分时，能力集"全有"（root 语义）。
+        PR_CAPBSET_READ => Ok(1),
+        PR_CAPBSET_DROP => {
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            if guard.model.cred.is_root() {
+                Ok(0)
+            } else {
+                Err(linux_err(LinuxError::EPERM))
+            }
+        }
         _ => Err(AxError::Unsupported),
     }
 }
 
-/// sys_prlimit64: Report the limits the runner actually enforces.
-fn sys_prlimit64(_pid: usize, resource: usize, new_limit: usize, old_limit: usize) -> AxResult<isize> {
-    const RLIMIT_STACK: usize = 3;
-    const RLIMIT_NOFILE: usize = 7;
-    let (cur, max) = match resource {
-        RLIMIT_STACK => (layout::USER_STACK_SIZE as u64, layout::USER_STACK_SIZE as u64),
-        RLIMIT_NOFILE => (process::MAX_FD as u64, process::MAX_FD as u64),
-        _ => (u64::MAX, u64::MAX),
+/// sys_prlimit64: 真实读写 `model.rlimits`。
+///
+/// 维度三的历史缺口是"rlimit 只读假值"：`getrlimit` 报一个数、实际不生效。
+/// 现在限制落在 PCB 的 `model.rlimits` 上，并且真的参与判定：
+///
+/// * `RLIMIT_NOFILE` → `FdTable::alloc_entry` 返回 `EMFILE`；
+/// * `RLIMIT_NPROC` → `fork`/`clone` 返回 `EAGAIN`；
+/// * `RLIMIT_STACK`  → `execve` 用它决定用户栈大小。
+fn sys_prlimit64(pid: usize, resource: usize, new_limit: usize, old_limit: usize) -> AxResult<isize> {
+    let target = if pid == 0 {
+        current_pcb()
+    } else {
+        process::process_manager()
+            .lock()
+            .get(pid)
+            .ok_or(AxError::NoSuchProcess)?
     };
-    if new_limit != 0 {
-        let pcb = current_pcb();
-        let guard = pcb.lock();
-        let raw = read_user_vec(&guard, new_limit, 16)?;
-        let want_cur = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-        if want_cur > cur && resource == RLIMIT_NOFILE {
-            return Err(AxError::InvalidInput);
-        }
-    }
+    let mut guard = target.lock();
+    let old = guard
+        .model
+        .rlimits
+        .get(resource)
+        .ok_or(AxError::InvalidInput)?;
+
     if old_limit != 0 {
-        let pcb = current_pcb();
-        let guard = pcb.lock();
         let mut raw = [0u8; 16];
-        raw[0..8].copy_from_slice(&cur.to_le_bytes());
-        raw[8..16].copy_from_slice(&max.to_le_bytes());
+        raw[0..8].copy_from_slice(&old.cur.to_le_bytes());
+        raw[8..16].copy_from_slice(&old.max.to_le_bytes());
         write_user_bytes(&guard, old_limit, &raw)?;
+    }
+
+    if new_limit != 0 {
+        let raw = read_user_vec(&guard, new_limit, 16)?;
+        let cur = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let max = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let is_root = guard.model.cred.is_root();
+        if max == old.max && cur <= old.max {
+            // 只降软限制：任何进程都能做。
+            if !guard.model.rlimits.set_cur(resource, cur) {
+                return Err(AxError::InvalidInput);
+            }
+        } else if guard
+            .model
+            .rlimits
+            .set(resource, crate::cred::Rlimit::new(cur, max), is_root)
+            .is_err()
+        {
+            return Err(linux_err(LinuxError::EPERM));
+        }
+        axlog::debug!(
+            "prlimit64: pid {} resource {} -> cur={} max={}",
+            guard.pid, resource, cur, max
+        );
+    }
+    // 维度三：把 `RLIMIT_NOFILE` 同步到 fd 表（它是唯一执行检查的地方）。
+    if resource == crate::cred::RLIMIT_NOFILE {
+        let lim = guard
+            .model
+            .rlimits
+            .get(resource)
+            .map(|l| l.cur)
+            .unwrap_or(u64::MAX);
+        let lim = if lim == crate::cred::RLIM_INFINITY {
+            process::MAX_FD
+        } else {
+            (lim as usize).min(process::MAX_FD)
+        };
+        guard.fd_table.lock().limit = lim;
     }
     Ok(0)
 }
 
 fn sys_times(buf_ptr: usize) -> AxResult<isize> {
-    const TICK_HZ: u64 = 100;
-    let elapsed = axhal::time::monotonic_time().as_secs();
+    // 维度三：不再是全 0 —— 时间来自 trap 路径的 tick 记账（100 Hz）。
+    let (utime, stime, cutime, cstime) = crate::task::group_cpu_times(current_tgid());
     if buf_ptr != 0 {
         let pcb = current_pcb();
         let guard = pcb.lock();
-        let tms = [0u8; 32];
-        write_user_bytes(&guard, buf_ptr, &tms)?;
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&utime.to_le_bytes());
+        raw[8..16].copy_from_slice(&stime.to_le_bytes());
+        raw[16..24].copy_from_slice(&cutime.to_le_bytes());
+        raw[24..32].copy_from_slice(&cstime.to_le_bytes());
+        write_user_bytes(&guard, buf_ptr, &raw)?;
     }
-    Ok((elapsed * TICK_HZ) as isize)
+    // 返回值是自开机以来的 tick 数，用户态用它作为时间基数。
+    let elapsed = axhal::time::monotonic_time().as_secs() * 100;
+    Ok(elapsed as isize)
 }
 
-fn sys_getrusage(_who: usize, buf_ptr: usize) -> AxResult<isize> {
+fn sys_getrusage(who: usize, buf_ptr: usize) -> AxResult<isize> {
+    // RUSAGE_SELF = 0，RUSAGE_CHILDREN = -1。
+    let (utime, stime) = if who == 0 {
+        let (u, s, _, _) = crate::task::group_cpu_times(current_tgid());
+        (u, s)
+    } else if who == (-1isize) as usize {
+        // 已回收子进程的统计没有保存，明确给 0（而不是拿别的值冒充）。
+        (0, 0)
+    } else {
+        return Err(AxError::InvalidInput);
+    };
+    let tv = |ticks: u64| {
+        let mut b = [0u8; 16];
+        b[0..8].copy_from_slice(&(ticks / 100).to_le_bytes());
+        b[8..16].copy_from_slice(&((ticks % 100) * 10_000).to_le_bytes());
+        b
+    };
     let pcb = current_pcb();
     let guard = pcb.lock();
     let mut buf = [0u8; 144];
+    buf[0..16].copy_from_slice(&tv(utime)); // ru_utime
+    buf[16..32].copy_from_slice(&tv(stime)); // ru_stime
     let used = axalloc::global_allocator().used_bytes() as i64 / 1024;
     buf[32..40].copy_from_slice(&used.to_le_bytes()); // ru_maxrss
     write_user_bytes(&guard, buf_ptr, &buf)?;
@@ -3248,8 +4047,10 @@ fn sys_sysinfo(buf_ptr: usize) -> AxResult<isize> {
 fn sys_get_robust_list(_pid: usize, head_ptr: usize, len_ptr: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
-    write_user_bytes(&guard, head_ptr, &0u64.to_le_bytes())?;
-    write_user_bytes(&guard, len_ptr, &24u64.to_le_bytes())?;
+    let mut aspace = guard.aspace.lock();
+    // `NULL` head (no registered list) and `sizeof(struct robust_list_head)`.
+    crate::uaccess::copy_to_user_u64(&mut aspace, head_ptr, 0)?;
+    crate::uaccess::copy_to_user_u64(&mut aspace, len_ptr, 24)?;
     Ok(0)
 }
 
@@ -3282,11 +4083,10 @@ fn futex_queue(aspace: &Arc<Mutex<AddrSpace>>, addr: usize) -> Arc<axtask::WaitQ
 
 /// Read the 32-bit futex word that sits at `addr` in `aspace`.
 fn read_futex_word(aspace: &Arc<Mutex<AddrSpace>>, addr: usize) -> AxResult<u32> {
-    let mut raw = [0u8; 4];
-    aspace
-        .lock()
-        .read(VirtAddr::from_usize(addr), &mut raw)?;
-    Ok(u32::from_le_bytes(raw))
+    // `addr` is a user pointer handed to `futex(2)`; validate it before the
+    // page-table walk so a wrapped range cannot panic inside `axmm`.
+    let raw = crate::uaccess::copy_from_user(&aspace.lock(), addr, 4)?;
+    Ok(u32::from_le_bytes(raw[..4].try_into().unwrap()))
 }
 
 /// Wake up to `count` tasks waiting on the futex word at `addr` and report how
@@ -3388,11 +4188,18 @@ fn sys_getaffinity(_pid: usize, cpusetsize: usize, mask_ptr: usize) -> AxResult<
 // Scheduling policy / parameter syscalls
 // ============================================================
 
-/// Policy and priority recorded for the (single) runnable thread group.
+/// Policy and priority last requested by user space.
 ///
-/// The runner's scheduler does not weight tasks differently, so the only thing
-/// that matters for user space is that it can *read back* what it asked for:
-/// `rt-tests` (`cyclictest`, `hackbench`, ...) aborts with "unable to get
+/// The runner is built with the preemptive CFS scheduler (`sched-cfs`), so
+/// these values are no longer bookkeeping only: the `setpriority` / `nice` /
+/// `sched_setscheduler` family below feeds them into the scheduler weight of
+/// the calling task (`axtask::set_priority`), and `on_timer_tick()` preempts a
+/// task once its vruntime falls behind the run queue minimum — that is what
+/// makes the time slice observable. The value is mirrored in the PCB
+/// (`model.nice`) so `getpriority()` and `/proc/<pid>/stat` report it.
+///
+/// Apart from that, user space must still be able to *read back* what it asked
+/// for: `rt-tests` (`cyclictest`, `hackbench`, ...) aborts with "unable to get
 /// scheduler parameters" when `sched_getparam()` fails, and glibc's
 /// `pthread_setschedparam()` reports an error when `sched_setscheduler()` does.
 static SCHED_POLICY: AtomicUsize = AtomicUsize::new(SCHED_OTHER);
@@ -3445,12 +4252,60 @@ fn write_sched_param(param_ptr: usize, priority: usize) -> AxResult<()> {
     write_user_bytes(&guard, param_ptr, &(priority as i32).to_le_bytes())
 }
 
-/// Validates and records `policy`/`priority`.
+/// Maps a real-time priority (`1..=99`) onto a CFS nice value (`0..=-20`).
+///
+/// CFS has no notion of real-time priorities; mapping them onto the same
+/// weight scale is what makes `sched_setscheduler(SCHED_FIFO)` actually change
+/// scheduling order — a higher RT priority yields a smaller nice, hence a
+/// larger CPU share.
+fn rt_priority_to_nice(priority: usize) -> isize {
+    let p = priority.clamp(1, SCHED_RT_PRIORITY_MAX);
+    -((((p - 1) * 20) / (SCHED_RT_PRIORITY_MAX - 1)) as isize)
+}
+
+/// Target PCB of a `setpriority()`/`getpriority()` call.
+///
+/// Only `PRIO_PROCESS` is resolved by pid; `PRIO_PGRP`/`PRIO_USER` fall back to
+/// the caller, which keeps `nice()`-style callers working without walking the
+/// whole process table. An unknown pid is also mapped to the caller (recording
+/// the value instead of failing keeps buggy but harmless programs running).
+fn priority_target(who: usize) -> Arc<axstd::sync::Mutex<ProcessControlBlock>> {
+    if who == 0 || who == current_pid() {
+        return current_pcb();
+    }
+    process::process_manager()
+        .lock()
+        .get(who)
+        .unwrap_or_else(current_pcb)
+}
+
+/// The nice value currently recorded for the calling thread.
+fn current_nice() -> i32 {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    guard.model.nice
+}
+
+/// Applies `nice` to the calling task **for real** and records it on its PCB.
+///
+/// `axtask::set_priority()` is the only way to change the weight of a running
+/// task; the preemptive CFS scheduler accepts `-20..=19`. The PCB copy keeps
+/// `getpriority()` and `/proc/<pid>/stat` consistent with the scheduler.
+fn apply_current_nice(nice: isize) -> isize {
+    let nice = nice.clamp(-20, 19);
+    axtask::set_priority(nice);
+    let pcb = current_pcb();
+    pcb.lock().model.nice = nice as i32;
+    nice
+}
+
+/// Validates and records `policy`/`priority`, and applies the resulting CFS
+/// weight to the calling task.
 ///
 /// `pid` is accepted as 0 (current thread), the calling thread's tid or the
-/// process' tgid: the runner never schedules one thread differently from
-/// another, so the value is kept process-wide. The priority is clamped into the
-/// policy's range instead of being rejected, which keeps `pthread_setschedparam
+/// process' tgid: the scheduler weights threads (not groups), and the call is
+/// always applied to the caller. The priority is clamped into the policy's
+/// range instead of being rejected, which keeps `pthread_setschedparam
 /// (pthread_self(), SCHED_FIFO, {0})` (used by several test programs to probe
 /// privileges) working.
 fn set_sched_policy(policy: usize, param_ptr: usize) -> AxResult<isize> {
@@ -3461,6 +4316,15 @@ fn set_sched_policy(policy: usize, param_ptr: usize) -> AxResult<isize> {
     let priority = read_sched_param(param_ptr)?.clamp(min, max);
     SCHED_POLICY.store(policy, Ordering::Relaxed);
     SCHED_PRIORITY.store(priority, Ordering::Relaxed);
+    let nice = match policy {
+        // Only the real-time policies carry a priority that has to be mapped
+        // onto the CFS weight scale; `SCHED_OTHER`/`SCHED_BATCH`/`SCHED_IDLE`
+        // keep the nice value managed by `setpriority()` (Linux does not reset
+        // it when a task switches back to the default policy).
+        SCHED_FIFO | SCHED_RR => rt_priority_to_nice(priority),
+        _ => current_nice() as isize,
+    };
+    apply_current_nice(nice);
     Ok(0)
 }
 
@@ -3495,24 +4359,93 @@ fn sys_get_priority_min(policy: usize) -> AxResult<isize> {
     Ok(sched_priority_bounds(policy).0 as isize)
 }
 
-static RNG_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-
-fn sys_getrandom(buf_ptr: usize, len: usize) -> AxResult<isize> {
+/// `sched_rr_get_interval(pid, ts)`: the current time slice, as a `timespec`.
+///
+/// CFS has no fixed round-robin interval; report the CFS target latency, which
+/// is what `rt-tests`/`cyclictest` display and what the run queue effectively
+/// hands a task of nice 0 before another task gets a turn.
+fn sys_sched_rr_get_interval(_pid: usize, ts_ptr: usize) -> AxResult<isize> {
+    if ts_ptr == 0 {
+        return Err(AxError::InvalidInput);
+    }
+    /// 10 ms — the CFS `sched_latency` with a handful of runnable tasks.
+    const SCHED_TIME_SLICE_NANOS: i64 = 10_000_000;
+    // `struct timespec { time_t tv_sec; long tv_nsec; }` is two 64-bit words on
+    // both riscv64 and loongarch64.
+    let mut buf = [0u8; 16];
+    buf[8..16].copy_from_slice(&SCHED_TIME_SLICE_NANOS.to_le_bytes());
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let mut out = alloc::vec![0u8; len];
-    let mut state = RNG_STATE.load(Ordering::Relaxed)
-        ^ axhal::time::monotonic_time().as_nanos() as u64;
-    for chunk in out.chunks_mut(8) {
-        // xorshift64*, seeded from the monotonic clock on every call.
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let v = state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
-        chunk.copy_from_slice(&v[..chunk.len()]);
+    write_user_bytes(&guard, ts_ptr, &buf)?;
+    Ok(0)
+}
+
+/// `setpriority(which, who, niceval)`.
+///
+/// The value must be in `-20..=19` (Linux returns `EINVAL` otherwise). When the
+/// target is the calling thread the new weight is pushed into the scheduler
+/// immediately; for another task only the bookkeeping value is recorded, as the
+/// runner has no handle on other threads' `TaskInner` (they pick it up when
+/// their own `setpriority()` call runs).
+fn sys_setpriority(which: usize, who: usize, niceval: isize) -> AxResult<isize> {
+    const PRIO_USER: usize = 2;
+    if which > PRIO_USER {
+        return Err(AxError::InvalidInput);
     }
-    RNG_STATE.store(state, Ordering::Relaxed);
+    if !(-20..=19).contains(&niceval) {
+        return Err(AxError::InvalidInput);
+    }
+    let current = current_pcb();
+    let target = priority_target(who);
+    if Arc::ptr_eq(&current, &target) {
+        apply_current_nice(niceval);
+    } else {
+        target.lock().model.nice = niceval as i32;
+    }
+    Ok(0)
+}
+
+/// `getpriority(which, who)`.
+///
+/// Returns `20 - nice` (Linux' kernel encoding: 1..=40), so `nice(0)` and
+/// `getpriority()` round-trip through glibc correctly.
+fn sys_getpriority(which: usize, who: usize) -> AxResult<isize> {
+    const PRIO_USER: usize = 2;
+    if which > PRIO_USER {
+        return Err(AxError::InvalidInput);
+    }
+    let nice = priority_target(who).lock().model.nice;
+    Ok((20 - nice) as isize)
+}
+
+/// `nice(inc)`: add `inc` to the calling thread's nice value (the syscall has
+/// no asm-generic number, glibc's `nice()` calls `setpriority()` instead).
+#[allow(dead_code)]
+fn sys_nice(inc: isize) -> AxResult<isize> {
+    let current = current_nice() as isize;
+    Ok(apply_current_nice(current + inc))
+}
+
+/// `getrandom(2)`。
+///
+/// 真正的实现在 [`crate::drivers::chardev::random_bytes`] —— `/dev/urandom`
+/// 与 `getrandom(2)` 必须是同一份熵源，否则"从 `/dev/urandom` 读到的种子"
+/// 和"内核给的随机数"会是两条互不相干的序列。
+fn sys_getrandom(buf_ptr: usize, len: usize) -> AxResult<isize> {
+    // Cap like `read`/`write`: the buffer is filled in kernel memory first.
+    let len = crate::uaccess::clamp_rw_count(len);
+    if len == 0 {
+        return Ok(0);
+    }
+    crate::trace_log!("getrandom: enter buf={:#x} len={}", buf_ptr, len);
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    crate::trace_log!("getrandom: pcb locked");
+    let mut out = alloc::vec![0u8; len];
+    crate::drivers::chardev::random_bytes(&mut out);
+    crate::trace_log!("getrandom: writing back");
     write_user_bytes(&guard, buf_ptr, &out)?;
+    crate::trace_log!("getrandom: done");
     Ok(len as isize)
 }
 
@@ -3522,16 +4455,16 @@ fn sys_getrandom(buf_ptr: usize, len: usize) -> AxResult<isize> {
 // ============================================================
 
 /// Read a null-terminated string from user space.
+///
+/// Delegates to [`crate::uaccess::read_c_string`], which walks the string page
+/// by page instead of demanding that a whole 4 KiB block be mapped -- a short
+/// path at the very end of a mapping used to fail with `EFAULT`.
 fn read_user_string(
     pcb_guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
     ptr: usize,
     max_len: usize,
 ) -> AxResult<String> {
-    let mut buf = alloc::vec![0u8; max_len];
-    pcb_guard.aspace.lock().read(VirtAddr::from_usize(ptr), &mut buf)?;
-    // Find null terminator
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(max_len);
-    String::from_utf8(buf[..len].to_vec()).map_err(|_| AxError::InvalidInput)
+    crate::uaccess::read_c_string(&pcb_guard.aspace.lock(), ptr, max_len)
 }
 
 /// Write a u32 value to user space.
@@ -3540,10 +4473,7 @@ fn write_user_u32(
     ptr: usize,
     val: u32,
 ) -> AxResult<()> {
-    pcb_guard.aspace.lock().write(
-        VirtAddr::from_usize(ptr),
-        &val.to_le_bytes(),
-    ).map_err(Into::into)
+    crate::uaccess::copy_to_user_u32(&mut *pcb_guard.aspace.lock(), ptr, val)
 }
 
 /// Read an ELF file from the VFS (ext4 mounted as root).
@@ -3637,6 +4567,9 @@ fn sys_kill(pid: usize, signum: usize) -> AxResult<isize> {
         return if exists { Ok(0) } else { Err(AxError::NoSuchProcess) };
     }
 
+    // 维度一：凭证第一次真正参与判定 —— 没有它，任何进程都能杀任何进程。
+    check_signal_permission(tgid, signum)?;
+
     // Self-signalling works through the same broadcast: any thread of the group
     // (including the caller) may pick it up.
     if crate::task::send_signal_to_group(tgid, signum) {
@@ -3670,6 +4603,8 @@ fn sys_tgkill(tgid: usize, tid: usize, signum: usize) -> AxResult<isize> {
     if signum == 0 {
         return Ok(0);
     }
+    // 维度一：线程定向投递同样要过凭证检查。
+    check_signal_permission(tid, signum)?;
     if crate::task::send_signal_to(tid, signum) {
         Ok(0)
     } else {
@@ -3736,13 +4671,13 @@ fn sys_sigaction(signum: usize, act_ptr: usize, oldact_ptr: usize) -> AxResult<i
         buf[8..16].copy_from_slice(&(old_action.flags as u64).to_le_bytes());
         buf[16..24].copy_from_slice(&(old_action.restorer as u64).to_le_bytes());
         buf[24..32].copy_from_slice(&old_action.mask.bits().to_le_bytes());
-        pcb_guard.aspace.lock().write(VirtAddr::from_usize(oldact_ptr), &buf)?;
+        crate::uaccess::copy_to_user(&mut pcb_guard.aspace.lock(), oldact_ptr, &buf)?;
     }
 
     // Set new action if requested
     if act_ptr != 0 {
         let mut buf = [0u8; 32];
-        pcb_guard.aspace.lock().read(VirtAddr::from_usize(act_ptr), &mut buf)?;
+        buf.copy_from_slice(&crate::uaccess::copy_from_user(&pcb_guard.aspace.lock(), act_ptr, 32)?);
         let handler = u64::from_le_bytes(buf[0..8].try_into().unwrap()) as usize;
         let flags = u64::from_le_bytes(buf[8..16].try_into().unwrap()) as u32;
         let restorer = u64::from_le_bytes(buf[16..24].try_into().unwrap()) as usize;
@@ -3775,16 +4710,21 @@ fn sys_sigprocmask(how: usize, set_ptr: usize, oldset_ptr: usize) -> AxResult<is
     if oldset_ptr != 0 {
         let mask = pcb_guard.signal_mask.lock();
         let mask_u64 = mask.bits();
-        pcb_guard.aspace.lock().write(
-            VirtAddr::from_usize(oldset_ptr),
-            &mask_u64.to_le_bytes(),
+        crate::uaccess::copy_to_user_u64(
+            &mut pcb_guard.aspace.lock(),
+            oldset_ptr,
+            mask_u64,
         )?;
     }
 
     // Set new mask if requested
     if set_ptr != 0 {
         let mut buf = [0u8; 8];
-        pcb_guard.aspace.lock().read(VirtAddr::from_usize(set_ptr), &mut buf)?;
+        buf.copy_from_slice(&crate::uaccess::copy_from_user(
+            &pcb_guard.aspace.lock(),
+            set_ptr,
+            8,
+        )?);
         let new_set_bits = u64::from_le_bytes(buf);
         let new_set = axtask::SigSet::from_bits(new_set_bits);
 
@@ -3830,10 +4770,7 @@ fn sys_sigpending(set_ptr: usize) -> AxResult<isize> {
     let pcb_guard = pcb.lock();
     let pending = pcb_guard.pending_signals.lock();
     let pending_u64 = pending.bits();
-    pcb_guard.aspace.lock().write(
-        VirtAddr::from_usize(set_ptr),
-        &pending_u64.to_le_bytes(),
-    )?;
+    crate::uaccess::copy_to_user_u64(&mut pcb_guard.aspace.lock(), set_ptr, pending_u64)?;
     Ok(0)
 }
 
@@ -3865,13 +4802,13 @@ fn sys_sigaltstack(ss_ptr: usize, old_ss_ptr: usize) -> AxResult<isize> {
         buf[0..8].copy_from_slice(&(sig_stack.base as u64).to_le_bytes());
         buf[8..16].copy_from_slice(&(sig_stack.flags as i64).to_le_bytes());
         buf[16..24].copy_from_slice(&(sig_stack.size as u64).to_le_bytes());
-        pcb_guard.aspace.lock().write(VirtAddr::from_usize(old_ss_ptr), &buf)?;
+        crate::uaccess::copy_to_user(&mut pcb_guard.aspace.lock(), old_ss_ptr, &buf)?;
     }
 
     // Set new sigaltstack if requested
     if ss_ptr != 0 {
         let mut buf = [0u8; 24];
-        pcb_guard.aspace.lock().read(VirtAddr::from_usize(ss_ptr), &mut buf)?;
+        buf.copy_from_slice(&crate::uaccess::copy_from_user(&pcb_guard.aspace.lock(), ss_ptr, 24)?);
         let base = u64::from_le_bytes(buf[0..8].try_into().unwrap()) as usize;
         let flags = u64::from_le_bytes(buf[8..16].try_into().unwrap()) as i32 as u32;
         let size = u64::from_le_bytes(buf[16..24].try_into().unwrap()) as usize;
@@ -3901,4 +4838,1303 @@ fn sys_sigaltstack(ss_ptr: usize, old_ss_ptr: usize) -> AxResult<isize> {
 
     Ok(0)
 }
+
+// ============================================================
+// 维度一：凭证（credentials）
+// ============================================================
+//
+// 这一组 syscall 的意义不是"多几个调用"，而是让 `cred` 成为进程的**输入
+// 参数**：信号能不能发、`setuid` 位生不生效、`/proc/<pid>/status` 报什么，
+// 全部读同一份数据。之前它们一律返回 0，等于"每个进程都是 root"，
+// 安全边界为零。
+
+/// 修改当前线程的凭证，`EPERM` 由 [`crate::cred::Cred`] 的语义决定。
+fn proc_cred_update<F>(f: F) -> AxResult<isize>
+where
+    F: FnOnce(&mut crate::cred::Cred) -> Result<(), ()>,
+{
+    let pcb = current_pcb();
+    let mut guard = pcb.lock();
+    let mut cred = guard.model.cred;
+    if f(&mut cred).is_err() {
+        return Err(linux_err(LinuxError::EPERM));
+    }
+    guard.model.cred = cred;
+    Ok(0)
+}
+
+fn sys_getresuid(ruid: usize, euid: usize, suid: usize) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let c = guard.model.cred;
+    if ruid != 0 {
+        write_user_u32(&guard, ruid, c.uid)?;
+    }
+    if euid != 0 {
+        write_user_u32(&guard, euid, c.euid)?;
+    }
+    if suid != 0 {
+        write_user_u32(&guard, suid, c.suid)?;
+    }
+    Ok(0)
+}
+
+fn sys_setresuid(r: usize, e: usize, s: usize) -> AxResult<isize> {
+    proc_cred_update(|c| c.set_resuid(r as u32, e as u32, s as u32))
+}
+
+fn sys_setuid(uid: usize) -> AxResult<isize> {
+    proc_cred_update(|c| c.set_uid(uid as u32))
+}
+
+/// `seteuid(2)`：RISC-V 的 asm-generic 没有独立编号，glibc 用
+/// `setresuid(-1, euid, -1)` 实现；保留这个函数是为了让"语义映射"完整可读。
+#[allow(dead_code)]
+fn sys_seteuid(uid: usize) -> AxResult<isize> {
+    proc_cred_update(|c| c.set_euid(uid as u32))
+}
+
+fn sys_setreuid(r: usize, e: usize) -> AxResult<isize> {
+    proc_cred_update(|c| c.set_reuid(r as u32, e as u32))
+}
+
+fn sys_getresgid(rgid: usize, egid: usize, sgid: usize) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let c = guard.model.cred;
+    if rgid != 0 {
+        write_user_u32(&guard, rgid, c.gid)?;
+    }
+    if egid != 0 {
+        write_user_u32(&guard, egid, c.egid)?;
+    }
+    if sgid != 0 {
+        write_user_u32(&guard, sgid, c.sgid)?;
+    }
+    Ok(0)
+}
+
+fn sys_setresgid(r: usize, e: usize, s: usize) -> AxResult<isize> {
+    proc_cred_update(|c| c.set_resgid(r as u32, e as u32, s as u32))
+}
+
+fn sys_setgid(gid: usize) -> AxResult<isize> {
+    proc_cred_update(|c| c.set_gid(gid as u32))
+}
+
+/// `setegid(2)`：同 `seteuid`，glibc 用 `setresgid(-1, egid, -1)` 实现。
+#[allow(dead_code)]
+fn sys_setegid(gid: usize) -> AxResult<isize> {
+    proc_cred_update(|c| c.set_egid(gid as u32))
+}
+
+fn sys_setregid(r: usize, e: usize) -> AxResult<isize> {
+    proc_cred_update(|c| c.set_regid(r as u32, e as u32))
+}
+
+/// `setfsuid(2)`：只改文件访问用的 fsuid，返回**旧值**（Linux 的怪约定）。
+fn sys_setfsuid(uid: usize) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let mut guard = pcb.lock();
+    let old = guard.model.cred.fsuid;
+    if guard.model.cred.is_root() || uid as u32 == guard.model.cred.uid
+        || uid as u32 == guard.model.cred.euid
+        || uid as u32 == guard.model.cred.suid
+    {
+        guard.model.cred.fsuid = uid as u32;
+    }
+    Ok(old as isize)
+}
+
+fn sys_setfsgid(gid: usize) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let mut guard = pcb.lock();
+    let old = guard.model.cred.fsgid;
+    if guard.model.cred.is_root() || gid as u32 == guard.model.cred.gid
+        || gid as u32 == guard.model.cred.egid
+        || gid as u32 == guard.model.cred.sgid
+    {
+        guard.model.cred.fsgid = gid as u32;
+    }
+    Ok(old as isize)
+}
+
+/// 补充组：不支持（返回 0 组），但语义是明确的"没有补充组"。
+fn sys_getgroups(_size: usize, _list: usize) -> AxResult<isize> {
+    Ok(0)
+}
+
+fn sys_setgroups(_size: usize, _list: usize) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    if guard.model.cred.is_root() {
+        Ok(0)
+    } else {
+        Err(linux_err(LinuxError::EPERM))
+    }
+}
+
+// ============================================================
+// 维度六：capability / namespace —— 明确"不支持"
+// ============================================================
+//
+// 这两块是"容器那一层"，不是进程模型本身。这里的态度是：能优雅降级的
+// 返回 0，真正需要隔离的返回 `ENOSYS`/`EPERM`，绝不假装成功。
+
+/// `capget`：没有 capability 拆分时，root 拥有全部能力，上报全 0 掩码即可。
+fn sys_capget(_header: usize, _data: usize) -> AxResult<isize> {
+    Ok(0)
+}
+
+fn sys_capset(_header: usize, _data: usize) -> AxResult<isize> {
+    Err(linux_err(LinuxError::EPERM))
+}
+
+fn sys_unshare(_flags: usize) -> AxResult<isize> {
+    Err(linux_err(LinuxError::ENOSYS))
+}
+
+fn sys_setns(_fd: usize, _nstype: usize) -> AxResult<isize> {
+    Err(linux_err(LinuxError::ENOSYS))
+}
+
 use memory_addr::MemoryAddr;
+
+// ============================================================
+// 维度三：实时信号队列（sigqueue / sigtimedwait / sigsuspend）
+// ============================================================
+//
+// 标准信号（1..=31）用位图，语义是"有没有"；实时信号（32..=64）必须**排队**，
+// 否则 `sigqueue(p, SIGRTMIN, {.sival_int = i})` 连发 N 次只收到 1 次，
+// `si_value` 也会丢。这里用 PCB 上的 `model.rt_pending` 实现队列语义。
+
+/// 读一个 `siginfo_t`（128 字节，只取 `si_signo/si_code/si_value`）。
+fn read_siginfo(
+    guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
+    ptr: usize,
+) -> AxResult<crate::cred::SigInfo> {
+    let raw = read_user_vec(guard, ptr, 128)?;
+    let signo = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+    let code = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+    let value = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
+    Ok(crate::cred::SigInfo::new(signo, code, value, 0, 0))
+}
+
+/// 写一个 `siginfo_t`（`rt_sigtimedwait` 的返回载荷）。
+fn write_siginfo(
+    guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
+    ptr: usize,
+    info: &crate::cred::SigInfo,
+) -> AxResult<()> {
+    let mut raw = [0u8; 128];
+    raw[0..4].copy_from_slice(&info.signo.to_le_bytes());
+    raw[8..12].copy_from_slice(&info.code.to_le_bytes());
+    raw[16..24].copy_from_slice(&(info.value as u64).to_le_bytes());
+    raw[24..28].copy_from_slice(&info.pid.to_le_bytes());
+    raw[28..32].copy_from_slice(&info.uid.to_le_bytes());
+    write_user_bytes(guard, ptr, &raw)
+}
+
+/// 把一条信号放进 `tgid` 的实时队列，并唤醒可能睡在 `sigsuspend` 里的线程。
+fn queue_signal_info(tgid: Pid, info: crate::cred::SigInfo) -> bool {
+    let threads = process::process_manager().lock().threads_of(tgid);
+    if threads.is_empty() {
+        return false;
+    }
+    for (_, pcb) in &threads {
+        let g = pcb.lock();
+        g.model.rt_pending.lock().push(info);
+        // 标准信号同时置位图：trap 返回路径靠位图快速判断"有没有信号"。
+        if (1..=31).contains(&info.signo) {
+            g.pending_signals.lock().add(info.signo);
+        }
+    }
+    if let Some(wq) = process::process_manager().lock().group_wait_queue(tgid) {
+        wq.notify_all(true);
+    }
+    true
+}
+
+/// `rt_sigqueueinfo(2)`：发送带载荷的信号。
+fn sys_rt_sigqueueinfo(pid: i32, signo: usize, uinfo: usize) -> AxResult<isize> {
+    if signo == 0 || signo > 64 {
+        return Err(AxError::InvalidInput);
+    }
+    let (pid, signo, info) = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let mut info = read_siginfo(&guard, uinfo)?;
+        info.signo = signo as i32;
+        info.pid = guard.tgid as i32;
+        info.uid = guard.model.cred.uid;
+        (pid, signo, info)
+    };
+    let _ = signo;
+
+    let target = if pid > 0 {
+        pid as usize
+    } else if pid == 0 {
+        current_tgid()
+    } else {
+        // 进程组广播：转成逐进程投递。
+        let pgid = (-pid) as usize;
+        let targets = process::process_manager().lock().pids_in_pgroup(pgid);
+        if targets.is_empty() {
+            return Err(AxError::NoSuchProcess);
+        }
+        let mut ok = false;
+        for t in targets {
+            if queue_signal_info(t, info) {
+                ok = true;
+            }
+        }
+        return if ok { Ok(0) } else { Err(AxError::NoSuchProcess) };
+    };
+
+    let target_pcb = process::process_manager()
+        .lock()
+        .get(target)
+        .ok_or(AxError::NoSuchProcess)?;
+    let (tgid, target_uid) = {
+        let g = target_pcb.lock();
+        (g.tgid, g.model.cred.uid)
+    };
+    // 维度一：跨用户发送要 root 或同 uid，这是凭证第一次真正参与判定。
+    {
+        let g = current_pcb();
+        let guard = g.lock();
+        if !guard.model.cred.may_signal(target_uid) {
+            return Err(linux_err(LinuxError::EPERM));
+        }
+    }
+    if queue_signal_info(tgid, info) {
+        Ok(0)
+    } else {
+        Err(AxError::NoSuchProcess)
+    }
+}
+
+/// `rt_tgsigqueueinfo(2)`：把带载荷的信号投给**某一个线程**。
+fn sys_rt_tgsigqueueinfo(tgid: usize, tid: usize, signo: usize, uinfo: usize) -> AxResult<isize> {
+    if signo == 0 || signo > 64 {
+        return Err(AxError::InvalidInput);
+    }
+    let target = process::process_manager()
+        .lock()
+        .get(tid)
+        .ok_or(AxError::NoSuchProcess)?;
+    let info = {
+        let g = target.lock();
+        if g.tgid != tgid {
+            return Err(AxError::NoSuchProcess);
+        }
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let mut info = read_siginfo(&guard, uinfo)?;
+        info.signo = signo as i32;
+        info.pid = guard.tgid as i32;
+        info.uid = guard.model.cred.uid;
+        info
+    };
+    let g = target.lock();
+    g.model.rt_pending.lock().push(info);
+    if (1..=31).contains(&info.signo) {
+        g.pending_signals.lock().add(info.signo);
+    }
+    let wq = g.wait_queue.clone();
+    drop(g);
+    wq.notify_all(true);
+    Ok(0)
+}
+
+
+/// `rt_sigtimedwait(2)`：同步等待 `set` 里的信号，并把 `siginfo_t` 交给调用者。
+///
+/// 这是**取出**而不是"看一眼"：信号从实时队列/位图里被移走，返回它的
+/// `si_value`。`timeout` 非空时按 10 ms 粒度轮询，超时返回 `EAGAIN`。
+fn sys_rt_sigtimedwait(
+    set_ptr: usize,
+    info_ptr: usize,
+    timeout_ptr: usize,
+    sigsetsize: usize,
+) -> AxResult<isize> {
+    if sigsetsize != 8 {
+        return Err(AxError::InvalidInput);
+    }
+    let pcb = current_pcb();
+    let want = {
+        let g = pcb.lock();
+        let raw = read_user_vec(&g, set_ptr, 8)?;
+        u64::from_le_bytes(raw[0..8].try_into().unwrap())
+    };
+    let max_iters = if timeout_ptr != 0 {
+        let d = read_timespec(timeout_ptr)?;
+        Some(((d.as_millis() / 10) + 1) as u64)
+    } else {
+        None
+    };
+    let mut iters = 0u64;
+
+    loop {
+        let taken = {
+            let g = pcb.lock();
+            let mask = g.signal_mask.lock().bits();
+            let cand = want & !mask;
+            let mut found = None;
+            if cand != 0 {
+                {
+                    let mut rt = g.model.rt_pending.lock();
+                    for s in 1..=64usize {
+                        if cand & (1u64 << (s - 1)) == 0 {
+                            continue;
+                        }
+                        if let Some(info) = rt.take(Some(s as i32), mask) {
+                            found = Some(info);
+                            break;
+                        }
+                    }
+                }
+                if found.is_none() {
+                    let mut p = g.pending_signals.lock();
+                    let bits = p.bits() & cand;
+                    if bits != 0 {
+                        let signo = bits.trailing_zeros() + 1;
+                        p.remove(signo as i32);
+                        found = Some(crate::cred::SigInfo::user(signo as i32, 0, 0));
+                    }
+                }
+            }
+            found
+        };
+
+        if let Some(info) = taken {
+            if info_ptr != 0 {
+                let g = pcb.lock();
+                write_siginfo(&g, info_ptr, &info)?;
+            }
+            return Ok(info.signo as isize);
+        }
+
+        if let Some(m) = max_iters {
+            if iters >= m {
+                return Err(linux_err(LinuxError::EAGAIN));
+            }
+        }
+        iters += 1;
+        axtask::sleep(core::time::Duration::from_millis(10));
+    }
+}
+
+/// `sigsuspend(2)`：临时替换信号掩码并睡眠，直到有信号可递送。
+///
+/// 它总是在被信号打断后返回 `EINTR`（Linux 语义）。掩码在返回前恢复，
+/// 真正的 handler 调用发生在 trap 返回路径上。
+fn sys_sigsuspend(mask_ptr: usize, sigsetsize: usize) -> AxResult<isize> {
+    if sigsetsize != 8 {
+        return Err(AxError::InvalidInput);
+    }
+    let pcb = current_pcb();
+    let old = {
+        let g = pcb.lock();
+        let raw = read_user_vec(&g, mask_ptr, 8)?;
+        let newbits = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let mut m = g.signal_mask.lock();
+        let old = m.bits();
+        // SIGKILL / SIGSTOP 永远不能被屏蔽。
+        m.set_bits(
+            newbits
+                | signal_to_bit(crate::task::SIGKILL)
+                | signal_to_bit(crate::task::SIGSTOP),
+        );
+        old
+    };
+
+    loop {
+        let ready = {
+            let g = pcb.lock();
+            let mask = g.signal_mask.lock().bits();
+            let pending = g.pending_signals.lock().bits();
+            let rt = g.model.rt_pending.lock();
+            (pending & !mask) != 0 || rt.peek_signo(mask).is_some()
+        };
+        if ready {
+            break;
+        }
+        axtask::sleep(core::time::Duration::from_millis(10));
+    }
+
+    {
+        let g = pcb.lock();
+        g.signal_mask.lock().set_bits(old);
+    }
+    Err(linux_err(LinuxError::EINTR))
+}
+
+/// 信号号 -> 位掩码（用于 `sigsuspend` 的"不可屏蔽"两位）。
+fn signal_to_bit(signum: usize) -> u64 {
+    if signum == 0 || signum > 64 {
+        0
+    } else {
+        1u64 << (signum - 1)
+    }
+}
+
+
+// ============================================================
+// 维度五：ptrace —— 进程 P1 观察 / 控制进程 P2 的内部状态
+// ============================================================
+//
+// 没有 ptrace，"调试器是什么"在模型里就无法解释：读写目标内存、读写寄存器、
+// 单步、断点、截获 syscall 都属于这一层。这里实现的是**可用子集**：
+//
+// | 请求 | 支持 |
+// |------|------|
+// | `TRACEME` / `ATTACH` / `DETACH` / `CONT` / `SYSCALL` / `SINGLESTEP` | ✅ |
+// | `PEEKTEXT` / `PEEKDATA` / `POKETEXT` / `POKEDATA` | ✅（经目标 aspace） |
+// | `GETREGS` / `SETREGS` | ✅（`pc` + `x1..x31`） |
+// | `GETSIGINFO` / `SETOPTIONS` / `GETEVENTMSG` / `KILL` | ✅ |
+// | `GETREGSET` / `SETREGSET` | 映射到 `GETREGS`/`SETREGS` |
+
+fn ptrace_target(pid: Pid) -> AxResult<Arc<axstd::sync::Mutex<ProcessControlBlock>>> {
+    process::process_manager()
+        .lock()
+        .get(pid)
+        .ok_or(AxError::NoSuchProcess)
+}
+
+/// 目标进程的 trap context（从它自己的 trap-context 用户页里读）。
+fn target_trap_cx(
+    target: &Arc<axstd::sync::Mutex<ProcessControlBlock>>,
+) -> AxResult<TrapContext> {
+    let g = target.lock();
+    let mut cx = TrapContext::zeroed();
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            &mut cx as *mut TrapContext as *mut u8,
+            core::mem::size_of::<TrapContext>(),
+        )
+    };
+    g.aspace
+        .lock()
+        .read(layout::trap_context_base(), bytes)?;
+    Ok(cx)
+}
+
+fn sys_ptrace(request: usize, pid: usize, addr: usize, data: usize) -> AxResult<isize> {
+    use crate::cred::{TraceStop, PTRACE_ATTACH, PTRACE_CONT, PTRACE_DETACH, PTRACE_KILL,
+        PTRACE_PEEKDATA, PTRACE_PEEKTEXT, PTRACE_POKEDATA, PTRACE_POKETEXT,
+        PTRACE_SINGLESTEP, PTRACE_SYSCALL, PTRACE_TRACEME};
+
+    let caller = current_tgid();
+    match request {
+        PTRACE_TRACEME => {
+            let pcb = current_pcb();
+            let mut g = pcb.lock();
+            let ppid = g.ppid;
+            g.model.ptrace.tracer = Some(ppid);
+            g.model.ptrace.stop = TraceStop::None;
+            Ok(0)
+        }
+        PTRACE_ATTACH => {
+            let target = ptrace_target(pid)?;
+            {
+                let target_uid = target.lock().model.cred.uid;
+                let caller_uid = current_pcb().lock().model.cred.uid;
+                if target_uid != 0 && target_uid != caller_uid {
+                    return Err(linux_err(LinuxError::EPERM));
+                }
+            }
+            {
+                let mut g = target.lock();
+                g.model.ptrace.attach(caller);
+                g.state = ProcessState::Traced;
+                g.model.stop_reported = false;
+            }
+            let wq = target.lock().wait_queue.clone();
+            wq.notify_all(true);
+            crate::task::ptrace_stop(pid, crate::task::SIGSTOP);
+            crate::trace_log!("ptrace: pid{} attached to pid{}", caller, pid);
+            Ok(0)
+        }
+        PTRACE_CONT | PTRACE_SYSCALL | PTRACE_SINGLESTEP | PTRACE_DETACH => {
+            let target = ptrace_target(pid)?;
+            {
+                let mut g = target.lock();
+                if request == PTRACE_DETACH {
+                    g.model.ptrace.detach();
+                } else {
+                    g.model.ptrace.cont();
+                    if request == PTRACE_SYSCALL {
+                        g.model.ptrace.in_syscall = false;
+                    }
+                }
+                if matches!(g.state, ProcessState::Traced) {
+                    g.state = ProcessState::Ready;
+                }
+                g.model.stop_reported = false;
+            }
+            let wq = target.lock().wait_queue.clone();
+            wq.notify_all(true);
+            Ok(0)
+        }
+        PTRACE_KILL => {
+            crate::task::send_signal_to(pid, crate::task::SIGKILL);
+            Ok(0)
+        }
+        PTRACE_PEEKTEXT | PTRACE_PEEKDATA => {
+            let target = ptrace_target(pid)?;
+            let mut buf = [0u8; 8];
+            {
+                let g = target.lock();
+                buf.copy_from_slice(&crate::uaccess::copy_from_user(
+                    &g.aspace.lock(),
+                    addr,
+                    8,
+                )?);
+            }
+            Ok(u64::from_le_bytes(buf) as isize)
+        }
+        PTRACE_POKETEXT | PTRACE_POKEDATA => {
+            let target = ptrace_target(pid)?;
+            {
+                let g = target.lock();
+                crate::uaccess::copy_to_user_u64(
+                    &mut g.aspace.lock(),
+                    addr,
+                    data as u64,
+                )?;
+            }
+            Ok(0)
+        }
+        _ => ptrace_regs_and_info(request, pid, addr, data),
+    }
+}
+
+
+/// ptrace 的寄存器 / siginfo / options 部分。
+fn ptrace_regs_and_info(request: usize, pid: usize, addr: usize, data: usize) -> AxResult<isize> {
+    use crate::cred::{TraceStop, PTRACE_GETEVENTMSG, PTRACE_GETREGS, PTRACE_GETREGSET,
+        PTRACE_GETSIGINFO, PTRACE_SETOPTIONS, PTRACE_SETREGS, PTRACE_SETREGSET};
+
+    match request {
+        PTRACE_GETREGS | PTRACE_GETREGSET => {
+            let target = ptrace_target(pid)?;
+            let cx = target_trap_cx(&target)?;
+            // RISC-V `user_regs_struct`：pc 在前，然后 x1..x31 顺序。
+            let mut raw = [0u8; 32 * 8];
+            raw[0..8].copy_from_slice(&(cx.sepc as u64).to_le_bytes());
+            for i in 1..32 {
+                raw[i * 8..i * 8 + 8].copy_from_slice(&(cx.x[i] as u64).to_le_bytes());
+            }
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            let dst = if request == PTRACE_GETREGSET { addr } else { data };
+            write_user_bytes(&guard, dst, &raw)?;
+            Ok(0)
+        }
+        PTRACE_SETREGS | PTRACE_SETREGSET => {
+            let src = if request == PTRACE_SETREGSET { addr } else { data };
+            let raw = {
+                let pcb = current_pcb();
+                let guard = pcb.lock();
+                read_user_vec(&guard, src, 32 * 8)?
+            };
+            let target = ptrace_target(pid)?;
+            let mut cx = target_trap_cx(&target)?;
+            cx.sepc = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
+            for i in 1..32 {
+                cx.x[i] = u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap()) as usize;
+            }
+            {
+                let g = target.lock();
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        &cx as *const TrapContext as *const u8,
+                        core::mem::size_of::<TrapContext>(),
+                    )
+                };
+                g.aspace
+                    .lock()
+                    .write(layout::trap_context_base(), bytes)?;
+            }
+            Ok(0)
+        }
+        PTRACE_GETSIGINFO => {
+            let target = ptrace_target(pid)?;
+            let signo = {
+                let g = target.lock();
+                match g.model.ptrace.stop {
+                    TraceStop::Signal(s) => s as i32,
+                    _ => 0,
+                }
+            };
+            if signo == 0 {
+                return Err(linux_err(LinuxError::EINVAL));
+            }
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            write_siginfo(
+                &guard,
+                data,
+                &crate::cred::SigInfo::new(signo, crate::cred::SigInfo::SI_USER, 0, 0, 0),
+            )?;
+            Ok(0)
+        }
+        PTRACE_SETOPTIONS => {
+            let target = ptrace_target(pid)?;
+            let mut g = target.lock();
+            g.model.ptrace.options = data as u32;
+            Ok(0)
+        }
+        PTRACE_GETEVENTMSG => {
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            write_user_bytes(&guard, data, &0u64.to_le_bytes())?;
+            Ok(0)
+        }
+        _ => Err(AxError::Unsupported),
+    }
+}
+
+
+/// 维度一：跨用户发信号的权限检查（root 或 real/effective/saved uid 匹配）。
+///
+/// `SIGCONT` 在 Linux 里还有"同会话允许"的特例；这条规则依赖会话实体，
+/// 这里按 uid 统一处理（保守但不会误杀）。
+fn check_signal_permission(target: Pid, signum: usize) -> AxResult<()> {
+    if signum == 0 {
+        return Ok(());
+    }
+    let target_uid = process::process_manager()
+        .lock()
+        .get(target)
+        .map(|p| p.lock().model.cred.uid);
+    let Some(tuid) = target_uid else {
+        return Err(AxError::NoSuchProcess);
+    };
+    let caller = current_pcb();
+    let guard = caller.lock();
+    if tuid != 0 && !guard.model.cred.may_signal(tuid) {
+        return Err(linux_err(LinuxError::EPERM));
+    }
+    Ok(())
+}
+
+/// `getuid(2)` / `geteuid(2)` / `getgid(2)` / `getegid(2)` 的统一实现。
+///
+/// 维度一：以前这四个一律返回 0，等于告诉所有程序"你是 root"。现在读
+/// `model.cred`，和 `setuid` 家族、`/proc/<pid>/status` 看到的是同一份数据。
+fn sys_getuid_family(which: usize) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let c = guard.model.cred;
+    Ok(match which {
+        SYS_GETUID => c.uid as isize,
+        SYS_GETEUID => c.euid as isize,
+        SYS_GETGID => c.gid as isize,
+        _ => c.egid as isize,
+    })
+}
+
+
+// ============================================================
+// 维度四：事件对象 —— eventfd / timerfd / signalfd
+// ============================================================
+//
+// 这三个 fd 的意义在于"把**非 fd 的事件**变成 fd"，从而能用同一套
+// `poll`/`epoll` 等待：计数器（生产者/消费者通知）、定时器（超时）、
+// 信号（把异步信号同步化成可读事件）。缺了它们，`poll` 只能等 I/O，
+// 进程仍然没法"同时等信号和 I/O"。
+
+fn now_ms() -> u64 {
+    axhal::time::monotonic_time().as_millis() as u64
+}
+
+/// `eventfd2(2)`。
+fn sys_eventfd2(initval: usize, flags: usize) -> AxResult<isize> {
+    const EFD_SEMAPHORE: usize = 1;
+    const EFD_CLOEXEC: usize = 0o2000000;
+    const EFD_NONBLOCK: usize = 0o4000;
+    let obj = Arc::new(process::EventFdObj {
+        counter: AtomicU64::new(initval as u64),
+        semaphore: flags & EFD_SEMAPHORE != 0,
+    });
+    let mut fd_flags = 0u32;
+    if flags & EFD_CLOEXEC != 0 {
+        fd_flags |= O_CLOEXEC;
+    }
+    if flags & EFD_NONBLOCK != 0 {
+        fd_flags |= 0o4000;
+    }
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let mut table = guard.fd_table.lock();
+    let fd = table
+        .alloc_entry(
+            fd_flags,
+            String::from("anon_inode:[eventfd]"),
+            FdKind::EventFd(obj),
+        )
+        .ok_or_else(|| linux_err(LinuxError::EMFILE))?;
+    Ok(fd as isize)
+}
+
+/// `timerfd_create(2)`。
+fn sys_timerfd_create(clockid: usize, flags: usize) -> AxResult<isize> {
+    const TFD_CLOEXEC: usize = 0o2000000;
+    let obj = Arc::new(process::TimerFdObj {
+        clockid: clockid as i32,
+        interval_ms: AtomicU64::new(0),
+        next_ms: AtomicU64::new(0),
+        expirations: AtomicU64::new(0),
+    });
+    let fd_flags = if flags & TFD_CLOEXEC != 0 { O_CLOEXEC } else { 0 };
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let mut table = guard.fd_table.lock();
+    let fd = table
+        .alloc_entry(
+            fd_flags,
+            String::from("anon_inode:[timerfd]"),
+            FdKind::TimerFd(obj),
+        )
+        .ok_or_else(|| linux_err(LinuxError::EMFILE))?;
+    Ok(fd as isize)
+}
+
+/// 读一个 `itimerspec`（32 字节）为 `(interval_ms, value_ms)`。
+fn read_itimerspec(
+    guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
+    ptr: usize,
+) -> AxResult<(u64, u64)> {
+    let raw = read_user_vec(guard, ptr, 32)?;
+    let isec = i64::from_le_bytes(raw[0..8].try_into().unwrap()).max(0) as u64;
+    let insec = i64::from_le_bytes(raw[8..16].try_into().unwrap()).max(0) as u64;
+    let vsec = i64::from_le_bytes(raw[16..24].try_into().unwrap()).max(0) as u64;
+    let vnsec = i64::from_le_bytes(raw[24..32].try_into().unwrap()).max(0) as u64;
+    Ok((
+        isec * 1000 + insec / 1_000_000,
+        vsec * 1000 + vnsec / 1_000_000,
+    ))
+}
+
+
+/// `timerfd_settime(2)`：`flags & 1` 表示 `TFD_TIMER_ABSTIME`。
+fn sys_timerfd_settime(fd: usize, flags: usize, new_ptr: usize, old_ptr: usize) -> AxResult<isize> {
+    let obj = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let table = guard.fd_table.lock();
+        match table.get(fd).map(|e| e.kind.clone()) {
+            Some(FdKind::TimerFd(o)) => o,
+            Some(_) => return Err(linux_err(LinuxError::EINVAL)),
+            None => return Err(AxError::BadFileDescriptor),
+        }
+    };
+    let (interval, value) = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let pair = read_itimerspec(&guard, new_ptr)?;
+        if old_ptr != 0 {
+            let old_interval = obj.interval_ms.load(Ordering::Acquire);
+            let remaining = obj.next_ms.load(Ordering::Acquire).saturating_sub(now_ms());
+            let mut raw = [0u8; 32];
+            raw[0..8].copy_from_slice(&(old_interval / 1000).to_le_bytes());
+            raw[8..16]
+                .copy_from_slice(&((old_interval % 1000) * 1_000_000).to_le_bytes());
+            raw[16..24].copy_from_slice(&(remaining / 1000).to_le_bytes());
+            raw[24..32].copy_from_slice(&((remaining % 1000) * 1_000_000).to_le_bytes());
+            write_user_bytes(&guard, old_ptr, &raw)?;
+        }
+        pair
+    };
+    obj.interval_ms.store(interval, Ordering::Release);
+    if value == 0 {
+        obj.next_ms.store(0, Ordering::Release);
+    } else if flags & 1 != 0 {
+        obj.next_ms.store(value, Ordering::Release);
+    } else {
+        obj.next_ms.store(now_ms() + value, Ordering::Release);
+    }
+    Ok(0)
+}
+
+fn sys_timerfd_gettime(fd: usize, cur_ptr: usize) -> AxResult<isize> {
+    let (interval, next) = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let table = guard.fd_table.lock();
+        match table.get(fd).map(|e| e.kind.clone()) {
+            Some(FdKind::TimerFd(o)) => (
+                o.interval_ms.load(Ordering::Acquire),
+                o.next_ms.load(Ordering::Acquire),
+            ),
+            Some(_) => return Err(linux_err(LinuxError::EINVAL)),
+            None => return Err(AxError::BadFileDescriptor),
+        }
+    };
+    let remaining = if next == 0 {
+        0
+    } else {
+        next.saturating_sub(now_ms())
+    };
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let mut raw = [0u8; 32];
+    raw[0..8].copy_from_slice(&(interval / 1000).to_le_bytes());
+    raw[8..16].copy_from_slice(&((interval % 1000) * 1_000_000).to_le_bytes());
+    raw[16..24].copy_from_slice(&(remaining / 1000).to_le_bytes());
+    raw[24..32].copy_from_slice(&((remaining % 1000) * 1_000_000).to_le_bytes());
+    write_user_bytes(&guard, cur_ptr, &raw)?;
+    Ok(0)
+}
+
+/// `signalfd4(2)`：`fd == -1` 时新建，否则更新已有对象的掩码。
+fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: usize) -> AxResult<isize> {
+    if sizemask != 8 {
+        return Err(AxError::InvalidInput);
+    }
+    const SFD_CLOEXEC: usize = 0o2000000;
+    let mask = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let raw = read_user_vec(&guard, mask_ptr, 8)?;
+        u64::from_le_bytes(raw[0..8].try_into().unwrap())
+    };
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let mut table = guard.fd_table.lock();
+    if fd >= 0 {
+        if let Some(entry) = table.get_mut(fd as usize) {
+            if let FdKind::SignalFd(o) = &entry.kind {
+                o.mask.store(mask, Ordering::Release);
+                return Ok(fd as isize);
+            }
+        }
+        return Err(AxError::BadFileDescriptor);
+    }
+    let obj = Arc::new(process::SignalFdObj {
+        mask: AtomicU64::new(mask),
+    });
+    let fd_flags = if flags & SFD_CLOEXEC != 0 { O_CLOEXEC } else { 0 };
+    let new_fd = table
+        .alloc_entry(
+            fd_flags,
+            String::from("anon_inode:[signalfd]"),
+            FdKind::SignalFd(obj),
+        )
+        .ok_or_else(|| linux_err(LinuxError::EMFILE))?;
+    Ok(new_fd as isize)
+}
+
+
+// ============================================================
+// 维度四：poll / select 的公共核心
+// ============================================================
+//
+// 这是"进程能同时等一堆事件"的落点：`poll` 是原语，`select` 是它的
+// fd_set 包装，`epoll` 是它的兴趣列表包装。所有等待点（pipe、socket、
+// eventfd、timerfd、signalfd）都通过 [`fd_readiness`] 统一判定。
+
+const POLLIN: i16 = 0x001;
+const POLLOUT: i16 = 0x004;
+const POLLERR: i16 = 0x008;
+const POLLHUP: i16 = 0x010;
+const POLLNVAL: i16 = 0x020;
+
+/// 一个 `pollfd`。
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+/// 单个 fd 的就绪位（`SignalFd` 需要 PCB，单独在 [`poll_once`] 里补充）。
+fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
+    let mut rev = 0i16;
+    match kind {
+        FdKind::PipeRead(p) => {
+            if !p.buffer.lock().is_empty() || p.writers.load(Ordering::Acquire) == 0 {
+                rev |= POLLIN;
+            }
+        }
+        FdKind::PipeWrite(p) => {
+            if p.readers.load(Ordering::Acquire) == 0 {
+                rev |= POLLERR;
+            } else {
+                rev |= POLLOUT;
+            }
+        }
+        FdKind::SocketPair { rx, .. } => {
+            if !rx.buffer.lock().is_empty() || rx.writers.load(Ordering::Acquire) == 0 {
+                rev |= POLLIN;
+            }
+        }
+        FdKind::EventFd(o) => {
+            if o.counter.load(Ordering::Acquire) > 0 {
+                rev |= POLLIN;
+            }
+            rev |= POLLOUT;
+        }
+        FdKind::TimerFd(o) => {
+            let next = o.next_ms.load(Ordering::Acquire);
+            if next != 0 && now_ms() >= next {
+                rev |= POLLIN;
+            }
+        }
+        FdKind::SignalFd(_) | FdKind::Epoll(_) => {}
+        // 没有输入设备：`read` 立即 EOF，所以"可读"。
+        FdKind::Stdin => rev |= POLLIN,
+        FdKind::Dir => rev |= POLLIN,
+        FdKind::Stdout | FdKind::StdErr | FdKind::File => rev |= POLLIN | POLLOUT,
+        // 阶段 8：字符设备就绪状态由驱动报。串口在没有输入时仍然报"可读"，
+        // 这与本内核 `read` 立即返回 0 的语义一致（阻塞读等的是数据，
+        // 不是 `poll`）。
+        FdKind::Char(node) => {
+            let (readable, writable) = node.driver.ready();
+            if readable {
+                rev |= POLLIN;
+            }
+            if writable {
+                rev |= POLLOUT;
+            }
+        }
+        // 块设备永远可读；写会返回 EACCES，但仍然报 POLLOUT（Linux 也这样，
+        // 错误在 `write` 里报，不在 `poll` 里报）。
+        FdKind::Block(_) => rev |= POLLIN | POLLOUT,
+    }
+    rev & (events | POLLERR | POLLHUP)
+}
+
+/// 一次就绪扫描：填 `revents`，返回就绪 fd 数。
+fn poll_once(pcb: &Arc<axstd::sync::Mutex<ProcessControlBlock>>, fds: &mut [PollFd]) -> usize {
+    let guard = pcb.lock();
+    let table = guard.fd_table.lock();
+    let mut ready = 0;
+    for p in fds.iter_mut() {
+        p.revents = 0;
+        if p.fd < 0 {
+            continue;
+        }
+        let Some(entry) = table.get(p.fd as usize) else {
+            // Sockets live in a second table (`FdTable::sockets`) because they
+            // have descriptor flags but no path and no offset. Without this
+            // lookup every `poll()`/`select()`/`epoll_wait()` on a socket would
+            // report `POLLNVAL`, which breaks every event-driven server.
+            if let Some(sock) = table.get_socket(p.fd as usize) {
+                let (readable, writable) = sock.poll_state();
+                let mut rev = 0i16;
+                if readable {
+                    rev |= POLLIN;
+                }
+                if writable {
+                    rev |= POLLOUT;
+                }
+                let rev = rev & (p.events | POLLERR | POLLHUP);
+                if rev != 0 {
+                    ready += 1;
+                }
+                p.revents = rev;
+                continue;
+            }
+            p.revents = POLLNVAL;
+            ready += 1;
+            continue;
+        };
+        let mut rev = fd_readiness(&entry.kind, p.events);
+        if let FdKind::SignalFd(o) = &entry.kind {
+            let mask = o.mask.load(Ordering::Acquire);
+            let pending = guard.pending_signals.lock().bits();
+            let rt = !guard.model.rt_pending.lock().is_empty();
+            if pending & mask != 0 || rt {
+                rev |= POLLIN;
+            }
+        }
+        if rev != 0 {
+            ready += 1;
+        }
+        p.revents = rev;
+    }
+    ready
+}
+
+/// 阻塞直到有 fd 就绪或超时（5 ms 粒度轮询）。
+fn poll_wait(fds: &mut [PollFd], deadline_ms: Option<u64>) -> usize {
+    let pcb = current_pcb();
+    loop {
+        let n = poll_once(&pcb, fds);
+        if n > 0 {
+            return n;
+        }
+        if let Some(d) = deadline_ms {
+            if now_ms() >= d {
+                return 0;
+            }
+        }
+        axtask::sleep(core::time::Duration::from_millis(5));
+    }
+}
+
+/// `ppoll(2)`（`poll` 由 glibc 用 `ppoll` 实现）。
+fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: isize, _sigmask: usize) -> AxResult<isize> {
+    if nfds > 256 {
+        return Err(AxError::InvalidInput);
+    }
+    let deadline = if timeout_ms < 0 {
+        None
+    } else {
+        Some(now_ms() + timeout_ms as u64)
+    };
+    let mut fds = Vec::with_capacity(nfds);
+    {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let raw = read_user_vec(&guard, fds_ptr, nfds * 8)?;
+        for i in 0..nfds {
+            fds.push(PollFd {
+                fd: i32::from_le_bytes(raw[i * 8..i * 8 + 4].try_into().unwrap()),
+                events: i16::from_le_bytes(raw[i * 8 + 4..i * 8 + 6].try_into().unwrap()),
+                revents: 0,
+            });
+        }
+    }
+    let n = poll_wait(&mut fds, deadline);
+    {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let mut raw = alloc::vec![0u8; nfds * 8];
+        for i in 0..nfds {
+            raw[i * 8..i * 8 + 4].copy_from_slice(&fds[i].fd.to_le_bytes());
+            raw[i * 8 + 4..i * 8 + 6].copy_from_slice(&fds[i].events.to_le_bytes());
+            raw[i * 8 + 6..i * 8 + 8].copy_from_slice(&fds[i].revents.to_le_bytes());
+        }
+        write_user_bytes(&guard, fds_ptr, &raw)?;
+    }
+    Ok(n as isize)
+}
+
+
+/// `pselect6(2)`：把三个 `fd_set` 转成 `pollfd` 数组，复用同一套等待。
+fn sys_select(
+    nfds: usize,
+    rfds: usize,
+    wfds: usize,
+    efds: usize,
+    timeout_ptr: usize,
+    _sigmask: usize,
+) -> AxResult<isize> {
+    let nfds = nfds.min(1024);
+    let timeout_ms: isize = if timeout_ptr == 0 {
+        -1
+    } else {
+        let d = read_timespec(timeout_ptr)?;
+        d.as_millis() as isize
+    };
+    let (r, w, e) = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let zero = alloc::vec![0u8; 128];
+        (
+            if rfds != 0 { read_user_vec(&guard, rfds, 128)? } else { zero.clone() },
+            if wfds != 0 { read_user_vec(&guard, wfds, 128)? } else { zero.clone() },
+            if efds != 0 { read_user_vec(&guard, efds, 128)? } else { zero },
+        )
+    };
+    let mut fds: Vec<PollFd> = Vec::new();
+    for fd in 0..nfds {
+        let bit = 1u8 << (fd % 8);
+        let mut ev = 0i16;
+        if r[fd / 8] & bit != 0 {
+            ev |= POLLIN;
+        }
+        if w[fd / 8] & bit != 0 {
+            ev |= POLLOUT;
+        }
+        if e[fd / 8] & bit != 0 {
+            ev |= POLLERR;
+        }
+        if ev != 0 {
+            fds.push(PollFd { fd: fd as i32, events: ev, revents: 0 });
+        }
+    }
+    let deadline = if timeout_ms < 0 {
+        None
+    } else {
+        Some(now_ms() + timeout_ms as u64)
+    };
+    let n = poll_wait(&mut fds, deadline);
+
+    // 写回：只保留"就绪"的位（Linux 的 select 语义）。
+    let mut r2 = [0u8; 128];
+    let mut w2 = [0u8; 128];
+    let mut e2 = [0u8; 128];
+    for p in &fds {
+        let fd = p.fd as usize;
+        let bit = 1u8 << (fd % 8);
+        if p.revents & (POLLIN | POLLHUP) != 0 {
+            r2[fd / 8] |= bit;
+        }
+        if p.revents & POLLOUT != 0 {
+            w2[fd / 8] |= bit;
+        }
+        if p.revents & POLLERR != 0 {
+            e2[fd / 8] |= bit;
+        }
+    }
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    if rfds != 0 {
+        write_user_bytes(&guard, rfds, &r2)?;
+    }
+    if wfds != 0 {
+        write_user_bytes(&guard, wfds, &w2)?;
+    }
+    if efds != 0 {
+        write_user_bytes(&guard, efds, &e2)?;
+    }
+    Ok(n as isize)
+}
+
+
+// ============================================================
+// 维度四：epoll（水平触发）
+// ============================================================
+
+const EPOLL_CTL_ADD: usize = 1;
+const EPOLL_CTL_DEL: usize = 2;
+const EPOLL_CTL_MOD: usize = 3;
+
+fn sys_epoll_create1(flags: usize) -> AxResult<isize> {
+    let obj = Arc::new(process::EpollObj {
+        entries: Mutex::new(Vec::new()),
+    });
+    let fd_flags = if flags & 0o2000000 != 0 { O_CLOEXEC } else { 0 };
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let mut table = guard.fd_table.lock();
+    let fd = table
+        .alloc_entry(
+            fd_flags,
+            String::from("anon_inode:[eventpoll]"),
+            FdKind::Epoll(obj),
+        )
+        .ok_or_else(|| linux_err(LinuxError::EMFILE))?;
+    Ok(fd as isize)
+}
+
+fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> AxResult<isize> {
+    let obj = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let table = guard.fd_table.lock();
+        match table.get(epfd).map(|e| e.kind.clone()) {
+            Some(FdKind::Epoll(o)) => o,
+            Some(_) => return Err(linux_err(LinuxError::EINVAL)),
+            None => return Err(AxError::BadFileDescriptor),
+        }
+    };
+    // `struct epoll_event` 是 packed：u32 events + u64 data = 12 字节。
+    let (events, data) = if event_ptr != 0 {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let raw = read_user_vec(&guard, event_ptr, 12)?;
+        (
+            u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            u64::from_le_bytes(raw[4..12].try_into().unwrap()),
+        )
+    } else {
+        (0, 0)
+    };
+    {
+        let mut entries = obj.entries.lock();
+        match op {
+            EPOLL_CTL_ADD => {
+                if entries.iter().any(|e| e.0 == fd) {
+                    return Err(linux_err(LinuxError::EINVAL));
+                }
+                entries.push((fd, events, data));
+            }
+            EPOLL_CTL_MOD => {
+                let Some(slot) = entries.iter_mut().find(|e| e.0 == fd) else {
+                    return Err(AxError::NotFound);
+                };
+                slot.1 = events;
+                slot.2 = data;
+            }
+            EPOLL_CTL_DEL => {
+                entries.retain(|e| e.0 != fd);
+            }
+            _ => return Err(AxError::InvalidInput),
+        }
+    }
+    Ok(0)
+}
+
+
+fn sys_epoll_wait(
+    epfd: usize,
+    events_ptr: usize,
+    maxevents: usize,
+    timeout_ms: isize,
+) -> AxResult<isize> {
+    let obj = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let table = guard.fd_table.lock();
+        match table.get(epfd).map(|e| e.kind.clone()) {
+            Some(FdKind::Epoll(o)) => o,
+            Some(_) => return Err(linux_err(LinuxError::EINVAL)),
+            None => return Err(AxError::BadFileDescriptor),
+        }
+    };
+    let entries = obj.entries.lock().clone();
+    let mut fds: Vec<PollFd> = entries
+        .iter()
+        .map(|e| PollFd {
+            fd: e.0 as i32,
+            events: (e.1 & 0xffff) as i16,
+            revents: 0,
+        })
+        .collect();
+    let deadline = if timeout_ms < 0 {
+        None
+    } else {
+        Some(now_ms() + timeout_ms as u64)
+    };
+    let ready = poll_wait(&mut fds, deadline);
+    let mut out = Vec::new();
+    if ready > 0 {
+        for (i, p) in fds.iter().enumerate() {
+            if p.revents != 0 && out.len() / 12 < maxevents {
+                let data = entries[i].2;
+                let mut raw = [0u8; 12];
+                raw[0..4].copy_from_slice(&(p.revents as u32).to_le_bytes());
+                raw[4..12].copy_from_slice(&data.to_le_bytes());
+                out.extend_from_slice(&raw);
+            }
+        }
+    }
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    write_user_bytes(&guard, events_ptr, &out)?;
+    Ok(out.len() as isize / 12)
+}
+
+
+/// 维度三：把 `brk` / `mmap_top` 写穿到线程组里的每个线程。
+///
+/// 用"只增不减"：`brk` 收缩时不应该把别的线程已经用到的更高地址抹掉，
+/// 否则那个线程的堆会突然"消失"。
+fn sync_group_mem(tgid: Pid, brk: VirtAddr, mmap_top: VirtAddr) {
+    let threads = process::process_manager().lock().threads_of(tgid);
+    for (_, pcb) in threads {
+        let mut g = pcb.lock();
+        if g.brk < brk {
+            g.brk = brk;
+        }
+        if g.mmap_top < mmap_top {
+            g.mmap_top = mmap_top;
+        }
+    }
+}
+

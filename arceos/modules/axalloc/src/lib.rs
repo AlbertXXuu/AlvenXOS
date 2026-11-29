@@ -36,6 +36,91 @@ cfg_if::cfg_if! {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Diagnostic: page-allocator frame ownership tracking.
+//
+// Every page handed out by the page allocator is recorded in a bitmap, and a
+// page coming back is checked against it. A page that is freed twice (or freed
+// without ever being allocated) would be handed out twice afterwards, so two
+// unrelated objects -- e.g. two process fd tables -- would live in the same
+// memory and silently corrupt each other.
+//
+// The bitmap is a plain static array: it never allocates, so the check still
+// works after the heap has already been corrupted.
+// ---------------------------------------------------------------------------
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+const TRACK_MAX_PAGES: usize = 1 << 18; // 1 GiB / 4 KiB
+const TRACK_WORDS: usize = TRACK_MAX_PAGES / 64;
+
+static TRACK_BASE: AtomicUsize = AtomicUsize::new(0);
+static TRACK_OWNED: SpinNoIrq<[u64; TRACK_WORDS]> = SpinNoIrq::new([0; TRACK_WORDS]);
+
+fn track_range(vaddr: usize, num_pages: usize, owned: bool) {
+    let base = TRACK_BASE.load(Ordering::Relaxed);
+    if base == 0 || vaddr < base {
+        return;
+    }
+    let first = (vaddr - base) / PAGE_SIZE;
+    if first >= TRACK_MAX_PAGES {
+        return;
+    }
+    let mut bits = TRACK_OWNED.lock();
+    for i in 0..num_pages {
+        let idx = first + i;
+        if idx >= TRACK_MAX_PAGES {
+            break;
+        }
+        let (w, b) = (idx / 64, 1u64 << (idx % 64));
+        if owned {
+            if bits[w] & b != 0 {
+                error!("page {:#x} allocated twice", base + idx * PAGE_SIZE);
+            }
+            bits[w] |= b;
+        } else {
+            if bits[w] & b == 0 {
+                error!(
+                    "page {:#x} freed while NOT allocated -- double free",
+                    base + idx * PAGE_SIZE
+                );
+            }
+            bits[w] &= !b;
+        }
+    }
+}
+
+const MAX_POOLS: usize = 128;
+
+static POOL_COUNT: AtomicUsize = AtomicUsize::new(0);
+static POOLS: SpinNoIrq<[(usize, usize); MAX_POOLS]> = SpinNoIrq::new([(0, 0); MAX_POOLS]);
+
+/// Records a region handed to the byte allocator, reporting any overlap with a
+/// region it already owns.
+///
+/// An overlap here is fatal: the same bytes would be handed out to two
+/// unrelated objects, and whichever writes last silently corrupts the other
+/// one.
+fn track_pool(start: usize, size: usize) {
+    let mut pools = POOLS.lock();
+    let n = POOL_COUNT.load(Ordering::Relaxed).min(MAX_POOLS);
+    for i in 0..n {
+        let (s, e) = pools[i];
+        if start < e && s < start + size {
+            error!(
+                "heap pool overlap: new [{:#x}, {:#x}) overlaps [{:#x}, {:#x})",
+                start,
+                start + size,
+                s,
+                e
+            );
+        }
+    }
+    if n < MAX_POOLS {
+        pools[n] = (start, start + size);
+        POOL_COUNT.store(n + 1, Ordering::Relaxed);
+    }
+}
+
 /// The global allocator used by ArceOS.
 ///
 /// It combines a [`ByteAllocator`] and a [`PageAllocator`] into a simple
@@ -83,10 +168,12 @@ impl GlobalAllocator {
         assert!(size > MIN_HEAP_SIZE);
         let init_heap_size = MIN_HEAP_SIZE;
         self.palloc.lock().init(start_vaddr, size);
+        TRACK_BASE.store(start_vaddr, Ordering::Relaxed);
         let heap_ptr = self
             .alloc_pages(init_heap_size / PAGE_SIZE, PAGE_SIZE)
             .unwrap();
         self.balloc.lock().init(heap_ptr, init_heap_size);
+        track_pool(heap_ptr, init_heap_size);
     }
 
     /// Add the given region to the allocator.
@@ -121,6 +208,7 @@ impl GlobalAllocator {
                     heap_ptr + expand_size
                 );
                 balloc.add_memory(heap_ptr, expand_size)?;
+                track_pool(heap_ptr, expand_size);
             }
         }
     }
@@ -143,7 +231,9 @@ impl GlobalAllocator {
     /// `align_pow2` must be a power of 2, and the returned region bound will be
     /// aligned to it.
     pub fn alloc_pages(&self, num_pages: usize, align_pow2: usize) -> AllocResult<usize> {
-        self.palloc.lock().alloc_pages(num_pages, align_pow2)
+        let vaddr = self.palloc.lock().alloc_pages(num_pages, align_pow2)?;
+        track_range(vaddr, num_pages, true);
+        Ok(vaddr)
     }
 
     /// Allocates contiguous pages starting from the given address.
@@ -159,9 +249,12 @@ impl GlobalAllocator {
         num_pages: usize,
         align_pow2: usize,
     ) -> AllocResult<usize> {
-        self.palloc
+        let vaddr = self
+            .palloc
             .lock()
-            .alloc_pages_at(start, num_pages, align_pow2)
+            .alloc_pages_at(start, num_pages, align_pow2)?;
+        track_range(vaddr, num_pages, true);
+        Ok(vaddr)
     }
 
     /// Gives back the allocated pages starts from `pos` to the page allocator.
@@ -172,6 +265,7 @@ impl GlobalAllocator {
     ///
     /// [`alloc_pages`]: GlobalAllocator::alloc_pages
     pub fn dealloc_pages(&self, pos: usize, num_pages: usize) {
+        track_range(pos, num_pages, false);
         self.palloc.lock().dealloc_pages(pos, num_pages)
     }
 

@@ -39,6 +39,36 @@ impl TcpStream {
         api::ax_tcp_peer_addr(&self.0)
     }
 
+    /// Moves this TCP stream into or out of non-blocking mode.
+    ///
+    /// In non-blocking mode `read()`/`write()` return
+    /// a `WouldBlock` error instead of waiting for data or for buffer space.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        api::ax_tcp_set_nonblocking(&self.0, nonblocking)
+    }
+
+    /// Returns `(readable, writable)` without touching the network.
+    ///
+    /// `readable` is true when a `read()` can return data right away (or has hit
+    /// EOF), `writable` when a `write()` can accept at least one byte. This is
+    /// the information a `poll(2)`-style wait needs, and it must not block.
+    pub fn poll_state(&self) -> io::Result<(bool, bool)> {
+        api::ax_tcp_poll(&self.0).map(|s| (s.readable, s.writable))
+    }
+
+    /// Sets the `TCP_NODELAY` option: `true` disables Nagle's algorithm, so
+    /// every `write()` is put on the wire immediately instead of being held back
+    /// to fill a segment.
+    pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        api::ax_tcp_set_nodelay(&self.0, nodelay)
+    }
+
+    /// Returns whether `TCP_NODELAY` is set, i.e. whether Nagle's algorithm is
+    /// disabled.
+    pub fn nodelay(&self) -> io::Result<bool> {
+        api::ax_tcp_nodelay(&self.0)
+    }
+
     /// Shuts down the connection.
     pub fn shutdown(&self) -> io::Result<()> {
         api::ax_tcp_shutdown(&self.0)
@@ -92,6 +122,23 @@ impl TcpListener {
     /// Returns the local socket address of this listener.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         api::ax_tcp_socket_addr(&self.0)
+    }
+
+    /// Moves this listener into or out of non-blocking mode.
+    ///
+    /// In non-blocking mode `accept()` returns
+    /// a `WouldBlock` error when nobody is waiting to be accepted instead of
+    /// sleeping until a connection arrives.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        api::ax_tcp_set_nonblocking(&self.0, nonblocking)
+    }
+
+    /// Returns `(readable, writable)` without blocking.
+    ///
+    /// For a listener `readable` means "an `accept()` would succeed now", which
+    /// is what `poll(2)` on a listening socket has to report.
+    pub fn poll_state(&self) -> io::Result<(bool, bool)> {
+        api::ax_tcp_poll(&self.0).map(|s| (s.readable, s.writable))
     }
 
     /// Accept a new incoming connection from this listener.

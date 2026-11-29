@@ -14,11 +14,13 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use axmm::AddrSpace;
 use axstd::sync::Mutex;
 use memory_addr::VirtAddr;
 use axerrno::{AxError, AxResult};
+
+use crate::cred::{ProcModel, Session};
 
 /// Process ID type.
 pub type Pid = usize;
@@ -34,11 +36,36 @@ pub type Pid = usize;
 pub const INIT_PID: Pid = 1;
 
 /// Process state enumeration.
+///
+/// 维度二：这是 Linux 六态状态机的内核侧投影。
+///
+/// ```text
+///                   fork
+///                     │
+///                     ▼
+///    ┌──────────►  Ready  ◄──────────┐
+///    │              │                │
+///    │ schedule     │                │ SIGCONT / PTRACE_CONT
+///    │              ▼                │
+///  Blocked ◄──── Running ──► Stopped ─┐
+///    │              │  │              │
+///    │              │  └── ptrace ─► Traced
+///    │              │                 │
+///    │              └───── exit ──────┴──► Exited (zombie)
+/// ```
+///
+/// `Stopped` 与 `Traced` 的区别只在"谁让它停的"：前者是作业控制信号，
+/// 后者是 `ptrace`。两者对 `wait4()` 的报告方式相同（`WIFSTOPPED`），
+/// 所以 `task.rs` 里用同一套停机/恢复原语实现。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessState {
     Ready,
     Running,
     Blocked,
+    /// 作业控制停机（`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`）。
+    Stopped,
+    /// 被 `ptrace` 停住（断点、单步、syscall 停、`PTRACE_ATTACH`）。
+    Traced,
     Exited,
 }
 
@@ -76,15 +103,64 @@ pub enum FdKind {
     Stdin,
     Stdout,
     StdErr,
-    /// /dev/null: reads are EOF, writes are discarded.
-    Null,
-    /// /dev/zero: reads return zero bytes, writes are discarded.
-    Zero,
+    /// 阶段 8：字符设备（`/dev/{null,zero,full,random,urandom,tty,console}`）。
+    ///
+    /// 存的是**节点**而不是驱动：`read`/`write`/`poll` 都走
+    /// `node.driver`，节点是 `&'static`，复制 fd 不增加任何引用计数。
+    /// 以前 `/dev/null`、`/dev/zero` 是枚举里的两个特例，现在它们只是
+    /// [`crate::drivers::chardev`] 节点表里的两项，语义完全没变。
+    Char(&'static crate::drivers::chardev::CharNode),
+    /// 阶段 8：块设备（`/dev/vda`，根文件系统所在盘）。
+    Block(&'static crate::drivers::blockdev::BlockNode),
     PipeRead(Arc<MemPipe>),
     PipeWrite(Arc<MemPipe>),
     /// Bidirectional AF_UNIX socketpair endpoint.
     SocketPair { rx: Arc<MemPipe>, tx: Arc<MemPipe> },
+    /// 维度四：`eventfd(2)` —— 一个能被 `poll`/`epoll` 等的 64 位计数器。
+    EventFd(Arc<EventFdObj>),
+    /// 维度四：`timerfd(2)` —— 到点后可读的定时器。
+    TimerFd(Arc<TimerFdObj>),
+    /// 维度四：`signalfd(2)` —— 把信号变成可读的 fd。
+    SignalFd(Arc<SignalFdObj>),
+    /// 维度四：`epoll(7)` 实例（兴趣列表 + 水平触发）。
+    Epoll(Arc<EpollObj>),
 }
+
+/// `eventfd(2)` 的内核对象：`write` 加、`read` 取走并清零（或 `semaphore`
+/// 模式每次减 1）。
+#[derive(Debug)]
+pub struct EventFdObj {
+    pub counter: AtomicU64,
+    /// `EFD_SEMAPHORE`：读一次减 1，而不是一次性取走全部。
+    pub semaphore: bool,
+}
+
+/// `timerfd(2)` 的内核对象。
+///
+/// 时间是单调时钟毫秒数；`next_ms == 0` 表示"没有武装"。`read` 返回自上
+/// 一次读取以来到期的次数（这就是 `timerfd` 的全部语义）。
+#[derive(Debug)]
+pub struct TimerFdObj {
+    pub clockid: i32,
+    pub interval_ms: AtomicU64,
+    pub next_ms: AtomicU64,
+    /// 已经到期但还没被 `read` 取走的次数。
+    pub expirations: AtomicU64,
+}
+
+/// `signalfd(2)` 的内核对象：只保存关心的信号掩码，真正的 pending 数据还是
+/// 从 PCB 的 `pending_signals` / `model.rt_pending` 里取。
+#[derive(Debug)]
+pub struct SignalFdObj {
+    pub mask: AtomicU64,
+}
+
+/// `epoll` 实例：一条 `(fd, events, data)` 的兴趣列表。
+#[derive(Debug)]
+pub struct EpollObj {
+    pub entries: Mutex<Vec<(usize, u32, u64)>>,
+}
+
 
 /// File descriptor table for a process.
 pub struct FdTable {
@@ -99,6 +175,12 @@ pub struct FdTable {
     /// on purpose: a separate `fd -> flags` map could be left behind when the
     /// descriptor is closed or reused.
     sockets: BTreeMap<usize, SocketFd>,
+    /// 维度三：`RLIMIT_NOFILE` 的软限制。
+    ///
+    /// 放在 fd 表里而不是每次去翻 PCB，是因为 `alloc_entry` 是唯一的分配
+    /// 入口，检查放这里才不会有"漏网的分配路径"。`prlimit64` 改限制时同步
+    /// 写回这里，于是 `RLIMIT_NOFILE=4` 之后第 5 次 `open` 真的返回 `EMFILE`。
+    pub limit: usize,
 }
 
 /// A socket file descriptor: the socket plus its descriptor flags.
@@ -127,6 +209,76 @@ pub struct FdEntry {
     pub path: String,
     pub offset: Arc<Mutex<u64>>,
     pub kind: FdKind,
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic: fd-table watchdog.
+//
+// A process spends most of its life with only a handful of descriptors, so the
+// tail of its 1024-entry table must stay `None` forever. If a tail entry turns
+// into `Some(..)`, somebody overwrote the table's 72 KiB heap block, and we
+// want to know which syscall did it -- the crash it causes later (usually a
+// fault inside the allocator) is far away from the actual bug.
+// ---------------------------------------------------------------------------
+const WATCH_SLOTS: usize = 256;
+
+static WATCHED_TABLES: Mutex<[(usize, usize); WATCH_SLOTS]> = Mutex::new([(0, 0); WATCH_SLOTS]);
+static WATCH_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+fn watch_table(ptr: usize, len: usize) {
+    // Deliberately *not* wrapping around: the tables registered first are the
+    // long-lived ones (init, the shell, the test process), and those are the
+    // ones we want to keep an eye on.
+    let idx = WATCH_CURSOR.fetch_add(1, Ordering::Relaxed);
+    if idx >= WATCH_SLOTS {
+        return;
+    }
+    WATCHED_TABLES.lock()[idx] = (ptr, len);
+}
+
+/// Called at every syscall entry: verifies that the tail entries of every
+/// registered fd table are still `None`.
+///
+/// `Option<FdEntry>` is niche-optimised, so this only reads one word per slot
+/// and never dereferences a (possibly already corrupted) pointer.
+pub fn fd_table_watchdog(sys_num: usize) {
+    let mut tables = WATCHED_TABLES.lock();
+    for i in 0..WATCH_SLOTS {
+        let (ptr, len) = tables[i];
+        if ptr == 0 || len < 2 {
+            continue;
+        }
+        // Sample a few slots spread over the table: a corrupted block is
+        // usually overwritten in one go, but the damage may not reach the very
+        // last entry.
+        let probes = [
+            len - 1,
+            len - 2,
+            len * 3 / 4,
+            len / 2,
+            len / 4,
+            64,
+            32,
+            24,
+        ];
+        for &probe in probes.iter() {
+            if probe >= len {
+                continue;
+            }
+            let entry = unsafe { &*((ptr as *const Option<FdEntry>).add(probe)) };
+            if entry.is_some() {
+                axlog::error!(
+                    "fd table {:#x} (len {}) corrupted: slot {} is Some (before syscall {})",
+                    ptr,
+                    len,
+                    probe,
+                    sys_num
+                );
+                tables[i] = (0, 0);
+                break;
+            }
+        }
+    }
 }
 
 impl FdEntry {
@@ -463,6 +615,12 @@ pub struct ProcessControlBlock {
     pub capture_output: bool,
     /// Captured stdout/stderr output buffer.
     pub output_buf: Arc<Mutex<Vec<u8>>>,
+
+    /// 维度一/二/三/六：进程模型侧的全部状态（凭证、rlimit、会话、
+    /// 停机/ptrace、CPU 记账、实时信号队列）。
+    ///
+    /// 打包成一个结构，是为了让四处 PCB 构造点只需 `model: Default::default()`。
+    pub model: ProcModel,
 }
 
 impl FdTable {
@@ -477,7 +635,15 @@ impl FdTable {
         table[2] = Some(FdEntry::new(
             2, O_WRONLY, String::from("/dev/stderr"), FdKind::StdErr,
         ));
-        Self { table, sockets: BTreeMap::new() }
+        let fdtable = Self { table, sockets: BTreeMap::new(), limit: MAX_FD };
+        fdtable.register_watchdog();
+        fdtable
+    }
+
+    /// Diagnostic hook: remembers this table so the syscall entry watchdog can
+    /// notice if some other allocation starts writing into it.
+    pub fn register_watchdog(&self) {
+        watch_table(self.table.as_ptr() as usize, self.table.len());
     }
 
     /// The lowest free descriptor number, at or above `min_fd`.
@@ -500,26 +666,17 @@ impl FdTable {
         self.sockets.insert(fd, SocketFd { socket, flags });
     }
 
-    /// Replace the socket behind `fd`, keeping the descriptor's flags.
-    ///
-    /// `connect()` uses this when it turns a listener into a stream: the
-    /// descriptor stays the same, so its `CLOEXEC` flag must survive too.
-    pub fn replace_socket(&mut self, fd: usize, socket: Arc<crate::net::Socket>) {
-        let flags = self.socket_flags(fd).unwrap_or(0);
-        self.sockets.insert(fd, SocketFd { socket, flags });
-    }
-
     /// Get a socket for the given fd.
     pub fn get_socket(&self, fd: usize) -> Option<&Arc<crate::net::Socket>> {
         self.sockets.get(&fd).map(|entry| &entry.socket)
     }
 
-    /// Descriptor flags of a socket fd (`None` if `fd` is not a socket).
-    pub fn socket_flags(&self, fd: usize) -> Option<u32> {
-        self.sockets.get(&fd).map(|entry| entry.flags)
-    }
-
     pub fn alloc_entry(&mut self, flags: u32, path: String, kind: FdKind) -> Option<usize> {
+        // 维度三：`RLIMIT_NOFILE` 真正生效（以前是无限分配，直到内存耗尽）。
+        let used = self.table.iter().filter(|e| e.is_some()).count() + self.sockets.len();
+        if used >= self.limit {
+            return None;
+        }
         // Same "lowest free number" rule as `dup()`, and the same guarantee that
         // a socket fd is never handed out twice.
         let fd = self.free_fd_at_least(0)?;
@@ -695,11 +852,30 @@ impl FdTable {
     /// `CLOEXEC` flag travels with the copy, so a later `execve()` in the child
     /// closes exactly the descriptors that were marked close-on-exec.
     pub fn fork(&self) -> Self {
-        let new_table: Vec<Option<FdEntry>> = self
-            .table
-            .iter()
-            .map(|e| e.as_ref().map(|entry| entry.dup_handle(entry.fd)))
-            .collect();
+        let entry_size = core::mem::size_of::<Option<FdEntry>>();
+        let mut new_table: Vec<Option<FdEntry>> = Vec::with_capacity(self.table.len());
+        // Diagnostic: print both ranges *before* filling, so an overlapping
+        // allocation is visible even when the copy itself already trips over
+        // the damage.
+        crate::trace_log!(
+            "fdtable.fork: old=[{:#x}, {:#x}) new=[{:#x}, {:#x}) overlap={}",
+            self.table.as_ptr() as usize,
+            self.table.as_ptr() as usize + self.table.len() * entry_size,
+            new_table.as_ptr() as usize,
+            new_table.as_ptr() as usize + new_table.capacity() * entry_size,
+            (new_table.as_ptr() as usize) < self.table.as_ptr() as usize + self.table.len() * entry_size
+                && (self.table.as_ptr() as usize) < new_table.as_ptr() as usize + new_table.capacity() * entry_size
+        );
+        for e in self.table.iter() {
+            new_table.push(e.as_ref().map(|entry| {
+                crate::trace_log!(
+                    "fdtable.fork: fd={} offptr={:#x}",
+                    entry.fd,
+                    Arc::as_ptr(&entry.offset) as usize
+                );
+                entry.dup_handle(entry.fd)
+            }));
+        }
         let new_sockets = self
             .sockets
             .iter()
@@ -713,10 +889,13 @@ impl FdTable {
                 )
             })
             .collect();
-        Self {
+        let fdtable = Self {
             table: new_table,
             sockets: new_sockets,
-        }
+            limit: self.limit,
+        };
+        fdtable.register_watchdog();
+        fdtable
     }
 }
 
@@ -731,6 +910,13 @@ impl Default for FdTable {
 pub struct ProcessManager {
     processes: BTreeMap<Pid, Arc<Mutex<ProcessControlBlock>>>,
     next_pid: Pid,
+    /// 维度一：会话表（`sid -> Session`）。
+    ///
+    /// 会话必须是**全系统唯一**的实体，而不是每个 PCB 各存一份 `sid` 数字：
+    /// 控制终端（`ctty`）和前台进程组（`foreground`）都挂在会话上，`setsid()`
+    /// 建会话、`TIOCSCTTY` 绑终端、`TIOCSPGRP` 改前台组、会话首进程退出时给
+    /// 前台组发 `SIGHUP` —— 这四件事都要按 `sid` 找到同一份数据。
+    sessions: BTreeMap<Pid, Arc<Mutex<Session>>>,
 }
 
 use lazyinit::LazyInit;
@@ -751,7 +937,145 @@ pub fn init_process_manager() {
 
 impl ProcessManager {
     pub fn new() -> Self {
-        Self { processes: BTreeMap::new(), next_pid: 1 }
+        Self { processes: BTreeMap::new(), next_pid: 1, sessions: BTreeMap::new() }
+    }
+
+    /// 取（必要时创建）会话 `sid` 的共享对象。
+    pub fn session_of(&mut self, sid: Pid, pgid: Pid) -> Arc<Mutex<Session>> {
+        self.sessions
+            .entry(sid)
+            .or_insert_with(|| Arc::new(Mutex::new(Session::new(sid, pgid))))
+            .clone()
+    }
+
+    pub fn lookup_session(&self, sid: Pid) -> Option<Arc<Mutex<Session>>> {
+        self.sessions.get(&sid).cloned()
+    }
+
+    /// 会话里最后一个进程退出后清掉这张表项。
+    pub fn drop_session_if_empty(&mut self, sid: Pid) -> bool {
+        let mut empty = true;
+        for pcb in self.processes.values() {
+            let p = pcb.lock();
+            // 锁序：PCB -> ThreadGroup，和 `on_process_exit` 一致。
+            if p.state != ProcessState::Exited && p.thread_group.lock().sid == sid {
+                empty = false;
+                break;
+            }
+        }
+        if empty {
+            self.sessions.remove(&sid);
+        }
+        empty
+    }
+
+    /// 维度二：找一个"停下来的"子进程（`wait4(WUNTRACED)` 用）。
+    ///
+    /// 返回 `(pid, stop_signal)`。停机状态保留在 PCB 上直到被 `wait` 报告，
+    /// 这样 `wait4` 的 `WNOHANG` 轮询也能看到。
+    pub fn find_stopped_child(&self, ppid: Pid, want: Option<Pid>) -> Option<(Pid, usize)> {
+        for (_, pcb) in &self.processes {
+            let mut p = pcb.lock();
+            if p.ppid == ppid
+                && p.tgid == p.pid
+                && matches!(p.state, ProcessState::Stopped | ProcessState::Traced)
+                && !p.model.stop_reported
+            {
+                let sig = p.model.ptrace.stop_signal.max(p.model.stop_signal);
+                if sig == 0 {
+                    continue;
+                }
+                if want.is_some() && want != Some(p.pid) {
+                    continue;
+                }
+                // 停机事件只报告一次：进程仍然停着，但 `wait4()` 不应该重复
+                // 返回同一个事件（Linux 的 `WUNTRACED` 语义）。
+                p.model.stop_reported = true;
+                return Some((p.pid, sig));
+            }
+        }
+        None
+    }
+
+    /// 维度二：有没有待报告的 `SIGCONT`（`wait4(WCONTINUED)` 用）。
+    pub fn find_continued_child(&self, ppid: Pid, want: Option<Pid>) -> Option<Pid> {
+        for (_, pcb) in &self.processes {
+            let mut p = pcb.lock();
+            if p.ppid == ppid && p.tgid == p.pid && p.model.continue_events > 0 {
+                if want.is_some() && want != Some(p.pid) {
+                    continue;
+                }
+                p.model.continue_events -= 1;
+                return Some(p.pid);
+            }
+        }
+        None
+    }
+
+    /// 不消费地检查"有没有待报告的停机事件"（`wait4` 的阻塞谓词用）。
+    pub fn peek_stopped_child(&self, ppid: Pid, want: Option<Pid>) -> bool {
+        self.processes.values().any(|pcb| {
+            let p = pcb.lock();
+            p.ppid == ppid
+                && p.tgid == p.pid
+                && matches!(p.state, ProcessState::Stopped | ProcessState::Traced)
+                && !p.model.stop_reported
+                && (want.is_none() || want == Some(p.pid))
+        })
+    }
+
+    /// 不消费地检查"有没有待报告的 `SIGCONT`"。
+    pub fn peek_continued_child(&self, ppid: Pid, want: Option<Pid>) -> bool {
+        self.processes.values().any(|pcb| {
+            let p = pcb.lock();
+            p.ppid == ppid
+                && p.tgid == p.pid
+                && p.model.continue_events > 0
+                && (want.is_none() || want == Some(p.pid))
+        })
+    }
+
+    /// 维度一：孤儿该过继给谁 —— 沿父链向上找最近的 subreaper，找不到就是 init。
+    ///
+    /// Linux 的规则是"从 `ppid` 开始，取它的父进程，检查
+    /// `PR_SET_CHILD_SUBREAPER`，第一个命中的就是收养者"。本项目不支持
+    /// `subreaper` 之外的层级（namespace），所以这条链一定以 init（PID 1）
+    /// 或 0 结束。
+    pub fn find_subreaper(&self, ppid: Pid) -> Pid {
+        let mut cur = ppid;
+        let mut hops = 0;
+        while cur != 0 && cur != INIT_PID && hops < 64 {
+            let Some(pcb) = self.processes.get(&cur) else {
+                break;
+            };
+            let (is_sub, next) = {
+                let p = pcb.lock();
+                (p.model.subreaper, p.ppid)
+            };
+            if is_sub {
+                return cur;
+            }
+            if next == cur {
+                break;
+            }
+            cur = next;
+            hops += 1;
+        }
+        INIT_PID
+    }
+
+    /// 维度一：会话 `sid` 的前台进程组（没有控制终端或没有前台组时返回 `None`）。
+    pub fn session_foreground(&self, sid: Pid) -> Option<Pid> {
+        let s = self.sessions.get(&sid)?;
+        let (has_ctty, fg) = {
+            let g = s.lock();
+            (g.has_ctty(), g.foreground)
+        };
+        if has_ctty && fg != 0 {
+            Some(fg)
+        } else {
+            None
+        }
     }
 
     pub fn alloc_pid(&mut self) -> Pid {
@@ -1170,9 +1494,14 @@ pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_s
         if !children.is_empty() {
             // Resolve every PCB *first*: the process-table lock is released
             // before any PCB lock is taken (see `snapshot_pcbs`).
-            let init = process_manager().lock().get(INIT_PID);
+            //
+            // 维度一：收养者不一定是 init —— 沿父链最近的
+            // `PR_SET_CHILD_SUBREAPER` 进程优先（`systemd --user`、
+            // `containerd-shim` 这类"中间层 reaper"靠的就是它）。
+            let adopter = process_manager().lock().find_subreaper(ppid);
+            let init = process_manager().lock().get(adopter);
             for (child_pid, child) in snapshot_pcbs(&children) {
-                child.lock().ppid = INIT_PID;
+                child.lock().ppid = adopter;
                 if let Some(init_pcb) = init.as_ref() {
                     let init_guard = init_pcb.lock();
                     let mut list = init_guard.children.lock();
@@ -1198,6 +1527,43 @@ pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_s
     }
     // Also wake waiters of *our own* exit (e.g. the kernel test runner).
     own_wait_queue.notify_all(true);
+
+    // 维度一：会话首进程退出 → 给控制终端的前台进程组发 `SIGHUP`。
+    //
+    // 这是"关掉终端，前台作业全部收到 SIGHUP"的机制，`nohup` 就是把这个
+    // 信号设成 `SIG_IGN`。没有控制终端（`ctty == None`）时会话不算"挂断"，
+    // 什么都不发。
+    //
+    // 维度二：顺带处理**孤儿停止组** —— 组里如果还有 `Stopped` 的成员，
+    // 它们已经没有"能收到 `SIGCONT` 的父进程"了，内核必须替它们恢复，
+    // 否则这些进程会永久停在 `Stopped` 且无法被回收。
+    let (sid, is_leader) = {
+        let guard = pcb.lock();
+        let group = guard.thread_group.lock();
+        (group.sid, guard.tgid == guard.pid)
+    };
+    if is_leader && pid == sid {
+        let fg = process_manager().lock().session_foreground(sid);
+        if let Some(fg) = fg {
+            let targets = process_manager().lock().pids_in_pgroup(fg);
+            for t in targets {
+                if t != pid {
+                    crate::task::send_signal_to_group(t, crate::task::SIGHUP);
+                }
+            }
+            let targets = process_manager().lock().pids_in_pgroup(fg);
+            for t in targets {
+                if crate::task::group_has_stopped_member(t) {
+                    axlog::warn!(
+                        "[kernel] orphaned stopped group {} resumed (session {} leader died)",
+                        fg, sid
+                    );
+                    crate::task::continue_group(t);
+                }
+            }
+        }
+        process_manager().lock().drop_session_if_empty(sid);
+    }
 
     crate::trace_log!(
         "exit: pid{} marked Exited code={} sig={}, parent={}",
@@ -1412,6 +1778,21 @@ pub fn encode_wait_status(exit_code: i32, exit_signal: usize) -> u32 {
     }
 }
 
+/// 维度二：`WIFSTOPPED(status)` 为真的编码（低 8 位 `0x7f`，次 8 位是停止信号）。
+///
+/// 与 glibc 的 `status & 0xff == 0x7f` 判定一致，`WSTOPSIG` 取 `status >> 8`。
+pub fn encode_stop_status(signum: usize) -> u32 {
+    (((signum as u32) & 0xff) << 8) | 0x7f
+}
+
+/// 维度二：`WIFCONTINUED(status)` 为真的编码（`0xffff`）。
+pub const CONTINUED_STATUS: u32 = 0xffff;
+
+/// 维度二：这条 status 是不是"停下来了"（而不是退出/继续）。
+pub fn is_stop_status(status: u32) -> bool {
+    status & 0xff == 0x7f && status != CONTINUED_STATUS
+}
+
 // ============================================================
 // User space layout (runtime functions, not const)
 // ============================================================
@@ -1504,26 +1885,31 @@ pub fn create_init_process(
                 true,
             )?;
 
-            // Map the sigreturn trampoline page and write the sigreturn code
-            // RISC-V sigreturn trampoline: executes "ecall" with a7=139 (SYS_rt_sigreturn)
+            // Map the sigreturn trampoline page and write the sigreturn code.
+            // RISC-V: `li a7, 139; ecall`
+            // LoongArch64: `addi.d $a7, $zero, 139; syscall 0`
             aspace.map_alloc(
                 layout::sigtrampoline(),
                 4096,
                 MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER,
                 true,
             )?;
-            // RISC-V sigreturn trampoline code:
-            //   li a7, 139        # SYS_rt_sigreturn = 139
-            //   ecall
-            // This is: addi a7, zero, 139 = 0x08b00893; ecall = 0x00000073
+            #[cfg(target_arch = "riscv64")]
             let sigreturn_code: [u8; 8] = [
                 0x93, 0x08, 0xb0, 0x08, // li a7, 139
                 0x73, 0x00, 0x00, 0x00, // ecall
             ];
+            #[cfg(target_arch = "loongarch64")]
+            let sigreturn_code: [u8; 8] = [
+                0x0b, 0x2c, 0x82, 0x14, // addi.d $a7 ($r11), $zero, 139
+                0x00, 0x00, 0x2b, 0x00, // syscall 0
+            ];
+            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            let sigreturn_code: [u8; 8] = [0; 8];
             aspace.write(layout::sigtrampoline(), &sigreturn_code)?;
 
             // Initialize trap context in user space
-            #[cfg(target_arch = "riscv64")]
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             {
                 let trap_ctx = crate::trap::TrapContext::app_init_context(
                     entry_point.as_usize(),
@@ -1547,6 +1933,13 @@ pub fn create_init_process(
     };
 
     let page_table_root = aspace.page_table_root().as_usize() as u64;
+
+    // 维度一：init 自己也是一个会话（sid = 1），并登记进全局会话表 ——
+    // 这样 `getsid(1)`、`/proc/1/status` 的 Sid 和"会话首进程退出发
+    // SIGHUP"这条链路对 init 同样成立。
+    let init_session = process_manager().lock().session_of(pid, pid);
+    let mut init_model = ProcModel::fresh(pid, pid, 0);
+    init_model.session = init_session;
 
     let pcb = Arc::new(Mutex::new(ProcessControlBlock {
         pid,
@@ -1580,6 +1973,7 @@ pub fn create_init_process(
         wait_queue: Arc::new(axtask::WaitQueue::new()),
         capture_output: false,
         output_buf: Arc::new(Mutex::new(Vec::new())),
+        model: init_model,
     }));
 
     // [non-UTF-8 comment removed]

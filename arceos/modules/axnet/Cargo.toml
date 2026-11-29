@@ -35,7 +35,17 @@ features = [
     "proto-ipv4",
     "proto-ipv6",
     "socket-raw", "socket-icmp", "socket-udp", "socket-tcp", "socket-dns",
-    # "fragmentation-buffer-size-65536", "proto-ipv4-fragmentation",
-    # "reassembly-buffer-size-65536", "reassembly-buffer-count-32",
-    # "assembler-max-segment-count-32",
+    # L3: reassemble incoming IPv4 fragments and be able to emit them.
+    #
+    # Without these, a UDP datagram larger than the link MTU (the sender has to
+    # fragment it) is silently dropped by `iface.poll`, and nothing can send a
+    # reply that big either. 64 KiB is the largest IPv4 datagram possible, and
+    # four reassembly slots keep a burst of interleaved streams from starving
+    # each other. The buffers live inline in `Interface`, i.e. this costs a
+    # fixed 4 x 64 KiB of static memory, not per-packet allocations.
+    "proto-ipv4-fragmentation",
+    "reassembly-buffer-size-65536",
+    "reassembly-buffer-count-4",
+    "assembler-max-segment-count-32",
+    "fragmentation-buffer-size-1500",
 ]

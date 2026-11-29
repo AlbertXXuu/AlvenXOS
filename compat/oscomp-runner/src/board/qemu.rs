@@ -31,9 +31,10 @@ pub fn device_init() {
 }
 
 /// Handle external interrupts from the PLIC.
+///
+/// Called from `trap_handler` / `trap_from_kernel` on `IRQ_S_EXTERNAL`.  The
+/// heavy lifting (claim → dispatch → complete) lives in [`crate::irq`]; this
+/// function exists so the trap code stays architecture-local.
 pub fn irq_handler() {
-    // In the ArceOS-based oscomp-runner, external interrupts
-    // are handled by the ArceOS driver framework.
-    // This is a fallback for any unhandled interrupts.
-    axlog::trace!("Board IRQ handler called (unhandled)");
+    crate::irq::handle_external();
 }

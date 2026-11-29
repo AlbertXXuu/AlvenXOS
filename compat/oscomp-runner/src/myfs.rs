@@ -98,8 +98,12 @@ impl MyFileSystemIf for CompatFs {
     fn new_myfs(disk: AxDisk) -> Arc<dyn VfsOps> {
         println!("[myfs] mounting ext4 (read-only) via ext4_view...");
         let disk_size = disk.size();
+        let disk = Arc::new(Mutex::new(disk));
+        // 阶段 8：把这块盘再登记一份，`/dev/vda` 才有东西可读。共享同一个
+        // `AxDisk`（同一组 virtio 队列），所以裸设备读和文件系统读不会打架。
+        crate::drivers::blockdev::register_root(disk.clone());
         let reader = DiskReader {
-            disk: Arc::new(Mutex::new(disk)),
+            disk,
             cache_start: 0,
             cache: Vec::new(),
             disk_size,

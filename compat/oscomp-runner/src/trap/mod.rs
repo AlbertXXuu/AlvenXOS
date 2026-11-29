@@ -303,6 +303,9 @@ pub fn trap_handler() -> ! {
                 check_timer();
                 // Give the woken tasks a chance to run.
                 suspend_current_and_run_next();
+                // 维度三：这一 tick 是"用户态被 timer 打断"的，记到当前进程的
+                // utime 上（100 Hz，与 times(2)/getrusage(2) 的口径一致）。
+                crate::task::account_cpu_time(true, 1);
             }
             IRQ_S_EXTERNAL => {
                 crate::board::irq_handler();
@@ -332,6 +335,15 @@ pub fn trap_handler() -> ! {
         // `WIFSIGNALED(status)` / `WTERMSIG(status) == signum`.
         exit_current_and_run_next_by_signal(signum);
     }
+
+    // 维度二：作业控制 / ptrace 停机。放在"致命信号"之后、"递送信号"之前：
+    // 先让 SIGKILL 杀掉已停住的进程，再挂起（SIGSTOP），恢复后才会跑 handler。
+    //
+    // 在这之前把内核态 tick 入账：此时 syscall 已经返回、手上没有 PCB/fd 锁，
+    // 所以 `pcb.lock()` 安全（不能在 `trap_from_kernel` 里直接记，见
+    // `task::note_kernel_tick` 的说明）。
+    crate::task::flush_kernel_ticks();
+    crate::task::stop_self_if_requested();
 
     // Try to deliver any pending signals with user handlers
     {
@@ -367,6 +379,17 @@ pub fn trap_return() -> ! {
     }
     {
         let cx = crate::task::current_trap_cx();
+        // 诊断：sret 只会把 sstatus.SPIE 搬进 SIE，SPIE=0 意味着回到用户态后
+        // 中断被永久关闭，系统会"静默卡住"（没有 tick、没有抢占）。
+        if !cx.sstatus.spie() {
+            axlog::warn!(
+                "[dbg] trap_return: tid={} SPIE=0 sepc={:#x} sp={:#x} sstatus={:?}",
+                crate::task::current_pid(),
+                cx.sepc,
+                cx.x[2],
+                cx.sstatus
+            );
+        }
         cx.kernel_sp = current_sp;
         cx.kernel_tp = current_tp;
         cx.kernel_gp = current_gp;
@@ -411,12 +434,32 @@ pub fn trap_from_kernel(_trap_cx: &TrapContext) {
                 // only place that can expire the sleep timers. Without it the
                 // machine hangs forever waiting for an event that never fires.
                 check_timer();
+                // 维度三：内核态（syscall 里）花掉的 tick 记 stime。
+                //
+                // 注意：这里可能落在**任意持锁点**上（内核态时钟中断），所以
+                // 只能做无锁累加，入账推迟到返回用户态之前（`flush_kernel_ticks`）。
+                crate::task::note_kernel_tick();
             }
             _ => { panic!("Unsupported IRQ from kernel: code={}", code); }
         }
     } else {
         let sepc_val: usize;
         unsafe { core::arch::asm!("csrr {}, sepc", out(reg) sepc_val); }
+        // Diagnostic: without a debugger the only way to tell *who* raised the
+        // kernel-mode exception is to look at the return addresses left on the
+        // kernel stack. Only values that fall into the kernel text range are
+        // printed (everything else is stack garbage or user data).
+        let sp_val: usize;
+        unsafe { core::arch::asm!("mv {}, sp", out(reg) sp_val); }
+        axlog::error!("kernel exception: sp={:#x}", sp_val);
+        let mut i = 0;
+        while i < 128 {
+            let v = unsafe { *((sp_val + i * 8) as *const usize) };
+            if (0xffffffc0_8080_0000..0xffffffc0_8100_0000).contains(&v) {
+                axlog::error!("  stack[{:3}] = {:#x}", i, v);
+            }
+            i += 1;
+        }
         panic!(
             "Unsupported exception from kernel: code={}, stval={:#x}, sepc={:#x}!",
             code, stval_val, sepc_val

@@ -342,20 +342,25 @@ impl TcpSocket {
         }
     }
 
-    /// Checks if Nagle's algorithm is enabled for this TCP socket.
+    /// Checks if Nagle's algorithm is disabled for this TCP socket, i.e. the
+    /// POSIX `TCP_NODELAY` flag.
+    ///
+    /// Note that this is the *inverse* of `smoltcp`'s `nagle_enabled()`: with
+    /// `TCP_NODELAY` set, every write is sent out immediately.
     pub fn nodelay(&self) -> AxResult<bool> {
         if let Some(h) = unsafe { self.handle.get().read() } {
-            Ok(SOCKET_SET.with_socket::<tcp::Socket, _, _>(h, |socket| socket.nagle_enabled()))
+            Ok(SOCKET_SET.with_socket::<tcp::Socket, _, _>(h, |socket| !socket.nagle_enabled()))
         } else {
             ax_err!(NotConnected, "socket is not connected")
         }
     }
 
-    /// Enables or disables Nagle's algorithm for this TCP socket.
-    pub fn set_nodelay(&self, enabled: bool) -> AxResult<()> {
+    /// Enables or disables Nagle's algorithm for this TCP socket, i.e. sets the
+    /// POSIX `TCP_NODELAY` option: `nodelay = true` disables Nagle.
+    pub fn set_nodelay(&self, nodelay: bool) -> AxResult<()> {
         if let Some(h) = unsafe { self.handle.get().read() } {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(h, |socket| {
-                socket.set_nagle_enabled(enabled);
+                socket.set_nagle_enabled(!nodelay);
             });
             Ok(())
         } else {

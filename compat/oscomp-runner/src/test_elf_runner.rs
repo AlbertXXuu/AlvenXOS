@@ -102,10 +102,18 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
     if aspace.map_alloc(layout::sigtrampoline(), 4096, MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER, true).is_err() {
         return 1;
     }
+    #[cfg(target_arch = "riscv64")]
     let sigreturn_code: [u8; 8] = [
         0x93, 0x08, 0xb0, 0x08, // li a7, 139
         0x73, 0x00, 0x00, 0x00, // ecall
     ];
+    #[cfg(target_arch = "loongarch64")]
+    let sigreturn_code: [u8; 8] = [
+        0x0b, 0x2c, 0x82, 0x14, // addi.d $a7 ($r11), $zero, 139
+        0x00, 0x00, 0x2b, 0x00, // syscall 0
+    ];
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    let sigreturn_code: [u8; 8] = [0; 8];
     if aspace.write(layout::sigtrampoline(), &sigreturn_code).is_err() {
         return 1;
     }
@@ -165,6 +173,7 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
         wait_queue: Arc::new(axtask::WaitQueue::new()),
         capture_output: false,
         output_buf: Arc::new(Mutex::new(alloc::vec::Vec::new())),
+        model: crate::cred::ProcModel::fresh(pid, pid, 0),
     }));
 
     process::process_manager().lock().add(pcb.clone());

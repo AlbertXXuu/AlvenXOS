@@ -1228,6 +1228,7 @@ dependencies = [
  "axio 0.1.2",
  "axlog",
  "axmm",
+ "axnet",
  "axns",
  "axstd",
  "axsync",
@@ -1316,6 +1317,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53cf38d521e1c0c7d294e2653c4a93edb3b60ebb1bc529e2f19a647be8e36176"
 dependencies = [
  "cfg-if",
+ "kernel_guard",
  "percpu_macros",
  "x86",
 ]

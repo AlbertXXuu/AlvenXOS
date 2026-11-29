@@ -2,6 +2,8 @@
 #![no_main]
 #![feature(linkage)]
 
+extern crate alloc;
+
 #[macro_use]
 extern crate axstd;
 
@@ -21,21 +23,41 @@ mod board;
 mod trap;
 #[cfg(target_arch = "riscv64")]
 mod timer;
+#[cfg(target_arch = "loongarch64")]
+mod timer;
 #[cfg(target_arch = "riscv64")]
 mod sbi;
+// PLIC interrupt controller + external interrupt dispatch (UART0 RX).
+#[cfg(target_arch = "riscv64")]
+mod plic;
+#[cfg(target_arch = "riscv64")]
+mod irq;
 
-// Stub trap module for non-RISC-V architectures
-#[cfg(not(target_arch = "riscv64"))]
+// Stub trap module for the architectures this runner does not support yet.
+#[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
 #[path = "trap_stub.rs"]
+mod trap;
+
+// LoongArch64 trap entry / context save-restore.
+#[cfg(target_arch = "loongarch64")]
+#[path = "trap_la64/mod.rs"]
 mod trap;
 
 // Multi-process support modules
 mod process;
 mod elf_loader;
 mod syscall;
+// User-pointer validation + bounded copies (`EFAULT`/`EINVAL` instead of a
+// kernel panic on a bogus `ptr + len`).
+mod uaccess;
 mod task;
 mod net;
 mod memfs;
+// 阶段 8：设备层 —— 设备注册表、字符/块设备节点、中断注册与 `/proc` 视图。
+mod drivers;
+// 维度一/二/三/六：凭证、rlimit、会话/控制终端、实时信号队列、ptrace 状态。
+// 纯数据结构，挂在 `ProcessControlBlock::model` 上。
+mod cred;
 // 阶段 8: synthetic /proc (`/proc/self/{exe,cmdline,comm,stat,status}`).
 mod procfs;
 
@@ -80,6 +102,14 @@ pub struct TaskExtImpl {
     /// Being per-task is what keeps one process's syscall from clobbering
     /// another's saved registers.
     pub trap_cx: TrapContext,
+    /// 维度三：内核态 tick 计数（`stime` 的原料）。
+    ///
+    /// 内核态时钟中断可能落在**任意持锁点**上（比如某个 syscall 正持有
+    /// `PCB` 或 fd 表的锁），所以这里只能用无锁的原子计数累加；真正的
+    /// 记账（把计数加到 `ProcModel::stime_ticks`）放在返回用户态之前，
+    /// 那时手上的锁都已经释放了。见 [`crate::task::note_kernel_tick`] /
+    /// [`crate::task::flush_kernel_ticks`]。
+    pub kernel_ticks: core::sync::atomic::AtomicU64,
 }
 
 impl TaskExtImpl {
@@ -94,6 +124,7 @@ impl TaskExtImpl {
             is_user,
             trap_ctx_vaddr: crate::process::layout::trap_context_base(),
             trap_cx: TrapContext::zeroed(),
+            kernel_ticks: core::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -144,22 +175,38 @@ fn main() {
         crate::trace::verbose()
     );
 
-    // Initialize trap handling (RISC-V only for now)
-    #[cfg(target_arch = "riscv64")]
+    // Initialize trap handling
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     {
         println!("Initializing trap handling...");
-        // Map trampoline code into kernel page table at TRAMPOLINE address
+        // RISC-V: map the trampoline code into the kernel page table at
+        // TRAMPOLINE (a no-op on LoongArch64, where the trap entry is reachable
+        // through DMW2).
+        #[cfg(target_arch = "riscv64")]
         crate::trap::map_trampoline();
-        // Set up the trap entry point (stvec) so traps from user mode are handled
+        // Install the trap entry point (stvec / EENTRY).
         crate::trap::init();
+        // Bring up the PLIC and the devices whose interrupt lines it routes
+        // (UART0 RX today).  `sie.SEIE` alone is useless while every source
+        // is still masked inside the PLIC.
+        #[cfg(target_arch = "riscv64")]
+        crate::irq::init();
         println!("Trap handling initialized.");
     }
 
     // Enable timer before running tests
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     {
         crate::trap::enable_timer_interrupt();
         crate::timer::set_next_trigger();
+    }
+
+    // 阶段 8：登记设备。ArceOS runtime 已经把硬件探测/驱动初始化做完
+    // （`axdriver::init_drivers` → `axfs::init_filesystems` / `axnet::init_network`），
+    // 这里把它们翻译成用户态可见的设备节点（`/dev/*`）与 `/proc` 视图。
+    crate::drivers::init();
+    for record in crate::drivers::devices() {
+        println!("[dev] {}", crate::drivers::describe(&record));
     }
 
     // 阶段 4：先创建 init（PID 1），再跑测试。

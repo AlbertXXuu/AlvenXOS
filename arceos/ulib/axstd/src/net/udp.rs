@@ -35,6 +35,22 @@ impl UdpSocket {
         api::ax_udp_peer_addr(&self.0)
     }
 
+    /// Moves this UDP socket into or out of non-blocking mode.
+    ///
+    /// In non-blocking mode `recv_from()` returns
+    /// a `WouldBlock` error instead of waiting for a datagram.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        api::ax_udp_set_nonblocking(&self.0, nonblocking)
+    }
+
+    /// Returns `(readable, writable)` without blocking.
+    ///
+    /// `readable` is true when a datagram is queued, `writable` when there is
+    /// room in the transmit buffer.
+    pub fn poll_state(&self) -> io::Result<(bool, bool)> {
+        api::ax_udp_poll(&self.0).map(|s| (s.readable, s.writable))
+    }
+
     /// Receives a single datagram message on the socket. On success, returns
     /// the number of bytes read and the origin.
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
