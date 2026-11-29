@@ -7,6 +7,9 @@
 
 extern crate alloc;
 
+mod lazy_reloc;
+
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use axmm::AddrSpace;
 use axhal::paging::MappingFlags;
@@ -59,6 +62,17 @@ struct Elf64Phdr {
     p_filesz: u64,
     p_memsz: u64,
     p_align: u64,
+}
+
+impl Elf64Phdr {
+    fn file_data<'a>(&self, data: &'a [u8]) -> AxResult<&'a [u8]> {
+        if self.p_filesz == 0 {
+            return Ok(&[]);
+        }
+        let start = self.p_offset as usize;
+        let end = start.checked_add(self.p_filesz as usize).ok_or(AxError::InvalidInput)?;
+        data.get(start..end).ok_or(AxError::InvalidInput)
+    }
 }
 
 /// PF_X (execute permission).
@@ -141,7 +155,7 @@ fn parse_ehdr(data: &[u8]) -> AxResult<Elf64Ehdr> {
 
 /// Parse a program header at the given offset.
 fn parse_phdr(data: &[u8], offset: usize) -> AxResult<Elf64Phdr> {
-    if offset + 56 > data.len() {
+    if data.len().saturating_sub(offset) < 56 {
         return Err(AxError::InvalidInput);
     }
     Ok(Elf64Phdr {
@@ -206,21 +220,29 @@ pub fn load_elf_image(
 ) -> AxResult<LoadedImage> {
     let ehdr = parse_ehdr(data)?;
     let is_dyn = ehdr.e_type == ET_DYN;
+    let phent = ehdr.e_phentsize as usize;
+    let phoff = ehdr.e_phoff as usize;
+    let phnum = ehdr.e_phnum as usize;
+    let phend = phoff.checked_add(phnum * phent).ok_or(AxError::InvalidInput)?;
+    if phent < 56 || phend > data.len() {
+        return Err(AxError::InvalidInput);
+    }
+    let mut headers = Vec::new();
+    headers.try_reserve_exact(phnum).map_err(|_| AxError::NoMemory)?;
+    for i in 0..phnum {
+        headers.push(parse_phdr(data, phoff + i * phent)?);
+    }
+    let mut relocations = lazy_reloc::parse(data, &ehdr, &headers, bias)?.into_iter();
     let mut highest = 0usize;
     let mut interp = None;
-    let mut phdr_addr: Option<usize> = None;
+    // Prefer the address in a file-backed LOAD segment below.
+    let mut phdr_addr = bias.checked_add(phoff).ok_or(AxError::InvalidInput)?;
 
-    for i in 0..ehdr.e_phnum as usize {
-        let off = ehdr.e_phoff as usize + i * ehdr.e_phentsize as usize;
-        let phdr = parse_phdr(data, off)?;
+    for phdr in headers {
+        let fixups = relocations.next().unwrap_or_default();
         match phdr.p_type {
             PT_INTERP => {
-                let start = phdr.p_offset as usize;
-                let end = start + phdr.p_filesz as usize;
-                if end > data.len() {
-                    return Err(AxError::InvalidInput);
-                }
-                let bytes = &data[start..end];
+                let bytes = phdr.file_data(data)?;
                 let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
                 interp = core::str::from_utf8(&bytes[..len])
                     .ok()
@@ -228,34 +250,38 @@ pub fn load_elf_image(
             }
             PT_LOAD => {
                 let memsz = phdr.p_memsz as usize;
-                let filesz = phdr.p_filesz as usize;
+                let bytes = phdr.file_data(data)?;
+                let filesz = bytes.len();
+                if filesz > memsz {
+                    return Err(AxError::InvalidInput);
+                }
                 if memsz == 0 {
                     continue;
                 }
+                let segment_start = bias
+                    .checked_add(phdr.p_vaddr as usize)
+                    .ok_or(AxError::InvalidInput)?;
+                let segment_end = segment_start.checked_add(memsz).ok_or(AxError::InvalidInput)?;
+                if segment_end > aspace.end().as_usize() {
+                    return Err(AxError::InvalidInput);
+                }
                 let file_off = phdr.p_offset as usize;
-                let file_end = file_off + filesz;
-                let e_phoff = ehdr.e_phoff as usize;
-                if e_phoff >= file_off && e_phoff < file_end {
-                    // Program headers are file bytes, not virtual addresses.
-                    phdr_addr = Some(
-                        bias + phdr.p_vaddr as usize + (e_phoff - file_off),
-                    );
+                if phoff.checked_sub(file_off).is_some_and(|delta| delta < filesz) {
+                    phdr_addr = segment_start + (phoff - file_off);
                 }
 
-                let vaddr = VirtAddr::from_usize(bias + phdr.p_vaddr as usize);
+                highest = highest.max(segment_end);
+                let vaddr = VirtAddr::from_usize(segment_start);
                 let start = vaddr.align_down_4k();
-                let end = (vaddr + memsz).align_up_4k();
-                let size = end.as_usize() - start.as_usize();
-                aspace.map_alloc(start, size, elf_flags_to_mapping(phdr.p_flags), true)?;
-
-                if filesz > 0 {
-                    let fstart = phdr.p_offset as usize;
-                    let fend = fstart + filesz;
-                    if fend > data.len() {
-                        return Err(AxError::InvalidInput);
-                    }
-                    aspace.write(vaddr, &data[fstart..fend])?;
+                let size = align_up_4k(segment_end) - start.as_usize();
+                let flags = elf_flags_to_mapping(phdr.p_flags);
+                if !fixups.is_empty() {
+                    let source = Arc::new(lazy_reloc::ImagePages::new(segment_start, bytes, fixups)?);
+                    aspace.map_image(start, size, flags, source)?;
+                    continue;
                 }
+                aspace.map_alloc(start, size, flags, true)?;
+                aspace.write(vaddr, bytes)?;
                 if memsz > filesz {
                     let zero = alloc::vec![0u8; PAGE_SIZE_4K];
                     let mut done = filesz;
@@ -265,16 +291,16 @@ pub fn load_elf_image(
                         done += n;
                     }
                 }
-                highest = highest.max(vaddr.as_usize() + memsz);
             }
             _ => {}
         }
     }
 
+    let entry = bias.checked_add(ehdr.e_entry as usize).ok_or(AxError::InvalidInput)?;
     Ok(LoadedImage {
-        entry: VirtAddr::from_usize(bias + ehdr.e_entry as usize),
+        entry: VirtAddr::from_usize(entry),
         heap_base: VirtAddr::from_usize(align_up_4k(highest)),
-        phdr: VirtAddr::from_usize(phdr_addr.unwrap_or(bias + ehdr.e_phoff as usize)),
+        phdr: VirtAddr::from_usize(phdr_addr),
         phent: ehdr.e_phentsize,
         phnum: ehdr.e_phnum,
         bias,

@@ -792,7 +792,7 @@ pub fn exit_current_and_run_next(exit_code: i32) -> ! {
 
     let pcb = current_pcb();
     clear_child_tid(&pcb);
-    process::on_process_exit(&pcb, exit_code, 0);
+    process::on_process_exit(pcb, exit_code, 0);
 
     // Exit the kernel task
     axtask::exit(exit_code);
@@ -825,7 +825,7 @@ pub fn exit_current_and_run_next_by_signal(signum: usize) -> ! {
 
     let pcb = current_pcb();
     clear_child_tid(&pcb);
-    process::on_process_exit(&pcb, exit_code, signum);
+    process::on_process_exit(pcb, exit_code, signum);
 
     axtask::exit(exit_code);
 }

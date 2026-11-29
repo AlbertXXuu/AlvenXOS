@@ -1229,7 +1229,8 @@ pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_s
 /// Locking: `mark_exited` releases every lock before it notifies, and the
 /// reaping below only touches the process table plus PCB locks of *zombies*
 /// (nothing can be waiting on those).
-pub fn on_process_exit(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signal: usize) {
+/// Consume the exiting task's PCB reference while its kernel stack is active.
+pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signal: usize) {
     let (pid, tgid, group) = {
         let guard = pcb.lock();
         (guard.pid, guard.tgid, guard.thread_group.clone())
@@ -1252,7 +1253,7 @@ pub fn on_process_exit(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, ex
     );
 
     // Step 2: record the status, adopt orphans, wake the parent.
-    mark_exited(pcb, exit_code, exit_signal);
+    mark_exited(&pcb, exit_code, exit_signal);
 
     if pid == INIT_PID {
         // Init never exits; if it ever did there would be nobody to adopt its
@@ -1417,7 +1418,7 @@ pub fn encode_wait_status(exit_code: i32, exit_signal: usize) -> u32 {
 // ============================================================
 
 pub mod layout {
-    use memory_addr::VirtAddr;
+    use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 
     pub fn user_space_base() -> VirtAddr { VirtAddr::from_usize(0x0) }
     pub fn user_space_top() -> VirtAddr { VirtAddr::from_usize(0x40_0000_0000) }
@@ -1438,6 +1439,38 @@ pub mod layout {
     pub fn user_mmap_top() -> VirtAddr { user_stack_top() - USER_STACK_SIZE }
     pub fn trap_context_base() -> VirtAddr { VirtAddr::from_usize(0x3FFF_E000) }
     pub fn sigtrampoline() -> VirtAddr { VirtAddr::from_usize(0x3FFF_D000) }
+
+    const THREAD_TRAP_CONTEXT_TOP: usize = 0x3F80_0000;
+    const THREAD_TRAP_CONTEXT_SLOTS: usize = 0x800;
+
+    pub fn thread_trap_context(pid: usize) -> VirtAddr {
+        VirtAddr::from_usize(
+            THREAD_TRAP_CONTEXT_TOP - (pid % THREAD_TRAP_CONTEXT_SLOTS) * PAGE_SIZE_4K,
+        )
+    }
+
+    /// Reserved virtual ranges, in ascending address order.
+    pub fn reserved_memory() -> [VirtAddrRange; 3] {
+        [
+            VirtAddrRange {
+                start: thread_trap_context(THREAD_TRAP_CONTEXT_SLOTS - 1),
+                end: thread_trap_context(0) + PAGE_SIZE_4K,
+            },
+            VirtAddrRange {
+                start: sigtrampoline(),
+                end: trap_context_base() + PAGE_SIZE_4K,
+            },
+            VirtAddrRange {
+                start: VirtAddr::from_usize(crate::config::TRAMPOLINE),
+                end: user_space_top(),
+            },
+        ]
+    }
+
+    pub fn overlaps_reserved_memory(start: VirtAddr, end: VirtAddr) -> bool {
+        let range = VirtAddrRange { start, end };
+        reserved_memory().iter().any(|reserved| reserved.overlaps(range))
+    }
 }
 
 // ============================================================

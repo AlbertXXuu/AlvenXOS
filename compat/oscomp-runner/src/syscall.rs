@@ -9,7 +9,7 @@ extern crate alloc;
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use axerrno::{AxError, AxResult, LinuxError};
 use axmm::AddrSpace;
-use memory_addr::VirtAddr;
+use memory_addr::{PAGE_SIZE_4K, PageIter4K, VirtAddr, VirtAddrRange};
 use lazyinit::LazyInit;
 use axstd::sync::Mutex;
 use core::sync::atomic::{AtomicU64, AtomicUsize};
@@ -331,7 +331,8 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_SCHED_GETPARAM => sys_getparam(args[0], args[1]),
         SYS_SCHED_GET_PRIORITY_MAX => sys_get_priority_max(args[0]),
         SYS_SCHED_GET_PRIORITY_MIN => sys_get_priority_min(args[0]),
-        SYS_MADVISE | SYS_MSYNC | SYS_SYNC | SYS_RISCV_FLUSH_ICACHE => Ok(0),
+        SYS_MADVISE   => sys_madvise(args[0], args[1], args[2]),
+        SYS_MSYNC | SYS_SYNC | SYS_RISCV_FLUSH_ICACHE => Ok(0),
         SYS_GETRANDOM  => sys_getrandom(args[0], args[1]),
         SYS_SOCKETPAIR => crate::net::sys_socketpair(args[0], args[1], args[2], args[3]),
 
@@ -463,34 +464,11 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
     let trap_ctx_vaddr = layout::trap_context_base();
     {
         let mut parent_aspace = parent.aspace.lock();
-        let data_end = core::cmp::max(parent.brk, parent.mmap_top)
-            .as_usize()
-            .max(0x1_0000);
-        // 阶段 8: the program image, the heap and the stack are *shared*
-        // copy-on-write -- `fork_cow_range` maps the parent's frames into the
-        // child read-only instead of copying every page, and the first store on
-        // either side takes a fault and gets a private copy (see
-        // `AddrSpace::handle_cow_fault` / `trap::trap_handler`).
-        child_aspace.fork_cow_range(
-            &mut parent_aspace,
-            VirtAddr::from_usize(0x1_0000),
-            VirtAddr::from_usize(data_end),
-        )?;
-        child_aspace.fork_cow_range(
-            &mut parent_aspace,
-            parent.user_stack_base,
-            layout::user_stack_top(),
-        )?;
-        // Dynamically linked programs keep the interpreter at 0x4000_0000.
-        if parent_aspace
-            .query(VirtAddr::from_usize(0x4000_0000))
-            .is_ok()
-        {
-            child_aspace.fork_cow_range(
-                &mut parent_aspace,
-                VirtAddr::from_usize(0x4000_0000),
-                VirtAddr::from_usize(0x4100_0000),
-            )?;
+        // Fork traverses mapped areas between the kernel's reserved ranges.
+        let mut start = layout::user_space_base();
+        for reserved in layout::reserved_memory() {
+            child_aspace.fork_cow_range(&mut parent_aspace, start, reserved.start)?;
+            start = reserved.end;
         }
         // The trap-context page and the sigreturn trampoline stay private and
         // are copied eagerly: they are written by the kernel through the direct
@@ -679,7 +657,7 @@ fn sys_clone(
     let mut aspace = shared_aspace.lock();
 
     // Each thread needs its own trap-context page inside the shared space.
-    let tc_addr = VirtAddr::from_usize(0x3F80_0000 - (child_pid & 0x7ff) * 0x1000);
+    let tc_addr = layout::thread_trap_context(child_pid);
     aspace.map_alloc(
         tc_addr,
         4096,
@@ -1526,61 +1504,86 @@ const MAP_FIXED_NOREPLACE: usize = 0x100000;
 const PROT_READ: usize = 0x1;
 const PROT_WRITE: usize = 0x2;
 const PROT_EXEC: usize = 0x4;
-const PROT_NONE: usize = 0x0;
+
+fn user_mapping_flags(prot: usize) -> AxResult<MappingFlags> {
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let mut flags = MappingFlags::USER;
+    if prot & PROT_READ != 0 {
+        flags |= MappingFlags::READ;
+    }
+    if prot & PROT_WRITE != 0 {
+        // RISC-V requires R on a writable PTE.
+        flags |= MappingFlags::READ | MappingFlags::WRITE;
+    }
+    if prot & PROT_EXEC != 0 {
+        flags |= MappingFlags::EXECUTE;
+    }
+    Ok(flags)
+}
+
+fn mapping_length(length: usize) -> AxResult<usize> {
+    if length == 0 {
+        return Err(AxError::InvalidInput);
+    }
+    length
+        .checked_add(PAGE_SIZE_4K - 1)
+        .map(|size| size & !(PAGE_SIZE_4K - 1))
+        .ok_or(AxError::NoMemory)
+}
+
+fn user_mapping_range(addr: usize, size: usize) -> AxResult<VirtAddrRange> {
+    let start = VirtAddr::from_usize(addr);
+    if !start.is_aligned_4k() || start < layout::user_space_base() {
+        return Err(AxError::InvalidInput);
+    }
+    let end = start.checked_add(size).ok_or(AxError::NoMemory)?;
+    if end > layout::user_space_top() {
+        return Err(AxError::NoMemory);
+    }
+    if layout::overlaps_reserved_memory(start, end) {
+        return Err(AxError::PermissionDenied);
+    }
+    Ok(VirtAddrRange { start, end })
+}
 
 /// sys_brk: Change the program break.
 ///
-/// If `addr` is 0, return the current brk.
-/// If `addr` is positive, set the brk to that address.
-/// Actually allocates physical pages for the new heap area.
+/// Returns the resulting break, including when the requested change fails.
 fn sys_brk(addr: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let mut pcb_guard = pcb.lock();
 
-    if addr == 0 {
-        return Ok(pcb_guard.brk.as_usize() as isize);
-    }
-
     let new_brk = VirtAddr::from_usize(addr);
     let old_brk = pcb_guard.brk;
+    if addr == 0 || new_brk < pcb_guard.heap_base || new_brk >= layout::user_space_top() {
+        return Ok(old_brk.as_usize() as isize);
+    }
 
-    // Only allow increasing brk
-    if new_brk > old_brk {
-        // Grow the heap. The new range is mapped *without* physical pages so
-        // that a large `brk()` reservation (glibc asks for the whole arena at
-        // once) does not have to fit into RAM; the pages are allocated on the
-        // first touch by the page-fault handler.
-        let start = old_brk.align_up_4k();
-        let end = new_brk.align_up_4k();
-        if start < end {
-            let mut aspace = pcb_guard.aspace.lock();
-            // Check if the region is already usable as heap. A range that is
-            // only *readable* is not good enough: it may be a loader
-            // reservation (`mmap(NULL)` for a shared library) that happens to
-            // sit in the way, and silently keeping it would turn the first
-            // store into a SIGSEGV. In that case drop it and map real heap.
-            if !aspace.can_access_range(
-                start,
-                end - start,
-                axhal::paging::MappingFlags::READ | axhal::paging::MappingFlags::WRITE,
-            ) {
-                let _ = aspace.unmap(start, end - start);
-                aspace.map_alloc(
-                    start,
-                    end - start,
-                    axhal::paging::MappingFlags::READ
-                        | axhal::paging::MappingFlags::WRITE
-                        | axhal::paging::MappingFlags::USER,
-                    false, // pages are populated on demand
-                )?;
+    let old_end = old_brk.align_up_4k();
+    let new_end = new_brk.align_up_4k();
+    {
+        let mut aspace = pcb_guard.aspace.lock();
+        if new_end > old_end {
+            if layout::overlaps_reserved_memory(old_end, new_end)
+                || aspace
+                    .map_alloc(
+                        old_end,
+                        new_end - old_end,
+                        MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
+                        false,
+                    )
+                    .is_err()
+            {
+                return Ok(old_brk.as_usize() as isize);
             }
-        }
-        pcb_guard.brk = new_brk;
-        if new_brk > pcb_guard.mmap_top {
-            pcb_guard.mmap_top = new_brk;
+        } else if new_end < old_end && aspace.unmap(new_end, old_end - new_end).is_err() {
+            return Ok(old_brk.as_usize() as isize);
         }
     }
-    Ok(pcb_guard.brk.as_usize() as isize)
+    pcb_guard.brk = new_brk;
+    Ok(new_brk.as_usize() as isize)
 }
 
 /// sys_mmap: Map memory into the process address space.
@@ -1588,8 +1591,9 @@ fn sys_brk(addr: usize) -> AxResult<isize> {
 /// Supports:
 /// - MAP_ANONYMOUS: anonymous mapping (no file backing)
 /// - MAP_FIXED: map at exact address (unmap existing first)
-/// - MAP_PRIVATE/MAP_SHARED: semantics (both treated as private for now)
-/// - File mapping via fd (reads file content into mapped pages)
+/// - MAP_FIXED_NOREPLACE: map at exact address only if vacant
+/// - MAP_SHARED | MAP_ANONYMOUS: share faulted pages across fork
+/// - File mapping via fd (private in-memory copy)
 fn sys_mmap(
     addr: usize,
     length: usize,
@@ -1598,90 +1602,29 @@ fn sys_mmap(
     fd: usize,
     offset: usize,
 ) -> AxResult<isize> {
-    if length == 0 {
+    let aligned_length = mapping_length(length)?;
+    let map_flags = user_mapping_flags(prot)?;
+    let is_anonymous = (flags & MAP_ANONYMOUS) != 0;
+    let no_replace = (flags & MAP_FIXED_NOREPLACE) != 0;
+    let is_fixed = (flags & MAP_FIXED) != 0 || no_replace;
+    if !matches!(flags & (MAP_SHARED | MAP_PRIVATE), MAP_SHARED | MAP_PRIVATE) {
         return Err(AxError::InvalidInput);
     }
-
-    let is_anonymous = (flags & MAP_ANONYMOUS) != 0;
-    let is_fixed = (flags & MAP_FIXED) != 0;
-    let _is_shared = (flags & MAP_SHARED) != 0;
-    let _is_private = (flags & MAP_PRIVATE) != 0;
+    let fixed_range = if is_fixed {
+        Some(user_mapping_range(addr, aligned_length)?)
+    } else {
+        None
+    };
 
     let pcb = current_pcb();
     let mut pcb_guard = pcb.lock();
 
-    let mut map_flags = axhal::paging::MappingFlags::empty();
-    if prot & PROT_READ != 0 { map_flags |= MappingFlags::READ; }
-    if prot & PROT_WRITE != 0 { map_flags |= MappingFlags::WRITE; }
-    if prot & PROT_EXEC != 0 { map_flags |= MappingFlags::EXECUTE; }
-    // If no prot specified, at least allow READ
-    if map_flags.is_empty() {
-        map_flags = MappingFlags::READ;
-    }
-    // Anonymous/file mappings are user mappings.
-    map_flags |= MappingFlags::USER;
-
-    let aligned_length = memory_addr::align_up_4k(length);
-
-    let start = if is_fixed && addr != 0 {
-        // MAP_FIXED: unmap existing mapping at this address first
-        let start = VirtAddr::from_usize(addr).align_down_4k();
-        let mut aspace = pcb_guard.aspace.lock();
-        // Try to unmap existing region (ignore error if not mapped)
-        let _ = aspace.unmap(start, aligned_length);
-        start
+    // Validate and stage the file before replacing any existing mapping.
+    let file = if is_anonymous {
+        None
     } else {
-        let aspace = pcb_guard.aspace.lock();
-        let arena_base = layout::user_mmap_base();
-        let arena_top = layout::user_mmap_top();
-        let limit_from = |from: VirtAddr| {
-            memory_addr::VirtAddrRange::from_start_size(
-                from,
-                arena_top.as_usize() - from.as_usize(),
-            )
-        };
-        // The hint is only advisory. Honor it when it lies inside the arena
-        // *and* the whole range is really free -- `can_access_range()` is not a
-        // "is this free?" test (an existing writable area satisfies it), so the
-        // free-area search has to confirm it.
-        let hint = if addr != 0 {
-            VirtAddr::from_usize(addr).align_down_4k()
-        } else {
-            arena_base
-        };
-        let hint_usable = hint.as_usize() >= arena_base.as_usize()
-            && hint.as_usize() + aligned_length <= arena_top.as_usize();
-        let from_hint = if hint_usable {
-            aspace
-                .find_free_area(hint, aligned_length, limit_from(hint))
-                .filter(|&a| a == hint)
-        } else {
-            None
-        };
-        // Otherwise search the arena, above the highest mapping handed out so far.
-        let arena_start = core::cmp::max(arena_base, pcb_guard.mmap_top);
-        from_hint
-            .or_else(|| {
-                aspace.find_free_area(arena_start, aligned_length, limit_from(arena_start))
-            })
-            .ok_or(AxError::NoMemory)?
-    };
-
-    // Perform the mapping. Anonymous regions are mapped *without* physical
-    // pages (like Linux): the pages are handed out on the first access, which
-    // keeps a large `malloc()`/thread-stack reservation from failing just
-    // because the whole range does not fit into RAM at once. File-backed
-    // mappings are populated eagerly because the file contents are copied in
-    // below.
-    let populate = !is_anonymous;
-    let mut aspace = pcb_guard.aspace.lock();
-    aspace.map_alloc(start, aligned_length, map_flags, populate)?;
-    let map_end = start + aligned_length;
-
-    // File-backed mapping: copy the requested file range into the pages.
-    if !is_anonymous {
-        if fd == !0usize {
-            return Err(AxError::BadFileDescriptor);
+        if offset % PAGE_SIZE_4K != 0 {
+            return Err(AxError::InvalidInput);
         }
         let entry = pcb_guard
             .fd_table
@@ -1692,10 +1635,69 @@ fn sys_mmap(
         if !matches!(entry.kind, FdKind::File) {
             return Err(AxError::InvalidInput);
         }
-        let file = memfs::read_all(&entry.path).ok_or(AxError::NotFound)?;
+        Some(memfs::read_all(&entry.path).ok_or(AxError::NotFound)?)
+    };
+
+    let mut aspace = pcb_guard.aspace.lock();
+    let start = if let Some(range) = fixed_range {
+        if no_replace {
+            if aspace.find_free_area(range.start, aligned_length, range) != Some(range.start) {
+                return Err(AxError::AlreadyExists);
+            }
+        } else {
+            aspace.unmap(range.start, aligned_length)?;
+        }
+        range.start
+    } else {
+        let arena_base = layout::user_mmap_base();
+        let arena_top = layout::user_mmap_top();
+        let limit = VirtAddrRange { start: arena_base, end: arena_top };
+        let find_free = |from: VirtAddr| {
+            aspace.find_free_area(from, aligned_length, limit).filter(|&start| {
+                start.checked_add(aligned_length).is_some_and(|end| end <= arena_top)
+            })
+        };
+        let hint = VirtAddr::from_usize(addr).align_down_4k();
+        let from_hint = if hint >= arena_base && hint < arena_top {
+            find_free(hint).filter(|&start| start == hint)
+        } else {
+            None
+        };
+        // Search from the high-water mark first, then reuse holes in the arena.
+        from_hint
+            .or_else(|| {
+                let preferred = pcb_guard.mmap_top.max(arena_base);
+                if preferred < arena_top {
+                    find_free(preferred)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| find_free(arena_base))
+            .ok_or(AxError::NoMemory)?
+    };
+
+    // Perform the mapping. Anonymous regions are mapped *without* physical
+    // pages (like Linux): the pages are handed out on the first access, which
+    // keeps a large `malloc()`/thread-stack reservation from failing just
+    // because the whole range does not fit into RAM at once. File-backed
+    // mappings are populated eagerly because the file contents are copied in
+    // below.
+    if is_anonymous && (flags & MAP_SHARED) != 0 {
+        aspace.map_shared(start, aligned_length, map_flags)?;
+    } else {
+        aspace.map_alloc(start, aligned_length, map_flags, file.is_some())?;
+    }
+    let map_end = start + aligned_length;
+
+    // File-backed mapping: copy the requested file range into the pages.
+    if let Some(file) = file {
         if offset < file.len() {
             let n = aligned_length.min(file.len() - offset);
-            aspace.write(start, &file[offset..offset + n])?;
+            if let Err(err) = aspace.write(start, &file[offset..offset + n]) {
+                aspace.unmap(start, aligned_length)?;
+                return Err(err.into());
+            }
         }
     }
     drop(aspace);
@@ -1713,10 +1715,10 @@ fn sys_mmap(
 
 /// sys_munmap: Unmap memory from the process address space.
 fn sys_munmap(addr: usize, length: usize) -> AxResult<isize> {
+    let aligned_length = mapping_length(length)?;
+    let start = user_mapping_range(addr, aligned_length)?.start;
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
-    let start = VirtAddr::from_usize(addr).align_down_4k();
-    let aligned_length = memory_addr::align_up_4k(length);
     pcb_guard.aspace.lock().unmap(start, aligned_length)?;
     axlog::debug!("munmap: addr={:#x}, len={:#x}", start.as_usize(), aligned_length);
     Ok(0)
@@ -1726,22 +1728,15 @@ fn sys_munmap(addr: usize, length: usize) -> AxResult<isize> {
 ///
 /// Changes the protection flags for the memory pages in the specified range.
 fn sys_mprotect(addr: usize, length: usize, prot: usize) -> AxResult<isize> {
-    if length == 0 {
-        return Err(AxError::InvalidInput);
-    }
-
+    let aligned_length = mapping_length(length)?;
+    let start = user_mapping_range(addr, aligned_length)?.start;
+    let map_flags = user_mapping_flags(prot)?;
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
-    let start = VirtAddr::from_usize(addr).align_down_4k();
-    let aligned_length = memory_addr::align_up_4k(length);
-
-    let mut map_flags = axhal::paging::MappingFlags::empty();
-    if prot & PROT_READ != 0 { map_flags |= MappingFlags::READ; }
-    if prot & PROT_WRITE != 0 { map_flags |= MappingFlags::WRITE; }
-    if prot & PROT_EXEC != 0 { map_flags |= MappingFlags::EXECUTE; }
-    map_flags |= MappingFlags::USER;
-
     let mut aspace = pcb_guard.aspace.lock();
+    if !aspace.can_access_range(start, aligned_length, MappingFlags::USER) {
+        return Err(AxError::NoMemory);
+    }
     aspace.protect(start, aligned_length, map_flags)?;
 
     axlog::debug!(
@@ -1752,9 +1747,41 @@ fn sys_mprotect(addr: usize, length: usize, prot: usize) -> AxResult<isize> {
     Ok(0)
 }
 
+fn sys_madvise(addr: usize, length: usize, advice: usize) -> AxResult<isize> {
+    const MADV_PAGEOUT: usize = 21;
+    if advice != MADV_PAGEOUT || length == 0 {
+        return Ok(0);
+    }
+    let range = user_mapping_range(addr, mapping_length(length)?)?;
+    let pcb = current_pcb();
+    pcb.lock().aspace.lock().page_out(range)?;
+    Ok(0)
+}
+
 // ============================================================
 // I/O syscalls
 // ============================================================
+
+fn prepare_user_buffer(
+    aspace: &mut AddrSpace,
+    start: VirtAddr,
+    len: usize,
+    access: MappingFlags,
+) -> AxResult<()> {
+    let end = start.checked_add(len).ok_or(AxError::BadAddress)?;
+    let access = access | MappingFlags::USER;
+    if end > aspace.end() || !aspace.can_access_range(start, len, access) {
+        return Err(AxError::BadAddress);
+    }
+    let pages = PageIter4K::new(start.align_down_4k(), end.align_up_4k())
+        .ok_or(AxError::BadAddress)?;
+    for page in pages {
+        if aspace.query(page).is_err() && !aspace.handle_page_fault(page, access) {
+            return Err(AxError::NoMemory);
+        }
+    }
+    Ok(())
+}
 
 /// Copy a user buffer into kernel memory.
 fn read_user_vec(
@@ -1765,11 +1792,11 @@ fn read_user_vec(
     if len == 0 {
         return Ok(Vec::new());
     }
+    let mut aspace = pcb_guard.aspace.lock();
+    let start = VirtAddr::from_usize(ptr);
+    prepare_user_buffer(&mut aspace, start, len, MappingFlags::READ)?;
     let mut buf = alloc::vec![0u8; len];
-    pcb_guard
-        .aspace
-        .lock()
-        .read(VirtAddr::from_usize(ptr), &mut buf)?;
+    aspace.read(start, &mut buf)?;
     Ok(buf)
 }
 
@@ -1778,10 +1805,13 @@ fn write_user_bytes(
     ptr: usize,
     data: &[u8],
 ) -> AxResult<()> {
-    pcb_guard
-        .aspace
-        .lock()
-        .write(VirtAddr::from_usize(ptr), data)?;
+    if data.is_empty() {
+        return Ok(());
+    }
+    let mut aspace = pcb_guard.aspace.lock();
+    let start = VirtAddr::from_usize(ptr);
+    prepare_user_buffer(&mut aspace, start, data.len(), MappingFlags::WRITE)?;
+    aspace.write(start, data)?;
     Ok(())
 }
 

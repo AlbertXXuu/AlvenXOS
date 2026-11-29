@@ -1,17 +1,23 @@
 use alloc::collections::BTreeSet;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
 use axerrno::{AxError, AxResult, ax_err};
+use axalloc::global_allocator;
 use axhal::mem::phys_to_virt;
-use axhal::paging::{MappingFlags, PageTable};
+use axhal::paging::{MappingFlags, PageSize, PageTable};
 use axhal::trap::PageFaultFlags;
 use memory_addr::{
     MemoryAddr, PAGE_SIZE_4K, PageIter4K, PhysAddr, VirtAddr, VirtAddrRange, is_aligned_4k,
 };
 use memory_set::{MemoryArea, MemorySet};
 
-use crate::backend::{Backend, alloc_frame, dealloc_frame};
+use crate::backend::compressed::{self, CompressedPages};
+use crate::backend::{
+    Backend, LazyBacking, PageSource, alloc_frame, dealloc_frame, materialize_zero_page, pte_flags,
+    zero_frame,
+};
 use crate::cow;
 use crate::mapping_err_to_ax_err;
 
@@ -20,15 +26,13 @@ pub struct AddrSpace {
     va_range: VirtAddrRange,
     areas: MemorySet<Backend>,
     pt: PageTable,
-    /// 阶段 8: pages that are currently shared copy-on-write with another
-    /// address space (4K-aligned virtual addresses).
-    ///
-    /// A page listed here is mapped **read-only** in this page table even
-    /// though its [`MemoryArea`] says it is writable; the first store takes a
-    /// page fault and [`AddrSpace::handle_cow_fault`] makes a private copy. The
-    /// set is what tells a "temporarily write-protected by fork" page apart
-    /// from a page an `mprotect(PROT_READ)` really made read-only.
+    /// Virtual pages whose frames were shared by fork. Their PTEs deny writes.
+    /// The area flags say whether a store fault may make a private copy.
     cow_pages: BTreeSet<usize>,
+    /// Private anonymous pages with their contents stored out of the page table.
+    compressed_pages: CompressedPages,
+    /// The next page expected at the end of a sequential compressed read.
+    compressed_read_next: Option<VirtAddr>,
 }
 
 impl AddrSpace {
@@ -64,8 +68,9 @@ impl AddrSpace {
 
     /// Checks if the address space contains the given address range.
     pub fn contains_range(&self, start: VirtAddr, size: usize) -> bool {
-        self.va_range
-            .contains_range(VirtAddrRange::from_start_size(start, size))
+        start
+            .checked_add(size)
+            .is_some_and(|end| self.va_range.contains_range(VirtAddrRange { start, end }))
     }
 
     /// Creates a new empty address space.
@@ -75,6 +80,8 @@ impl AddrSpace {
             areas: MemorySet::new(),
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
             cow_pages: BTreeSet::new(),
+            compressed_pages: CompressedPages::default(),
+            compressed_read_next: None,
         })
     }
 
@@ -227,6 +234,37 @@ impl AddrSpace {
         flags: MappingFlags,
         populate: bool,
     ) -> AxResult {
+        self.map_with_backend(start, size, flags, Backend::new_alloc(populate))
+    }
+
+    /// Reserves an anonymous mapping whose physical pages are shared across fork.
+    pub fn map_shared(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {
+        self.map_with_backend(start, size, flags, Backend::new_shared())
+    }
+
+    /// Reserves private pages initialized from `source` on first access.
+    pub fn map_image(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+        source: Arc<dyn PageSource>,
+    ) -> AxResult {
+        self.map_with_backend(
+            start,
+            size,
+            flags,
+            Backend::new_lazy(LazyBacking::Image(source)),
+        )
+    }
+
+    fn map_with_backend(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+        backend: Backend,
+    ) -> AxResult {
         if !self.contains_range(start, size) {
             return ax_err!(InvalidInput, "address out of range");
         }
@@ -234,32 +272,19 @@ impl AddrSpace {
             return ax_err!(InvalidInput, "address not aligned");
         }
 
-        let area = MemoryArea::new(start, size, flags, Backend::new_alloc(populate));
+        let area = MemoryArea::new(start, size, flags, backend);
         self.areas
             .map(area, &mut self.pt, false)
             .map_err(mapping_err_to_ax_err)?;
         Ok(())
     }
 
-    /// 阶段 8: makes `self` a copy-on-write copy of `parent` in `[start, end)`.
+    /// Inherits the parent's mappings in `[start, end)` during fork.
     ///
-    /// No user data is copied. For every page of `parent` that is mapped in
-    /// that range this:
-    ///
-    /// 1. creates the child's [`MemoryArea`] with the parent's *logical*
-    ///    permissions (so a later COW break restores them),
-    /// 2. maps the very same physical frame into the child, read-only,
-    /// 3. write-protects the parent's page table entry as well,
-    /// 4. records the page in `cow_pages` of both address spaces and bumps the
-    ///    frame's reference count (see [`crate::cow`]).
-    ///
-    /// Pages that are not present in the parent are simply left unmapped in the
-    /// child, so holes stay holes. A page the child already maps (overlapping
-    /// ranges, e.g. a program whose heap overlaps the interpreter area) is
-    /// skipped, never shared twice.
-    ///
-    /// The parent must be locked by the caller: this writes to its page table
-    /// *and* to its `cow_pages` set.
+    /// A child area inherits the parent permissions. Only resident pages
+    /// receive PTEs. Private areas use copy-on-write. Shared areas retain
+    /// their backing object even when neither process has touched a page yet.
+    /// Existing child mappings are preserved.
     pub fn fork_cow_range(
         &mut self,
         parent: &mut AddrSpace,
@@ -270,143 +295,217 @@ impl AddrSpace {
             return Ok(());
         }
 
-        // Snapshot of what is going to be shared: (vaddr, paddr, logical flags).
-        // The parent's page table must not be borrowed while the child's areas
-        // and entries are created.
-        let mut shared: Vec<(VirtAddr, PhysAddr, MappingFlags)> = Vec::new();
-        // Ranges the parent has mapped but not touched yet (lazily populated
-        // anonymous mappings / heap). They have no frame to share, so the child
-        // only inherits the *descriptor* and fills its own pages on demand.
-        let mut gaps: Vec<(VirtAddr, usize, MappingFlags)> = Vec::new();
         let start = start.align_down_4k();
         let end = end.align_up_4k();
-        // Walk the parent's *areas* instead of the whole address range page by
-        // page: the `mmap()` arena of a dynamically linked program sits far
-        // above its heap, and the free space in between must not cost anything
-        // here.
-        let areas: Vec<(VirtAddr, VirtAddr, MappingFlags)> = parent
-            .areas
-            .iter()
-            .filter_map(|area| {
-                let a_start = area.va_range().start;
-                let a_end = area.va_range().end;
-                if a_end <= start || a_start >= end {
-                    return None;
+        let mut gaps = Vec::new();
+        let mut next = start;
+        for area in self.areas.iter() {
+            if area.end() <= next {
+                continue;
+            }
+            if area.start() >= end {
+                break;
+            }
+            if next < area.start() {
+                gaps.push(VirtAddrRange { start: next, end: area.start() });
+            }
+            next = area.end();
+        }
+        if next < end {
+            gaps.push(VirtAddrRange { start: next, end });
+        }
+
+        // Both streams are sorted by address. Copy only the intersections
+        // between the parent's areas and the child's unoccupied ranges.
+        let mut gaps = gaps.into_iter().peekable();
+        for area in parent.areas.iter() {
+            while let Some(&gap) = gaps.peek() {
+                if gap.end <= area.start() {
+                    gaps.next();
+                    continue;
                 }
-                Some((
-                    if a_start < start { start } else { a_start },
-                    if a_end > end { end } else { a_end },
-                    area.flags(),
-                ))
-            })
-            .collect();
-        for (a_start, a_end, flags) in areas {
-            let mut gap: Option<(VirtAddr, usize, MappingFlags)> = None;
-            let mut va = a_start;
-            while va < a_end {
-                if let Ok((paddr, pte_flags, _)) = parent.pt.query(va) {
-                    if let Some(g) = gap.take() {
-                        gaps.push(g);
-                    }
-                    // The permissions of the mapping are what the PTE says -- with
-                    // one exception: a page that an *earlier* fork already shared
-                    // is read-only in the page table while it is still logically
-                    // writable, which is exactly what `cow_pages` records.
-                    let mut logical = pte_flags;
-                    if flags.contains(MappingFlags::WRITE)
-                        && parent.cow_pages.contains(&va.as_usize())
-                    {
-                        logical |= MappingFlags::WRITE;
-                    }
-                    shared.push((va, paddr, logical));
+                if gap.start >= area.end() {
+                    break;
+                }
+                let range = VirtAddrRange {
+                    start: gap.start.max(area.start()),
+                    end: gap.end.min(area.end()),
+                };
+                let logical = area.flags();
+                let backend = area.backend().fork_lazy();
+                let shared = backend.is_shared();
+                let child_flags = pte_flags(if shared {
+                    logical
                 } else {
-                    match gap {
-                        Some((gs, gl, _)) => gap = Some((gs, gl + PAGE_SIZE_4K, flags)),
-                        None => gap = Some((va, PAGE_SIZE_4K, flags)),
+                    logical - MappingFlags::WRITE
+                });
+                self.areas
+                    .map(
+                        MemoryArea::new(range.start, range.size(), logical, backend.clone()),
+                        &mut self.pt,
+                        false,
+                    )
+                    .map_err(mapping_err_to_ax_err)?;
+                self.compressed_pages.inherit(&parent.compressed_pages, range);
+
+                let mut parent_cursor = parent.pt.cursor();
+                let mut child_cursor = self.pt.cursor();
+                area.backend().for_each_resident(range, |page| {
+                    let (frame, _, PageSize::Size4K) =
+                        parent_cursor.query(page).map_err(|_| AxError::BadState)?
+                    else {
+                        return Err(AxError::BadState);
+                    };
+                    if frame == zero_frame() {
+                        // The new area can fault in the zero frame itself.
+                        return Ok(());
                     }
-                }
-                va += PAGE_SIZE_4K;
-            }
-            if let Some(g) = gap.take() {
-                gaps.push(g);
-            }
-        }
-        if shared.is_empty() && gaps.is_empty() {
-            return Ok(());
-        }
-
-        // 0. Lazy (never touched) parts of the parent become lazily populated
-        // areas of the child, so that they fault in a private zero page later.
-        for &(gstart, gsize, gflags) in gaps.iter() {
-            if self.areas.find(gstart).is_some() {
-                continue;
-            }
-            let area = MemoryArea::new(gstart, gsize, gflags, Backend::new_alloc(false));
-            self.areas
-                .map(area, &mut self.pt, false)
-                .map_err(mapping_err_to_ax_err)?;
-        }
-        if shared.is_empty() {
-            return Ok(());
-        }
-        // Never share a page twice: a page the child already maps (the caller's
-        // ranges may overlap, e.g. a heap that reaches into the interpreter
-        // area) keeps the mapping it got from the earlier range.
-        shared.retain(|&(va, _, _)| self.pt.query(va).is_err());
-        if shared.is_empty() {
-            return Ok(());
-        }
-
-        // 1. Area descriptors for the child.
-        for &(va, _, logical) in shared.iter() {
-            if self.areas.find(va).is_some() {
-                continue;
-            }
-            let area = MemoryArea::new(va, PAGE_SIZE_4K, logical, Backend::new_alloc(false));
-            self.areas
-                .map(area, &mut self.pt, false)
-                .map_err(mapping_err_to_ax_err)?;
-        }
-
-        // 2. Point the child's entries at the parent's frames, read-only.
-        {
-            let mut child_cursor = self.pt.cursor();
-            for &(va, paddr, logical) in shared.iter() {
-                let private_flags = logical - MappingFlags::WRITE;
-                if let Err(e) = child_cursor.remap(va, paddr, private_flags) {
-                    error!("fork_cow_range: remap {:#x} failed: {:?}", va.as_usize(), e);
-                    return ax_err!(BadState, "failed to share a COW page");
-                }
-            }
-        }
-
-        // 3. Write-protect the parent and account the shared frames.
-        {
-            let mut parent_cursor = parent.pt.cursor();
-            for &(va, paddr, logical) in shared.iter() {
-                if logical.contains(MappingFlags::WRITE) {
-                    let private_flags = logical - MappingFlags::WRITE;
-                    if let Err(e) = parent_cursor.protect(va, private_flags) {
-                        error!(
-                            "fork_cow_range: write-protect {:#x} failed: {:?}",
-                            va.as_usize(),
-                            e
-                        );
-                        return ax_err!(BadState, "failed to write-protect a COW page");
+                    if !shared
+                        && logical.contains(MappingFlags::WRITE)
+                        && !parent.cow_pages.contains(&page.as_usize())
+                    {
+                        parent_cursor.protect(page, child_flags).map_err(|_| AxError::BadState)?;
+                        parent.cow_pages.insert(page.as_usize());
                     }
-                }
-                cow::share_frame(paddr);
-            }
-        }
 
-        // 4. Remember the pages that may fault on a later store.
-        for &(va, _, logical) in shared.iter() {
-            if logical.contains(MappingFlags::WRITE) {
-                self.cow_pages.insert(va.as_usize());
-                parent.cow_pages.insert(va.as_usize());
+                    child_cursor
+                        .map(page, frame, PageSize::Size4K, child_flags)
+                        .map_err(|_| AxError::NoMemory)?;
+                    backend.record_resident(page);
+                    if !shared {
+                        // Account the child PTE even if the next page fails to map.
+                        cow::share_frame(frame);
+                        self.cow_pages.insert(page.as_usize());
+                        parent.cow_pages.insert(page.as_usize());
+                    }
+                    Ok(())
+                })?;
+                if gap.end > area.end() {
+                    break;
+                }
+                gaps.next();
             }
         }
         Ok(())
+    }
+
+    /// Reclaims compressible private pages in a range chosen by the program.
+    pub fn page_out(&mut self, range: VirtAddrRange) -> AxResult {
+        if range.is_empty() {
+            return Ok(());
+        }
+        if !range.start.is_aligned_4k() || !range.end.is_aligned_4k() {
+            return ax_err!(InvalidInput, "page-out range is not aligned");
+        }
+        if !self.can_access_range(range.start, range.size(), MappingFlags::USER) {
+            return ax_err!(NoMemory, "page-out range includes an unmapped page");
+        }
+        // A per-page IRQ guard serializes snapshots on one CPU. Using this
+        // path across harts also requires a remote TLB shootdown.
+        if axhal::cpu_num() != 1 {
+            return Ok(());
+        }
+        self.compressed_read_next = None;
+
+        for area in self.areas.iter() {
+            let Backend::Lazy { resident, backing: LazyBacking::Anonymous } = area.backend() else {
+                continue;
+            };
+            let mut next = range.start.max(area.start());
+            let end = range.end.min(area.end());
+            while next < end {
+                let mut resident = resident.lock();
+                let Some(page) = resident.range(next..end).next().copied() else {
+                    break;
+                };
+                next = page + PAGE_SIZE_4K;
+                let (frame, _, PageSize::Size4K) =
+                    self.pt.query(page).map_err(|_| AxError::BadState)?
+                else {
+                    return Err(AxError::BadState);
+                };
+                if frame == zero_frame() || self.cow_pages.contains(&page.as_usize()) {
+                    continue;
+                }
+
+                // Leave room to grow the byte allocator on demand.
+                let allocator = global_allocator();
+                let free_heap = allocator.available_bytes();
+                if free_heap < PAGE_SIZE_4K
+                    && allocator.available_pages()
+                        < (free_heap + allocator.used_bytes()).next_power_of_two() / PAGE_SIZE_4K
+                {
+                    return Ok(());
+                }
+                // SAFETY: this is a resident 4K frame. On one CPU, the IRQ
+                // guard prevents another task from writing while it is copied.
+                let bytes = unsafe { &*(phys_to_virt(frame).as_ptr() as *const [u8; PAGE_SIZE_4K]) };
+                let Some(data) = compressed::compress(bytes) else {
+                    continue;
+                };
+                self.compressed_pages.insert(page, data);
+                if self.pt.cursor().unmap(page).is_err() {
+                    self.compressed_pages.remove(page);
+                    return Err(AxError::BadState);
+                }
+                resident.remove(&page);
+                dealloc_frame(frame);
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores a compressed page plus up to `ahead` neighbors in the same area.
+    /// Returns the first unrestored address. Once the first page is restored,
+    /// running out of pages during read-ahead does not fail the original fault.
+    fn restore_compressed_pages(&mut self, start: VirtAddr, ahead: usize) -> AxResult<VirtAddr> {
+        let area = self.areas.find(start).ok_or(AxError::BadAddress)?;
+        let flags = pte_flags(area.flags());
+        let mut cursor = self.pt.cursor();
+        let mut next = start;
+        for _ in 0..=ahead {
+            if next >= area.end() {
+                break;
+            }
+            let Some(data) = self.compressed_pages.get(next) else {
+                break;
+            };
+            let Some(frame) = alloc_frame(true) else {
+                break;
+            };
+            // SAFETY: the allocator returned an initialized, private frame.
+            let bytes = unsafe {
+                &mut *(phys_to_virt(frame).as_mut_ptr() as *mut [u8; PAGE_SIZE_4K])
+            };
+            compressed::decompress(data, bytes);
+            if cursor.map(next, frame, PageSize::Size4K, flags).is_err() {
+                dealloc_frame(frame);
+                break;
+            }
+            area.backend().record_resident(next);
+            self.compressed_pages.remove(next);
+            next += PAGE_SIZE_4K;
+        }
+        if next == start {
+            Err(AxError::NoMemory)
+        } else {
+            Ok(next)
+        }
+    }
+
+    fn restore_compressed_fault(&mut self, page: VirtAddr, access: MappingFlags) -> bool {
+        const MAX_READ_AHEAD: usize = 15;
+        let read = access.contains(MappingFlags::READ)
+            && !access.intersects(MappingFlags::WRITE | MappingFlags::EXECUTE);
+        let ahead = if read && self.compressed_read_next == Some(page) {
+            // Attempt at most a small fraction of the currently free frames.
+            (global_allocator().available_pages() / 64).min(MAX_READ_AHEAD)
+        } else {
+            0
+        };
+        let restored = self.restore_compressed_pages(page, ahead);
+        self.compressed_read_next = if read { restored.as_ref().ok().copied() } else { None };
+        restored.is_ok()
     }
 
     /// 阶段 8: handles a store fault on a copy-on-write page.
@@ -416,11 +515,7 @@ impl AddrSpace {
     /// `false` for an ordinary page fault, which the caller has to treat as a
     /// real fault (SIGSEGV).
     ///
-    /// Only writes get here, and only pages listed in `cow_pages`: a page that
-    /// an `mprotect(PROT_READ)` really made read-only is *not* in the set and
-    /// therefore still faults through to `SIGSEGV`. The check-and-copy is not
-    /// per-page locked; that is safe on a single hart, where the trap handler
-    /// runs with interrupts disabled (the runner boots with `-smp 1`).
+    /// The memory area's logical permissions must allow the faulting write.
     pub fn handle_cow_fault(&mut self, vaddr: VirtAddr) -> bool {
         if !self.va_range.contains(vaddr) {
             return false;
@@ -429,10 +524,16 @@ impl AddrSpace {
         if !self.cow_pages.contains(&va.as_usize()) {
             return false;
         }
+        let Some(area) = self.areas.find(va) else {
+            return false;
+        };
+        if !area.flags().contains(MappingFlags::WRITE) {
+            return false;
+        }
         self.break_cow(va)
     }
 
-    /// Gives this address space a private writable copy of the COW page `va`.
+    /// Gives this address space a private copy of the COW page `va`.
     fn break_cow(&mut self, va: VirtAddr) -> bool {
         let (paddr, _, page_size) = match self.pt.query(va) {
             Ok(mapped) => mapped,
@@ -462,7 +563,7 @@ impl AddrSpace {
             );
         }
 
-        if let Err(e) = self.pt.cursor().remap(va, frame, flags) {
+        if let Err(e) = self.pt.cursor().remap(va, frame, pte_flags(flags)) {
             error!("cow: remap {:#x} failed: {:?}", va.as_usize(), e);
             dealloc_frame(frame);
             return false;
@@ -491,19 +592,17 @@ impl AddrSpace {
     /// then has to fail the operation instead of touching a frame that is still
     /// shared with another address space.
     fn break_cow_range(&mut self, start: VirtAddr, size: usize) -> bool {
-        if self.cow_pages.is_empty() {
+        if size == 0 || self.cow_pages.is_empty() {
             return true;
         }
-        let mut ok = true;
-        let mut va = start.align_down_4k();
-        let end = (start + size).align_up_4k();
-        while va < end {
-            if self.cow_pages.contains(&va.as_usize()) && !self.break_cow(va) {
-                ok = false;
+        let start_page = start.align_down_4k().as_usize();
+        let end = start + size;
+        while let Some(page) = self.cow_pages.range(start_page..end.as_usize()).next().copied() {
+            if !self.break_cow(VirtAddr::from_usize(page)) {
+                return false;
             }
-            va += PAGE_SIZE_4K;
         }
-        ok
+        true
     }
 
     /// 阶段 8: forgets the COW bookkeeping of `[start, start + size)`.
@@ -514,14 +613,13 @@ impl AddrSpace {
     /// set, which could otherwise "resurrect" a COW state for a later mapping of
     /// the same address.
     fn forget_cow_range(&mut self, start: VirtAddr, size: usize) {
-        if self.cow_pages.is_empty() {
+        if size == 0 || self.cow_pages.is_empty() {
             return;
         }
-        let mut va = start.align_down_4k();
-        let end = (start + size).align_up_4k();
-        while va < end {
-            self.cow_pages.remove(&va.as_usize());
-            va += PAGE_SIZE_4K;
+        let start_page = start.align_down_4k().as_usize();
+        let end = start + size;
+        while let Some(page) = self.cow_pages.range(start_page..end.as_usize()).next().copied() {
+            self.cow_pages.remove(&page);
         }
     }
 
@@ -541,39 +639,55 @@ impl AddrSpace {
             .unmap(start, size, &mut self.pt)
             .map_err(mapping_err_to_ax_err)?;
         self.forget_cow_range(start, size);
+        self.compressed_pages.remove_range(VirtAddrRange::from_start_size(start, size));
+        self.compressed_read_next = None;
         Ok(())
     }
 
-    /// To process data in this area with the given function.
-    ///
-    /// Now it supports reading and writing data in the given interval.
+    /// Visits the portion of each virtual page covered by a byte buffer.
     fn process_area_data<F>(&self, start: VirtAddr, size: usize, mut f: F) -> AxResult
     where
-        F: FnMut(VirtAddr, usize, usize),
+        F: FnMut(VirtAddr, usize, usize, usize) -> AxResult,
     {
         if !self.contains_range(start, size) {
             return ax_err!(InvalidInput, "address out of range");
         }
-        let mut cnt = 0;
-        // If start is aligned to 4K, start_align_down will be equal to start_align_up.
+        if size == 0 {
+            return Ok(());
+        }
+        let mut offset = 0;
+        let first_page = start.align_down_4k();
         let end_align_up = (start + size).align_up_4k();
-        for vaddr in PageIter4K::new(start.align_down_4k(), end_align_up)
-            .expect("Failed to create page iterator")
-        {
-            let (mut paddr, _, _) = self.pt.query(vaddr).map_err(|_| AxError::BadAddress)?;
+        for page in PageIter4K::new(first_page, end_align_up).ok_or(AxError::BadAddress)? {
+            let page_offset = if page == first_page {
+                start.align_offset_4k()
+            } else {
+                0
+            };
+            let len = (size - offset).min(PAGE_SIZE_4K - page_offset);
+            f(page, page_offset, offset, len)?;
+            offset += len;
+        }
+        Ok(())
+    }
 
-            let mut copy_size = (size - cnt).min(PAGE_SIZE_4K);
-
-            if copy_size == 0 {
-                break;
+    fn read_page(&self, page: VirtAddr, page_offset: usize, dest: &mut [u8]) -> AxResult {
+        if let Ok((frame, _, _)) = self.pt.query(page) {
+            // SAFETY: the frame is present and the copy stays within the page.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    phys_to_virt(frame + page_offset).as_ptr(),
+                    dest.as_mut_ptr(),
+                    dest.len(),
+                );
             }
-            if vaddr == start.align_down_4k() && start.align_offset_4k() != 0 {
-                let align_offset = start.align_offset_4k();
-                copy_size = copy_size.min(PAGE_SIZE_4K - align_offset);
-                paddr += align_offset;
-            }
-            f(phys_to_virt(paddr), cnt, copy_size);
-            cnt += copy_size;
+        } else if let Some(data) = self.compressed_pages.get(page) {
+            compressed::read(data, page_offset, dest);
+        } else if let Some(source) = self.areas.find(page).and_then(|area| area.backend().page_source()) {
+            dest.fill(0);
+            source.copy_to(page + page_offset, dest);
+        } else {
+            return Err(AxError::BadAddress);
         }
         Ok(())
     }
@@ -585,8 +699,8 @@ impl AddrSpace {
     /// * `start` - The start virtual address to read.
     /// * `buf` - The buffer to store the data.
     pub fn read(&self, start: VirtAddr, buf: &mut [u8]) -> AxResult {
-        self.process_area_data(start, buf.len(), |src, offset, read_size| unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), buf.as_mut_ptr().add(offset), read_size);
+        self.process_area_data(start, buf.len(), |page, page_offset, offset, len| {
+            self.read_page(page, page_offset, &mut buf[offset..offset + len])
         })
     }
 
@@ -602,11 +716,53 @@ impl AddrSpace {
     /// user PTE permissions and would otherwise write into the frame shared with
     /// the forking parent as well.
     pub fn write(&mut self, start: VirtAddr, buf: &[u8]) -> AxResult {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if !self.contains_range(start, buf.len()) {
+            return ax_err!(InvalidInput, "address out of range");
+        }
         if !self.break_cow_range(start, buf.len()) {
             return ax_err!(NoMemory, "cannot break COW for a kernel write");
         }
-        self.process_area_data(start, buf.len(), |dst, offset, write_size| unsafe {
-            core::ptr::copy_nonoverlapping(buf.as_ptr().add(offset), dst.as_mut_ptr(), write_size);
+        // Direct kernel copies bypass PTE write permissions.
+        let end = (start + buf.len()).align_up_4k();
+        for page in PageIter4K::new(start.align_down_4k(), end).ok_or(AxError::BadAddress)? {
+            if self.compressed_pages.get(page).is_some() {
+                self.restore_compressed_pages(page, 0)?;
+                continue;
+            }
+            let Ok((frame, _, _)) = self.pt.query(page) else {
+                let area = self.areas.find(page).ok_or(AxError::BadAddress)?;
+                if area.backend().page_source().is_none() {
+                    return Err(AxError::BadAddress);
+                }
+                if !area.backend().handle_page_fault(
+                    page, area.flags(), MappingFlags::WRITE, &mut self.pt,
+                ) {
+                    return Err(AxError::NoMemory);
+                }
+                continue;
+            };
+            if frame == zero_frame() {
+                let area = self.areas.find(page).ok_or(AxError::BadAddress)?;
+                if !materialize_zero_page(page, pte_flags(area.flags()), &mut self.pt) {
+                    return ax_err!(NoMemory, "cannot allocate a private zero page");
+                }
+            }
+        }
+        self.process_area_data(start, buf.len(), |page, page_offset, offset, len| {
+            let (frame, _, _) = self.pt.query(page).map_err(|_| AxError::BadAddress)?;
+            // SAFETY: write preparation above materialized the private frame,
+            // and this copy stays within its bounds.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    buf.as_ptr().add(offset),
+                    phys_to_virt(frame + page_offset).as_mut_ptr(),
+                    len,
+                );
+            }
+            Ok(())
         })
     }
 
@@ -622,14 +778,8 @@ impl AddrSpace {
             return ax_err!(InvalidInput, "address not aligned");
         }
 
-        // 阶段 8: a COW page must not simply be re-protected -- if the new flags
-        // allow writes, the frame would become writable in the forking process
-        // too, and if they forbid them the page would stay in `cow_pages` while
-        // a later COW break would hand back a *writable* copy again. Give this
-        // address space a private copy first (read-only or not), then apply the
-        // requested protection to that copy.
-        if !self.break_cow_range(start, size) && flags.contains(MappingFlags::WRITE) {
-            // The copy failed: never make a still-shared frame writable.
+        // A writable PTE must point at a private frame.
+        if flags.contains(MappingFlags::WRITE) && !self.break_cow_range(start, size) {
             return ax_err!(NoMemory, "cannot break COW for mprotect");
         }
 
@@ -653,6 +803,7 @@ impl AddrSpace {
                 &mut self.pt,
             )
             .map_err(mapping_err_to_ax_err)?;
+        self.compressed_read_next = None;
         Ok(())
     }
 
@@ -660,6 +811,8 @@ impl AddrSpace {
     pub fn clear(&mut self) {
         self.areas.clear(&mut self.pt).unwrap();
         self.cow_pages.clear();
+        self.compressed_pages.clear();
+        self.compressed_read_next = None;
     }
 
     /// Checks whether an access to the specified memory region is valid.
@@ -708,19 +861,22 @@ impl AddrSpace {
         // 阶段 8: a store into a page that fork() shared copy-on-write is not a
         // real fault -- give this address space its own copy and let the
         // instruction be retried.
-        if access_flags.contains(MappingFlags::WRITE) {
-            let va = vaddr.align_down_4k();
-            if self.cow_pages.contains(&va.as_usize()) {
-                return self.break_cow(va);
-            }
+        if access_flags.contains(MappingFlags::WRITE)
+            && self.cow_pages.contains(&vaddr.align_down_4k().as_usize())
+        {
+            return self.handle_cow_fault(vaddr);
         }
         if let Some(area) = self.areas.find(vaddr) {
             let orig_flags = area.flags();
             let access_flags = MappingFlags::from_bits_truncate(access_flags.bits());
             if orig_flags.contains(access_flags) {
+                let page = vaddr.align_down_4k();
+                if self.compressed_pages.get(page).is_some() {
+                    return self.restore_compressed_fault(page, access_flags);
+                }
                 return area
                     .backend()
-                    .handle_page_fault(vaddr, orig_flags, &mut self.pt);
+                    .handle_page_fault(vaddr, orig_flags, access_flags, &mut self.pt);
             }
         }
         false

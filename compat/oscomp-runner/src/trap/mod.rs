@@ -346,28 +346,25 @@ pub fn trap_handler() -> ! {
 
 /// Return from trap to user mode.
 ///
-/// Before jumping to the __restore trampoline, we must save the current
-/// kernel stack pointer into the trap context (offset 35*8 = kernel_sp).
-/// When the next trap occurs, __alltraps loads this value as the kernel
-/// stack pointer (sp) before jumping to trap_handler.
+/// Each user trap starts at the task's kernel stack top. The trampoline
+/// discards the current Rust frames when it jumps back to user mode.
 #[unsafe(no_mangle)]
 pub fn trap_return() -> ! {
     disable_supervisor_interrupt();
     set_user_trap_entry();
 
-    // Save the current kernel stack pointer into this task's trap context,
-    // then flush the context to the user's trap context page.
-    let current_sp: usize;
+    let stack_top = axtask::current()
+        .kernel_stack_top()
+        .expect("a user task must have a kernel stack");
     let current_tp: usize;
     let current_gp: usize;
     unsafe {
-        asm!("mv {}, sp", out(reg) current_sp);
         asm!("mv {}, tp", out(reg) current_tp);
         asm!("mv {}, gp", out(reg) current_gp);
     }
     {
         let cx = crate::task::current_trap_cx();
-        cx.kernel_sp = current_sp;
+        cx.kernel_sp = stack_top.as_usize();
         cx.kernel_tp = current_tp;
         cx.kernel_gp = current_gp;
     }

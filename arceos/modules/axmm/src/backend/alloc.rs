@@ -1,9 +1,11 @@
+use alloc::{collections::BTreeSet, sync::Arc};
 use axalloc::global_allocator;
 use axhal::mem::{phys_to_virt, virt_to_phys};
 use axhal::paging::{MappingFlags, PageSize, PageTable};
-use memory_addr::{MemoryAddr, PAGE_SIZE_4K, PageIter4K, PhysAddr, VirtAddr};
+use kspin::SpinNoIrq;
+use memory_addr::{PAGE_SIZE_4K, PageIter4K, PhysAddr, VirtAddr};
 
-use super::Backend;
+use super::{Backend, LazyBacking};
 use crate::cow;
 
 /// Allocates one 4K frame for a user mapping.
@@ -16,12 +18,28 @@ pub(crate) fn alloc_frame(zeroed: bool) -> Option<PhysAddr> {
     Some(paddr)
 }
 
+pub(super) fn map_zeroed_page(
+    page: VirtAddr,
+    flags: MappingFlags,
+    pt: &mut PageTable,
+) -> Option<PhysAddr> {
+    let frame = alloc_frame(true)?;
+    if pt.cursor().map(page, frame, PageSize::Size4K, flags).is_err() {
+        dealloc_frame(frame);
+        return None;
+    }
+    Some(frame)
+}
+
 /// Releases one 4K frame of a user mapping.
 ///
 /// 阶段 8: with copy-on-write a frame may be mapped by several address spaces
 /// (see [`crate::cow`]); it must only go back to the allocator once the last
 /// one lets go. `put_frame` reports whether somebody else still maps it.
 pub(crate) fn dealloc_frame(frame: PhysAddr) {
+    if frame == super::zero_frame() {
+        return;
+    }
     if cow::put_frame(frame) {
         debug!(
             "cow: frame {:#x} still shared, not freed",
@@ -35,8 +53,19 @@ pub(crate) fn dealloc_frame(frame: PhysAddr) {
 
 impl Backend {
     /// Creates a new allocation mapping backend.
-    pub const fn new_alloc(populate: bool) -> Self {
-        Self::Alloc { populate }
+    pub fn new_alloc(populate: bool) -> Self {
+        if populate {
+            Self::Alloc
+        } else {
+            Self::new_lazy(LazyBacking::Anonymous)
+        }
+    }
+
+    pub(crate) fn new_lazy(backing: LazyBacking) -> Self {
+        Self::Lazy {
+            resident: Arc::new(SpinNoIrq::new(BTreeSet::new())),
+            backing,
+        }
     }
 
     pub(crate) fn map_alloc(
@@ -45,51 +74,31 @@ impl Backend {
         size: usize,
         flags: MappingFlags,
         pt: &mut PageTable,
-        populate: bool,
     ) -> bool {
-        debug!(
-            "map_alloc: [{:#x}, {:#x}) {:?} (populate={})",
-            start,
-            start + size,
-            flags,
-            populate
-        );
-        if populate {
-            // Allocate the whole range as one contiguous block. Allocating
-            // one page at a time is extremely slow with the bitmap page
-            // allocator (each allocation scans the bitmap and zeroes a page),
-            // especially for multi-megabyte user stacks.
-            let num_pages = size / PAGE_SIZE_4K;
-            let block_vaddr = match global_allocator().alloc_pages(num_pages, PAGE_SIZE_4K) {
-                Ok(vaddr) => VirtAddr::from_usize(vaddr),
-                Err(_) => return false,
-            };
-            unsafe {
-                core::ptr::write_bytes(block_vaddr.as_mut_ptr(), 0, size);
-            }
-            let block_paddr = virt_to_phys(block_vaddr);
-
-            let mut cursor = pt.cursor();
-            for (i, addr) in PageIter4K::new(start, start + size).unwrap().enumerate() {
-                let frame = PhysAddr::from_usize(block_paddr.as_usize() + i * PAGE_SIZE_4K);
-                if cursor.map(addr, frame, PageSize::Size4K, flags).is_err() {
-                    // Mapping failed; roll back previously mapped pages and
-                    // release the contiguous block.
-                    for rollback_addr in PageIter4K::new(start, addr).unwrap() {
-                        let _ = cursor.unmap(rollback_addr);
-                    }
-                    global_allocator().dealloc_pages(block_vaddr.as_usize(), num_pages);
-                    return false;
-                }
-            }
-            true
-        } else {
-            // Map to a empty entry for on-demand mapping.
-            let flags = MappingFlags::empty();
-            pt.cursor()
-                .map_region(start, |_| 0.into(), size, flags, false)
-                .is_ok()
+        // Allocate a contiguous block so eager mappings only scan the
+        // physical allocator once, even for multi-megabyte user stacks.
+        let num_pages = size / PAGE_SIZE_4K;
+        let block_vaddr = match global_allocator().alloc_pages(num_pages, PAGE_SIZE_4K) {
+            Ok(vaddr) => VirtAddr::from_usize(vaddr),
+            Err(_) => return false,
+        };
+        unsafe {
+            core::ptr::write_bytes(block_vaddr.as_mut_ptr(), 0, size);
         }
+        let block_paddr = virt_to_phys(block_vaddr);
+
+        let mut cursor = pt.cursor();
+        for (i, addr) in PageIter4K::new(start, start + size).unwrap().enumerate() {
+            let frame = PhysAddr::from_usize(block_paddr.as_usize() + i * PAGE_SIZE_4K);
+            if cursor.map(addr, frame, PageSize::Size4K, flags).is_err() {
+                for rollback_addr in PageIter4K::new(start, addr).unwrap() {
+                    let _ = cursor.unmap(rollback_addr);
+                }
+                global_allocator().dealloc_pages(block_vaddr.as_usize(), num_pages);
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) fn unmap_alloc(
@@ -97,7 +106,6 @@ impl Backend {
         start: VirtAddr,
         size: usize,
         pt: &mut PageTable,
-        _populate: bool,
     ) -> bool {
         debug!("unmap_alloc: [{:#x}, {:#x})", start, start + size);
         for addr in PageIter4K::new(start, start + size).unwrap() {
@@ -113,30 +121,24 @@ impl Backend {
         true
     }
 
-    pub(crate) fn handle_page_fault_alloc(
-        &self,
-        vaddr: VirtAddr,
-        orig_flags: MappingFlags,
+    pub(crate) fn unmap_lazy(
+        start: VirtAddr,
+        size: usize,
         pt: &mut PageTable,
-        populate: bool,
+        resident: &mut BTreeSet<VirtAddr>,
+        release_frames: bool,
     ) -> bool {
-        if populate {
-            false // Populated mappings should not trigger page faults.
-        } else if let Some(frame) = alloc_frame(true) {
-            // Allocate a physical frame lazily and map it to the fault address.
-            // `vaddr` does not need to be aligned. It will be automatically
-            // aligned during `pt.remap` regardless of the page size.
-            let res = pt.cursor().remap(vaddr, frame, orig_flags);
-            if let Err(e) = &res {
-                debug!(
-                    "handle_page_fault_alloc: remap failed for {:#x}: {:?}",
-                    vaddr, e
-                );
+        let end = start + size;
+        let mut cursor = pt.cursor();
+        while let Some(page) = resident.range(start..end).next().copied() {
+            let Ok((frame, _, PageSize::Size4K)) = cursor.unmap(page) else {
+                return false;
+            };
+            resident.remove(&page);
+            if release_frames {
                 dealloc_frame(frame);
             }
-            res.is_ok()
-        } else {
-            false
         }
+        true
     }
 }
