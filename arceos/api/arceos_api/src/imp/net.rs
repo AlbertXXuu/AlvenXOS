@@ -64,12 +64,22 @@ pub fn ax_tcp_accept(socket: &AxTcpSocketHandle) -> AxResult<(AxTcpSocketHandle,
     Ok((AxTcpSocketHandle(new_sock), addr))
 }
 
+pub fn ax_tcp_try_accept(socket: &AxTcpSocketHandle) -> AxResult<(AxTcpSocketHandle, SocketAddr)> {
+    let new_sock = socket.0.try_accept()?;
+    let addr = new_sock.peer_addr()?;
+    Ok((AxTcpSocketHandle(new_sock), addr))
+}
+
 pub fn ax_tcp_send(socket: &AxTcpSocketHandle, buf: &[u8]) -> AxResult<usize> {
     socket.0.send(buf)
 }
 
 pub fn ax_tcp_recv(socket: &AxTcpSocketHandle, buf: &mut [u8]) -> AxResult<usize> {
     socket.0.recv(buf)
+}
+
+pub fn ax_tcp_try_recv(socket: &AxTcpSocketHandle, buf: &mut [u8]) -> AxResult<usize> {
+    socket.0.try_recv(buf)
 }
 
 pub fn ax_tcp_poll(socket: &AxTcpSocketHandle) -> AxResult<AxPollState> {
@@ -93,6 +103,10 @@ pub fn ax_tcp_copy_connect_error(
 
 pub fn ax_tcp_shutdown(socket: &AxTcpSocketHandle) -> AxResult {
     socket.0.shutdown()
+}
+
+pub fn ax_tcp_shutdown_write(socket: &AxTcpSocketHandle) -> AxResult {
+    socket.0.shutdown_write()
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -130,6 +144,14 @@ pub fn ax_udp_recv_from(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> AxResult<
 
 pub fn ax_udp_peek_from(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
     socket.0.peek_from(buf)
+}
+
+pub fn ax_udp_try_recv_from(
+    socket: &AxUdpSocketHandle,
+    buf: &mut [u8],
+    peek: bool,
+) -> AxResult<(usize, SocketAddr)> {
+    socket.0.try_recv_from(buf, peek)
 }
 
 pub fn ax_udp_send_to(socket: &AxUdpSocketHandle, buf: &[u8], addr: SocketAddr) -> AxResult<usize> {

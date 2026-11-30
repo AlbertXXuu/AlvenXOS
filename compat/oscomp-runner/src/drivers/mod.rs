@@ -32,7 +32,6 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use self::blockdev::BlockDevice;
 use axsync::Mutex;
 
 /// 设备类别（`/proc/devices` 的分节依据）。
@@ -129,25 +128,16 @@ pub fn init() {
         });
     }
 
-    // 2. 块设备：只有根分区那块盘（`myfs.rs` 挂载时登记的）。
-    match blockdev::root() {
-        Some(disk) => {
-            let node = blockdev::root_node();
-            register(DeviceRecord {
-                class: DeviceClass::Block,
-                name: node.name.to_string(),
-                path: node.path.to_string(),
-                major: node.major,
-                minor: node.minor,
-                detail: format!(
-                    "{} ({} MiB, {} B/block)",
-                    disk.name(),
-                    disk.size_bytes() / (1024 * 1024),
-                    disk.block_size()
-                ),
-            });
-        }
-        None => axlog::warn!("no block device registered: /dev/vda will not exist"),
+    // Register the root disk and the partitions found by myfs.
+    for node in blockdev::nodes() {
+        register(DeviceRecord {
+            class: DeviceClass::Block,
+            name: "vda".to_string(),
+            path: node.path.to_string(),
+            major: node.major,
+            minor: node.minor,
+            detail: format!("{} bytes, {} B/block", node.size_bytes(), node.block_size()),
+        });
     }
 
     // 3. 网卡：由 `axnet` 提供名字/MAC/IPv4。
@@ -192,8 +182,12 @@ pub fn proc_devices() -> String {
         out.push_str(&format!("{:>4} {}\n", d.major, d.name));
     }
     out.push_str("Block devices:\n");
+    let mut previous_major = None;
     for d in devices.iter().filter(|d| d.class == DeviceClass::Block) {
-        out.push_str(&format!("{:>4} {}\n", d.major, d.name));
+        if previous_major != Some(d.major) {
+            out.push_str(&format!("{:>4} {}\n", d.major, d.name));
+            previous_major = Some(d.major);
+        }
     }
     let nets: Vec<_> = devices
         .iter()

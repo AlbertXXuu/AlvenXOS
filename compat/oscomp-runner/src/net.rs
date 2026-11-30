@@ -241,7 +241,7 @@ impl Socket {
     /// `read(2)` on a socket is `recv(2)` without flags.
     pub fn recv(&self, buf: &mut [u8]) -> AxResult<usize> {
         match self {
-            Socket::Tcp(s) => s.recv(buf),
+            Socket::Tcp(s) => s.recv(buf, false),
             Socket::Udp(s) => s.recv(buf),
         }
     }
@@ -271,6 +271,23 @@ fn linux_err(e: LinuxError) -> AxError {
 // ============================================================
 // TCP
 // ============================================================
+
+fn wait_for_socket<T>(nonblocking: bool, mut attempt: impl FnMut() -> AxResult<T>) -> AxResult<T> {
+    loop {
+        match attempt() {
+            Err(AxError::WouldBlock) if !nonblocking => {
+                // The single network attempt has released its guards before we check signals.
+                if crate::task::pending_group_exit_code().is_some()
+                    || crate::task::has_interrupting_signal()
+                {
+                    return Err(linux_err(LinuxError::EINTR));
+                }
+                axtask::yield_now();
+            }
+            result => return result,
+        }
+    }
+}
 
 /// A TCP descriptor uses one axnet handle from socket through bind and connect.
 pub struct TcpSocket {
@@ -331,7 +348,9 @@ impl TcpSocket {
     }
 
     fn accept(&self) -> AxResult<(AxTcpSocketHandle, SocketAddr)> {
-        api::ax_tcp_accept(&self.handle).map_err(AxError::from)
+        wait_for_socket(self.is_nonblocking(), || {
+            api::ax_tcp_try_accept(&self.handle).map_err(AxError::from)
+        })
     }
 
     fn connect(&self, addr: SocketAddr) -> AxResult<()> {
@@ -356,17 +375,20 @@ impl TcpSocket {
         api::ax_tcp_send(&self.handle, buf).map_err(AxError::from)
     }
 
-    fn recv(&self, buf: &mut [u8]) -> AxResult<usize> {
+    fn recv(&self, buf: &mut [u8], force_nonblocking: bool) -> AxResult<usize> {
         if buf.is_empty() || self.read_shut.load(Ordering::Acquire) {
             return Ok(0);
         }
-        api::ax_tcp_recv(&self.handle, buf).map_err(AxError::from)
+        wait_for_socket(force_nonblocking || self.is_nonblocking(), || {
+            api::ax_tcp_try_recv(&self.handle, buf).map_err(AxError::from)
+        })
     }
 
     fn shutdown(&self, how: usize) -> AxResult<()> {
         match how {
             SHUT_RD => self.read_shut.store(true, Ordering::Release),
-            SHUT_WR | SHUT_RDWR => {
+            SHUT_WR => api::ax_tcp_shutdown_write(&self.handle)?,
+            SHUT_RDWR => {
                 api::ax_tcp_shutdown(&self.handle)?;
                 self.read_shut.store(true, Ordering::Release);
                 self.full_shut.store(true, Ordering::Release);
@@ -462,13 +484,19 @@ impl UdpSocket {
     }
 
     pub(crate) fn recv_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
-        self.autobind()?;
-        api::ax_udp_recv_from(&self.handle, buf).map_err(AxError::from)
+        self.receive_datagram(buf, false, false)
     }
 
-    fn peek_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
+    fn receive_datagram(
+        &self,
+        buf: &mut [u8],
+        peek: bool,
+        force_nonblocking: bool,
+    ) -> AxResult<(usize, SocketAddr)> {
         self.autobind()?;
-        api::ax_udp_peek_from(&self.handle, buf).map_err(AxError::from)
+        wait_for_socket(force_nonblocking || self.is_nonblocking(), || {
+            api::ax_udp_try_recv_from(&self.handle, buf, peek).map_err(AxError::from)
+        })
     }
 
     fn recv(&self, buf: &mut [u8]) -> AxResult<usize> {
@@ -901,7 +929,8 @@ fn recv_message(
     let socket = Socket::from_fd(fd)?;
     let mut buf = alloc::vec![0u8; len];
     let peek = flags & MSG_PEEK != 0;
-    let (n, peer) = with_dontwait(&socket, flags, || match &*socket {
+    let nonblocking = flags & MSG_DONTWAIT != 0;
+    let (n, peer) = match &*socket {
         Socket::Tcp(s) => {
             if peek {
                 // smoltcp's TCP socket can only *consume* data; a real peek
@@ -909,19 +938,14 @@ fn recv_message(
                 // consuming the bytes the caller wanted to look at.
                 return Err(linux_err(LinuxError::EOPNOTSUPP));
             }
-            let n = s.recv(&mut buf)?;
-            Ok((n, s.peer_addr()))
+            let n = s.recv(&mut buf, nonblocking)?;
+            (n, s.peer_addr())
         }
         Socket::Udp(s) => {
-            if peek {
-                let (n, addr) = s.peek_from(&mut buf)?;
-                Ok((n, Some(addr)))
-            } else {
-                let (n, addr) = s.recv_from(&mut buf)?;
-                Ok((n, Some(addr)))
-            }
+            let (n, addr) = s.receive_datagram(&mut buf, peek, nonblocking)?;
+            (n, Some(addr))
         }
-    })?;
+    };
     Ok((buf, n, peer))
 }
 

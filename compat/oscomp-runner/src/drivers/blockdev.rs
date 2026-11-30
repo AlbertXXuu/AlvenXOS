@@ -1,121 +1,38 @@
-//! 块设备驱动框架与 `/dev/vda`。
-//!
-//! ArceOS 的 `axfs::init_filesystems` 会把探测到的第一块盘（`virtio-blk` 或
-//! `ramdisk`）**拿走**去挂根文件系统，之后用户态就再也看不到它了 —— 没有
-//! `/dev/vda`，没法 `dd`，也没法读分区表。本模块在挂载时把同一块盘的
-//! `Arc` 复制一份登记下来，于是：
-//!
-//! * `/dev/vda` 可以按字节 `read`/`lseek`（偏移即字节偏移，不做块对齐要求，
-//!   与 Linux 的块设备节点一致 —— 内核在驱动层做缓存）；
-//! * `ioctl(BLKGETSIZE64)` / `ioctl(BLKSSZGET)` 能问出容量与块大小；
-//! * `stat()` 返回 `S_IFBLK` 与真实的 `st_rdev`。
-//!
-//! 根分区是**只读**挂载（`ext4_view`），所以写路径统一返回
-//! `EACCES`，而不是让 `write` 在 virtio 队列里悄悄失败。
+//! Block device views over the VirtIO disk shared with the EXT4 reader.
 
 use alloc::sync::Arc;
 
 use axerrno::{AxError, AxResult};
 use axstd::os::arceos::api::fs::AxDisk;
-use axsync::Mutex;
+use axstd::sync::Mutex;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-/// 块设备驱动接口。
-///
-/// 与 [`crate::drivers::chardev::CharDevice`] 同构，区别只在"按偏移读写"：
-/// 块设备可寻址，且没有 EOF 的概念（越界读返回 0 字节）。
-pub trait BlockDevice: Send + Sync {
-    /// 驱动名（`/proc/devices` 的 `Block devices:` 一节）。
-    fn name(&self) -> &'static str;
+const SECTOR_SIZE: usize = 512;
 
-    /// 容量（字节）。
-    fn size_bytes(&self) -> u64;
+/// An addressable region of a disk, in bytes.
+pub struct DiskRegion {
+    disk: Arc<Mutex<AxDisk>>,
+    start: u64,
+    len: u64,
+    fat_writable: bool,
+    mounted: AtomicBool,
+}
 
-    /// 逻辑块大小（Linux 的 `BLKSSZGET`）。
-    fn block_size(&self) -> usize {
-        512
+impl DiskRegion {
+    pub fn size_bytes(&self) -> u64 {
+        self.len
     }
 
-    /// 从 `offset` 处读，返回读到的字节数（0 表示越界）。
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> AxResult<usize>;
-
-    /// 从 `offset` 处写，返回写入的字节数。
-    fn write_at(&self, offset: u64, buf: &[u8]) -> AxResult<usize>;
-}
-
-/// 一个块设备节点：`dev_t` + 路径。
-///
-/// 只有一块盘，所以驱动本身通过 [`root`] 取，节点不持有设备指针 ——
-/// 这样 `FdKind` 可以只存一个 `&'static BlockNode`（`Copy`），
-/// 而 `Arc` 的引用计数不会跟着 fd 复制而漂移。
-pub struct BlockNode {
-    pub name: &'static str,
-    pub path: &'static str,
-    pub major: u32,
-    pub minor: u32,
-}
-
-impl BlockNode {
-    /// Linux 的 `dev_t`（`major << 8 | minor`）。
-    pub const fn rdev(&self) -> u64 {
-        ((self.major as u64) << 8) | self.minor as u64
-    }
-}
-
-impl core::fmt::Debug for BlockNode {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.path)
-    }
-}
-
-/// 根文件系统所在盘：`/dev/vda`。
-///
-/// 主设备号 254 是 Linux 给 virtio-blk 分配的动态主设备号里最常见的一个；
-/// 这里固定下来只是为了让 `stat` 的输出稳定、可比对。
-static VDA: BlockNode = BlockNode {
-    name: "vda",
-    path: "/dev/vda",
-    major: 254,
-    minor: 0,
-};
-
-/// `/dev/vda` 的节点描述。
-pub fn root_node() -> &'static BlockNode {
-    &VDA
-}
-
-/// 按路径查块设备节点。
-pub fn lookup(path: &str) -> Option<&'static BlockNode> {
-    (path == VDA.path).then_some(&VDA)
-}
-
-/// 根盘驱动：`axfs` 挂载时用的那块盘。
-///
-/// `disk` 的类型必须与 `axfs` 自己用的完全一致
-/// （`Arc<axstd::sync::Mutex<AxDisk>>`）：它是一把**会让出 CPU 的**睡眠锁，
-/// 因为持有它的线程可能正在等 virtio 完成一次 32 KiB 读 —— 换成自旋锁会
-/// 在单核上把别的任务饿死。
-pub struct RootDisk {
-    disk: Arc<axstd::sync::Mutex<AxDisk>>,
-}
-
-impl BlockDevice for RootDisk {
-    fn name(&self) -> &'static str {
-        // 具体名字（`virtio-blk` / `ramdisk`）在 `AxDisk` 里，
-        // 但那是个 `&str` 不是 `&'static str`，所以这里报设备节点名。
-        "vda"
-    }
-
-    fn size_bytes(&self) -> u64 {
-        self.disk.lock().size()
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> AxResult<usize> {
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> AxResult<usize> {
+        let length = self.len.saturating_sub(offset).min(buf.len() as u64) as usize;
+        if length == 0 {
+            return Ok(0);
+        }
+        let mut disk = self.disk.lock();
         let mut done = 0;
-        while done < buf.len() {
-            let n = self
-                .disk
-                .lock()
-                .read_at(offset + done as u64, &mut buf[done..])
+        while done < length {
+            let n = disk
+                .read_at(self.start + offset + done as u64, &mut buf[done..length])
                 .map_err(|_| AxError::Io)?;
             if n == 0 {
                 break;
@@ -125,62 +42,178 @@ impl BlockDevice for RootDisk {
         Ok(done)
     }
 
-    fn write_at(&self, _offset: u64, _buf: &[u8]) -> AxResult<usize> {
-        // 根文件系统是只读的（`ext4_view`），写盘只会让镜像和页缓存不一致。
-        // `EROFS` 比 `EACCES` 更准确：设备在，权限也对，就是文件系统只读。
-        Err(AxError::ReadOnlyFilesystem)
+    pub(crate) fn claim_fat_mount(&self, writable: bool) -> AxResult {
+        if writable && !self.fat_writable {
+            return Err(AxError::ReadOnlyFilesystem);
+        }
+        if self.mounted.swap(true, Ordering::AcqRel) {
+            return Err(AxError::from(axerrno::LinuxError::EBUSY));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_fat_mount(&self) {
+        self.mounted.store(false, Ordering::Release);
+    }
+
+    /// Filesystem-internal writes only, with the lock covering every sector's
+    /// complete read-modify-write and the shared AxDisk cursor.
+    pub(crate) fn write_fat_at(&self, offset: u64, buf: &[u8]) -> AxResult<usize> {
+        if !self.fat_writable {
+            return Err(AxError::ReadOnlyFilesystem);
+        }
+        if offset > self.len || (buf.len() as u64) > self.len - offset {
+            return Err(AxError::from(axerrno::LinuxError::ENOSPC));
+        }
+        let mut disk = self.disk.lock();
+        disk.set_position(self.start + offset);
+        let mut done = 0;
+        while done < buf.len() {
+            let written = disk.write_one(&buf[done..]).map_err(|_| AxError::Io)?;
+            if written == 0 {
+                return Err(AxError::Io);
+            }
+            done += written;
+        }
+        Ok(done)
+    }
+
+    pub(crate) fn flush_fat(&self) -> AxResult {
+        self.disk.lock().flush().map_err(|_| AxError::Io)
     }
 }
 
-/// 根盘（`None` 表示还没挂载 / 没有块设备）。
-static ROOT: Mutex<Option<Arc<RootDisk>>> = Mutex::new(None);
-
-/// 由 `myfs.rs` 在挂载前调用：把 `axfs` 拿走的盘再登记一份。
-///
-/// 传的是 `Arc<Mutex<AxDisk>>` 的克隆，所以 `axfs` 的读路径与 `/dev/vda`
-/// 共享同一个 `AxDisk`（同一组 virtio 队列、同一个块缓存），不会出现两份
-/// 互相不知道的缓存。
-pub fn register_root(disk: Arc<axstd::sync::Mutex<AxDisk>>) {
-    *ROOT.lock() = Some(Arc::new(RootDisk { disk }));
+pub struct BlockNode {
+    pub name: &'static str,
+    pub path: &'static str,
+    pub major: u32,
+    pub minor: u32,
 }
 
-/// 取根盘驱动（`/dev/vda` 的读写入口）。
-pub fn root() -> Option<Arc<RootDisk>> {
-    ROOT.lock().clone()
-}
+impl BlockNode {
+    pub const fn rdev(&self) -> u64 {
+        ((self.major as u64) << 8) | self.minor as u64
+    }
 
-/// 根盘容量（字节）；没挂载时为 0。
-pub fn root_size_bytes() -> u64 {
-    root().map(|d| d.size_bytes()).unwrap_or(0)
-}
+    pub const fn block_size(&self) -> usize {
+        SECTOR_SIZE
+    }
 
-/// 根盘逻辑块大小（`BLKSSZGET`）。
-///
-/// 没挂载时也报 512：这是 virtio-blk 的扇区大小，也是 Linux 对"块设备存在
-/// 但暂时读不到"时最不意外的答案。
-pub fn root_block_size() -> usize {
-    root().map(|d| d.block_size()).unwrap_or(512)
-}
+    pub fn device(&self) -> Option<Arc<DiskRegion>> {
+        DEVICES.lock()[self.minor as usize].clone()
+    }
 
-/// 从根盘按字节偏移读（`/dev/vda` 的 `read`/`pread` 路径）。
-///
-/// 用于 `syscall.rs` 的地方不引入 [`BlockDevice`] trait，避免把驱动接口
-/// 泄漏到 syscall 层。
-pub fn read_root_at(offset: u64, buf: &mut [u8]) -> AxResult<usize> {
-    match root() {
-        Some(dev) => dev.read_at(offset, buf),
-        None => Err(AxError::NotFound),
+    pub fn size_bytes(&self) -> u64 {
+        self.device().map_or(0, |disk| disk.size_bytes())
+    }
+
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> AxResult<usize> {
+        self.device().ok_or(AxError::NotFound)?.read_at(offset, buf)
     }
 }
 
-/// 往根盘写（`/dev/vda` 的 `write`/`pwrite` 路径）。
-///
-/// 根分区只读，所以现在总是 `EROFS`；保留这个入口是为了让"块设备可写"
-/// 这件事只有一个开关（`RootDisk::write_at`），而不是散落在 syscall 里。
-pub fn write_root_at(offset: u64, buf: &[u8]) -> AxResult<usize> {
-    match root() {
-        Some(dev) => dev.write_at(offset, buf),
-        None => Err(AxError::NotFound),
+impl core::fmt::Debug for BlockNode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.path)
     }
 }
 
+const fn disk_node(name: &'static str, path: &'static str, minor: u32) -> BlockNode {
+    BlockNode {
+        name,
+        path,
+        major: 254,
+        minor,
+    }
+}
+
+static NODES: [BlockNode; 5] = [
+    disk_node("vda", "/dev/vda", 0),
+    disk_node("vda1", "/dev/vda1", 1),
+    disk_node("vda2", "/dev/vda2", 2),
+    disk_node("vda3", "/dev/vda3", 3),
+    disk_node("vda4", "/dev/vda4", 4),
+];
+
+static DEVICES: Mutex<[Option<Arc<DiskRegion>>; NODES.len()]> =
+    Mutex::new([const { None }; NODES.len()]);
+
+pub fn nodes() -> impl Iterator<Item = &'static BlockNode> {
+    NODES.iter().filter(|node| node.device().is_some())
+}
+
+pub fn lookup(path: &str) -> Option<&'static BlockNode> {
+    NODES
+        .iter()
+        .find(|node| node.path == path && node.device().is_some())
+}
+
+/// Read the primary MBR entries. Extended and GPT partition tables require a
+/// different parser and are not exposed as filesystem devices.
+fn primary_partitions(sector: &[u8; SECTOR_SIZE], disk_len: u64) -> [Option<(u64, u64, bool)>; 4] {
+    let table = &sector[446..510];
+    let mut partitions = [None; 4];
+    if sector[510..] != [0x55, 0xaa] || table.chunks_exact(16).any(|entry| entry[4] == 0xee) {
+        return partitions;
+    }
+
+    for (index, entry) in table.chunks_exact(16).enumerate() {
+        if !matches!(entry[0], 0 | 0x80) || matches!(entry[4], 0 | 0x05 | 0x0f | 0x85) {
+            continue;
+        }
+        let start =
+            u64::from(u32::from_le_bytes(entry[8..12].try_into().unwrap())) * SECTOR_SIZE as u64;
+        let length =
+            u64::from(u32::from_le_bytes(entry[12..16].try_into().unwrap())) * SECTOR_SIZE as u64;
+        let end = start + length;
+        if start == 0 || length == 0 || end > disk_len {
+            continue;
+        }
+        if partitions
+            .iter()
+            .flatten()
+            .any(|&(offset, size, _)| start < offset + size && offset < end)
+        {
+            continue;
+        }
+        let fat = matches!(entry[4], 0x01 | 0x04 | 0x06 | 0x0b | 0x0c | 0x0e);
+        partitions[index] = Some((start, length, fat));
+    }
+    partitions
+}
+
+/// Retain the whole disk and its valid primary partitions before mounting EXT4.
+pub fn register_root(disk: Arc<Mutex<AxDisk>>) -> Arc<DiskRegion> {
+    let mut sector = [0; SECTOR_SIZE];
+    let (len, has_sector) = {
+        let mut disk = disk.lock();
+        let len = disk.size();
+        (
+            len,
+            len >= SECTOR_SIZE as u64 && matches!(disk.read_at(0, &mut sector), Ok(SECTOR_SIZE)),
+        )
+    };
+    let root = Arc::new(DiskRegion {
+        disk: disk.clone(),
+        start: 0,
+        len,
+        fat_writable: false,
+        mounted: AtomicBool::new(false),
+    });
+    let mut devices = DEVICES.lock();
+    devices[0] = Some(root.clone());
+    if has_sector {
+        for (index, range) in primary_partitions(&sector, len).into_iter().enumerate() {
+            devices[index + 1] = range.map(|(start, len, fat_writable)| {
+                Arc::new(DiskRegion {
+                    disk: disk.clone(),
+                    start,
+                    len,
+                    fat_writable,
+                    mounted: AtomicBool::new(false),
+                })
+            });
+        }
+    }
+    root
+}

@@ -8,10 +8,13 @@ use axsync::Mutex;
 use spin::RwLock;
 
 use smoltcp::iface::SocketHandle;
-use smoltcp::socket::udp::{self, BindError, SendError};
+use smoltcp::socket::udp::{self, BindError, SendError, UdpMetadata};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 
-use super::addr::{UNSPECIFIED_ENDPOINT, endpoint_to_sockaddr, sockaddr_to_endpoint};
+use super::addr::{
+    IPV4_LOOPBACK, UNSPECIFIED_ENDPOINT, endpoint_to_sockaddr, loopback_source,
+    sockaddr_to_endpoint,
+};
 use super::{ETH0, SOCKET_SET, SocketSetWrapper};
 
 static UDP_PORTS: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
@@ -45,10 +48,19 @@ impl UdpSocket {
     /// Returns the local address and port, or
     /// [`Err(NotConnected)`](AxError::NotConnected) if not connected.
     pub fn local_addr(&self) -> AxResult<SocketAddr> {
-        match self.local_addr.try_read() {
-            Some(addr) => addr.map(endpoint_to_sockaddr).ok_or(AxError::NotConnected),
-            None => Err(AxError::NotConnected),
+        let mut addr = self
+            .local_addr
+            .try_read()
+            .and_then(|addr| *addr)
+            .ok_or(AxError::NotConnected)?;
+        if addr.addr.is_unspecified()
+            && self
+                .remote_endpoint()
+                .is_ok_and(|peer| peer.addr == IPV4_LOOPBACK)
+        {
+            addr.addr = IPV4_LOOPBACK;
         }
+        Ok(endpoint_to_sockaddr(addr))
     }
 
     /// Returns the remote address and port, or
@@ -129,13 +141,18 @@ impl UdpSocket {
     /// Receives a single datagram message on the socket. On success, returns
     /// the number of bytes read and the origin.
     pub fn recv_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
-        self.recv_impl(buf, false)
+        self.recv_impl(buf, false, false)
     }
 
     /// Receives a single datagram message on the socket, without removing it from
     /// the queue. On success, returns the number of bytes read and the origin.
     pub fn peek_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
-        self.recv_impl(buf, true)
+        self.recv_impl(buf, true, false)
+    }
+
+    /// Attempt one datagram receive or peek without changing blocking mode.
+    pub fn try_recv_from(&self, buf: &mut [u8], peek: bool) -> AxResult<(usize, SocketAddr)> {
+        self.recv_impl(buf, peek, true)
     }
 
     /// Connects this UDP socket to a remote address, allowing the `send` and
@@ -160,14 +177,16 @@ impl UdpSocket {
 
         let endpoint = sockaddr_to_endpoint(addr);
         // Peer changes and receive queue observations share the socket-set lock.
-        SOCKET_SET.with_socket::<udp::Socket, _, _>(self.handle, |_| {
+        SOCKET_SET.with_socket::<udp::Socket, _, _>(self.handle, |socket| {
+            loopback_source(socket.endpoint().addr, endpoint.addr)?;
             let mut peer = self.peer_addr.write();
             let changed_peer = peer.is_some_and(|previous| previous != endpoint);
             *peer = Some(endpoint);
             if changed_peer {
                 self.read_epoch.fetch_add(1, Ordering::Release);
             }
-        });
+            Ok(())
+        })?;
         debug!("UDP socket {}: connected to {}", self.handle, addr);
         Ok(())
     }
@@ -182,7 +201,7 @@ impl UdpSocket {
     /// to which it is connected. On success, returns the number of bytes read.
     pub fn recv(&self, buf: &mut [u8]) -> AxResult<usize> {
         self.remote_endpoint()?;
-        self.recv_impl(buf, false).map(|(len, _)| len)
+        self.recv_impl(buf, false, false).map(|(len, _)| len)
     }
 
     /// Close the socket.
@@ -237,17 +256,21 @@ impl UdpSocket {
             return ax_err!(NotConnected, "socket send() failed");
         }
 
-        self.block_on(|| {
+        self.block_on(false, || {
             SOCKET_SET.with_socket_mut::<udp::Socket, _, _>(self.handle, |socket| {
+                let source = loopback_source(socket.endpoint().addr, remote_endpoint.addr)?;
                 if socket.can_send() {
-                    socket
-                        .send_slice(buf, remote_endpoint)
-                        .map_err(|e| match e {
-                            SendError::BufferFull => AxError::WouldBlock,
-                            SendError::Unaddressable => {
-                                ax_err_type!(ConnectionRefused, "socket send() failed")
-                            }
-                        })?;
+                    let metadata = UdpMetadata {
+                        endpoint: remote_endpoint,
+                        local_address: source,
+                        meta: Default::default(),
+                    };
+                    socket.send_slice(buf, metadata).map_err(|e| match e {
+                        SendError::BufferFull => AxError::WouldBlock,
+                        SendError::Unaddressable => {
+                            ax_err_type!(ConnectionRefused, "socket send() failed")
+                        }
+                    })?;
                     if !socket.can_send() {
                         self.write_epoch.fetch_add(1, Ordering::Release);
                     }
@@ -275,12 +298,17 @@ impl UdpSocket {
         Ok(())
     }
 
-    fn recv_impl(&self, buf: &mut [u8], peek: bool) -> AxResult<(usize, SocketAddr)> {
+    fn recv_impl(
+        &self,
+        buf: &mut [u8],
+        peek: bool,
+        try_once: bool,
+    ) -> AxResult<(usize, SocketAddr)> {
         if self.local_addr.read().is_none() {
             return ax_err!(NotConnected, "socket recv() failed");
         }
 
-        self.block_on(|| {
+        self.block_on(try_once, || {
             SOCKET_SET.with_socket_mut::<udp::Socket, _, _>(self.handle, |socket| {
                 let peer = *self.peer_addr.read();
                 Self::discard_other_peers(socket, peer)?;
@@ -308,11 +336,11 @@ impl UdpSocket {
         })
     }
 
-    fn block_on<F, T>(&self, mut f: F) -> AxResult<T>
+    fn block_on<F, T>(&self, try_once: bool, mut f: F) -> AxResult<T>
     where
         F: FnMut() -> AxResult<T>,
     {
-        if self.is_nonblocking() {
+        if try_once || self.is_nonblocking() {
             SOCKET_SET.poll_interfaces();
             f()
         } else {

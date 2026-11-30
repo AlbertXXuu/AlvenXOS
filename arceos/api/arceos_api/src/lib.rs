@@ -311,12 +311,16 @@ pub mod net {
         /// This function will block the calling thread until a new TCP connection
         /// is established. When established, a new TCP socket is returned.
         pub fn ax_tcp_accept(socket: &AxTcpSocketHandle) -> AxResult<(AxTcpSocketHandle, SocketAddr)>;
+        /// Attempts one accept without waiting or changing the socket's blocking mode.
+        pub fn ax_tcp_try_accept(socket: &AxTcpSocketHandle) -> AxResult<(AxTcpSocketHandle, SocketAddr)>;
 
         /// Transmits data in the given buffer on the TCP socket.
         pub fn ax_tcp_send(socket: &AxTcpSocketHandle, buf: &[u8]) -> AxResult<usize>;
         /// Receives data on the TCP socket, and stores it in the given buffer.
         /// On success, returns the number of bytes read.
         pub fn ax_tcp_recv(socket: &AxTcpSocketHandle, buf: &mut [u8]) -> AxResult<usize>;
+        /// Attempts one TCP receive without waiting or changing the socket's blocking mode.
+        pub fn ax_tcp_try_recv(socket: &AxTcpSocketHandle, buf: &mut [u8]) -> AxResult<usize>;
         /// Returns whether the TCP socket is readable or writable.
         pub fn ax_tcp_poll(socket: &AxTcpSocketHandle) -> AxResult<AxPollState>;
         /// Returns readiness and the pending-error and terminal flags from one connect snapshot.
@@ -330,6 +334,8 @@ pub mod net {
         ) -> bool;
         /// Closes the connection on the TCP socket.
         pub fn ax_tcp_shutdown(socket: &AxTcpSocketHandle) -> AxResult;
+        /// Closes only the transmit half of a connected TCP socket.
+        pub fn ax_tcp_shutdown_write(socket: &AxTcpSocketHandle) -> AxResult;
 
         // UDP socket
 
@@ -351,6 +357,12 @@ pub mod net {
         /// Receives a single datagram message on the UDP socket, without
         /// removing it from the queue.
         pub fn ax_udp_peek_from(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)>;
+        /// Attempts one datagram receive or peek without changing the socket's blocking mode.
+        pub fn ax_udp_try_recv_from(
+            socket: &AxUdpSocketHandle,
+            buf: &mut [u8],
+            peek: bool,
+        ) -> AxResult<(usize, SocketAddr)>;
         /// Sends data on the UDP socket to the given address. On success,
         /// returns the number of bytes written.
         pub fn ax_udp_send_to(socket: &AxUdpSocketHandle, buf: &[u8], addr: SocketAddr) -> AxResult<usize>;

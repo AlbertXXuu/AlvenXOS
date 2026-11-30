@@ -60,6 +60,7 @@ static MOUNTS: Mutex<BTreeMap<String, Arc<Mount>>> = Mutex::new(BTreeMap::new())
 struct Mount {
     path: String,
     fs: Mutex<MemFs>,
+    vfat: Option<crate::vfat::Volume>,
 }
 
 /// The filesystem selected at open time. A mounted filesystem stays busy
@@ -91,6 +92,14 @@ pub fn filesystem(path: &str) -> FileSystem {
 }
 
 pub fn mount_memory(target: &str) -> AxResult {
+    insert_mount(target, None)
+}
+
+pub fn mount_vfat(target: &str, volume: crate::vfat::Volume) -> AxResult {
+    insert_mount(target, Some(volume))
+}
+
+fn insert_mount(target: &str, vfat: Option<crate::vfat::Volume>) -> AxResult {
     if target == "/" || ["/proc", "/dev", "/sys"].iter().any(|path| under(target, path)) {
         return Err(AxError::from(LinuxError::EBUSY));
     }
@@ -108,6 +117,7 @@ pub fn mount_memory(target: &str) -> AxResult {
         Arc::new(Mount {
             path: target.to_string(),
             fs: Mutex::new(MemFs::new(dirs)),
+            vfat,
         }),
     );
     Ok(())
@@ -118,6 +128,9 @@ pub fn unmount(target: &str) -> AxResult {
     let mount = mounts.get(target).ok_or(AxError::InvalidInput)?;
     if Arc::strong_count(mount) != 1 {
         return Err(AxError::from(LinuxError::EBUSY));
+    }
+    if let Some(volume) = &mount.vfat {
+        volume.prepare_unmount()?;
     }
     mounts.remove(target);
     Ok(())
@@ -287,6 +300,49 @@ pub fn read_all(path: &str) -> Option<Vec<u8>> {
 }
 
 impl FileSystem {
+    pub fn is_vfat(&self) -> bool {
+        self.0.as_ref().is_some_and(|mount| mount.vfat.is_some())
+    }
+
+    pub fn require_writable(&self) -> AxResult {
+        if self
+            .0
+            .as_ref()
+            .and_then(|mount| mount.vfat.as_ref())
+            .is_some_and(|volume| !volume.writable())
+        {
+            return Err(AxError::ReadOnlyFilesystem);
+        }
+        Ok(())
+    }
+
+    pub fn require_overlay_mutation(&self) -> AxResult {
+        self.require_writable()?;
+        if self.is_vfat() {
+            return Err(LinuxError::EOPNOTSUPP.into());
+        }
+        Ok(())
+    }
+
+    pub fn sync(&self) -> AxResult {
+        if let Some(volume) = self.0.as_ref().and_then(|mount| mount.vfat.as_ref()) {
+            volume.sync()?;
+        }
+        Ok(())
+    }
+
+    fn vfat_path<'a>(&self, path: &'a str) -> Option<(&crate::vfat::Volume, &'a str)> {
+        let mount = self.0.as_deref()?;
+        let volume = mount.vfat.as_ref()?;
+        let rest = path.strip_prefix(mount.path.as_str())?;
+        let relative = if rest.is_empty() {
+            rest
+        } else {
+            rest.strip_prefix('/')?
+        };
+        Some((volume, relative))
+    }
+
     pub fn same_as(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -330,6 +386,23 @@ impl FileSystem {
     }
 
     pub fn metadata(&self, path: &str) -> Option<Meta> {
+        if let Some((volume, relative)) = self.vfat_path(path) {
+            let (is_dir, size) = volume.metadata(relative)?;
+            return Some(Meta {
+                size,
+                is_dir,
+                mode: match (is_dir, volume.writable()) {
+                    (true, true) => 0o040755,
+                    (true, false) => 0o040555,
+                    (false, true) => 0o100644,
+                    (false, false) => 0o100444,
+                },
+                ino: hash_path(path),
+                blocks: size.div_ceil(512),
+                uid: 0,
+                gid: 0,
+            });
+        }
         let target = self.dereference(path)?;
         let path = target.as_str();
         let g = self.overlay().lock();
@@ -421,6 +494,9 @@ impl FileSystem {
 
     /// Read a file, preferring the RAM overlay.
     pub fn read_all(&self, path: &str) -> Option<Vec<u8>> {
+        if let Some((volume, relative)) = self.vfat_path(path) {
+            return volume.read_all(relative);
+        }
         let target = self.dereference(path)?;
         let path = target.as_str();
         let g = self.overlay().lock();
@@ -436,11 +512,14 @@ impl FileSystem {
 
 
     /// Create an empty overlay file if it does not exist.
-    pub fn create_file(&self, path: &str) -> bool {
+    pub fn create_file(&self, path: &str, exclusive: bool) -> AxResult {
+        if let Some((volume, relative)) = self.vfat_path(path) {
+            return volume.create_file(relative, exclusive);
+        }
         let mut g = self.overlay().lock();
         if g.files.contains_key(path) {
             g.removed.remove(path);
-            return true;
+            return Ok(());
         }
         let parent = parent_of(path);
         let parent_ok = g.dirs.contains(parent);
@@ -448,7 +527,7 @@ impl FileSystem {
         drop(g);
 
         if !parent_ok && !self.is_dir(parent) {
-            return false;
+            return Err(AxError::Io);
         }
         if removed || self.read_base(path).is_none() {
             let mut g = self.overlay().lock();
@@ -460,22 +539,29 @@ impl FileSystem {
             g.files.insert(path.to_string(), data);
             g.removed.remove(path);
         }
-        true
+        Ok(())
     }
 
-    pub fn create_dir(&self, path: &str) -> bool {
+    pub fn create_dir(&self, path: &str) -> AxResult {
+        if let Some((volume, relative)) = self.vfat_path(path) {
+            return volume.create_dir(relative);
+        }
         if path == "/" {
-            return true;
+            return Ok(());
         }
         if self.exists(path) {
-            return self.is_dir(path);
+            return if self.is_dir(path) {
+                Ok(())
+            } else {
+                Err(AxError::NotFound)
+            };
         }
         if self.0.is_some() {
             if !self.is_dir(parent_of(path)) {
-                return false;
+                return Err(AxError::NotFound);
             }
             self.overlay().lock().dirs.insert(path.to_string());
-            return true;
+            return Ok(());
         }
         let mut g = self.overlay().lock();
         let mut cur = String::new();
@@ -488,7 +574,7 @@ impl FileSystem {
             g.dirs.insert(cur.clone());
             g.removed.remove(&cur);
         }
-        true
+        Ok(())
     }
 
     /// Create a symbolic link. Returns false if the link path already exists.
@@ -567,17 +653,30 @@ impl FileSystem {
     }
 
     /// Write at `offset`, extending the file with zeroes when needed.
-    pub fn write_at(&self, path: &str, offset: usize, data: &[u8]) -> Option<usize> {
+    pub fn read_vfat_at(&self, path: &str, offset: u64, count: usize) -> AxResult<Vec<u8>> {
+        let (volume, relative) = self.vfat_path(path).ok_or(AxError::NotFound)?;
+        volume.read_at(relative, offset, count)
+    }
+
+    pub fn write_at(&self, path: &str, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
+        if let Some((volume, relative)) = self.vfat_path(path) {
+            return volume.write_at(relative, offset, data);
+        }
         let cached = self.overlay().lock().files.get(path).cloned();
         let mut buf = match cached {
             Some(b) => b,
-            None if self.0.is_some() => return None,
+            None if self.0.is_some() => return Err(AxError::Io),
             None => self.read_base(path).unwrap_or_default(),
         };
+        let offset = offset.map_or(Ok(buf.len()), |position| {
+            usize::try_from(position).map_err(|_| AxError::InvalidInput)
+        })?;
+        let end = offset
+            .checked_add(data.len())
+            .ok_or(AxError::InvalidInput)?;
         if buf.len() < offset {
             buf.resize(offset, 0);
         }
-        let end = offset.checked_add(data.len())?;
         if buf.len() < end {
             buf.resize(end, 0);
         }
@@ -586,21 +685,24 @@ impl FileSystem {
         let mut g = self.overlay().lock();
         g.removed.remove(path);
         g.files.insert(path.to_string(), buf);
-        Some(data.len())
+        Ok((data.len(), end as u64))
     }
 
-    pub fn truncate(&self, path: &str, len: usize) -> bool {
+    pub fn truncate(&self, path: &str, len: usize) -> AxResult {
+        if let Some((volume, relative)) = self.vfat_path(path) {
+            return volume.truncate(relative, len as u64);
+        }
         let cached = self.overlay().lock().files.get(path).cloned();
         let mut buf = match cached {
             Some(b) => b,
-            None if self.0.is_some() => return false,
+            None if self.0.is_some() => return Err(AxError::Io),
             None => self.read_base(path).unwrap_or_default(),
         };
         buf.resize(len, 0);
         let mut g = self.overlay().lock();
         g.removed.remove(path);
         g.files.insert(path.to_string(), buf);
-        true
+        Ok(())
     }
 
     pub fn rename(&self, old: &str, new: &str) -> bool {
@@ -621,6 +723,9 @@ impl FileSystem {
 
     /// Return `(name, is_dir)` entries, excluding "." and "..".
     pub fn list_dir(&self, path: &str) -> Option<Vec<(String, bool)>> {
+        if let Some((volume, relative)) = self.vfat_path(path) {
+            return volume.list_dir(relative);
+        }
         let mut result: BTreeMap<String, bool> = BTreeMap::new();
         let g = self.overlay().lock();
         if g.removed.contains(path) {

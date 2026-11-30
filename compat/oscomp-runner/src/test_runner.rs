@@ -25,7 +25,7 @@ fn run_elf_test_from_vfs(path: &str, test_name: &str) -> i32 {
     run_elf_test_from_vfs_args(path, test_name, &[])
 }
 
-fn run_elf_test_from_vfs_args(path: &str, test_name: &str, args: &[&str]) -> i32 {
+fn read_test_elf(path: &str) -> Option<Vec<u8>> {
     axlog::warn!("Attempting to read ELF file: {}", path);
     let elf_data = match axstd::fs::read(path) {
         Ok(mut data) => {
@@ -43,15 +43,23 @@ fn run_elf_test_from_vfs_args(path: &str, test_name: &str, args: &[&str]) -> i32
         Err(e) => {
             axlog::error!("  [SKIP] cannot read {}: {:?}", path, e);
             println!("  [SKIP] cannot read {}: {:?}", path, e);
-            return 0;
+            return None;
         }
     };
 
     if elf_data.is_empty() {
         axlog::error!("  [SKIP] empty file: {}", path);
         println!("  [SKIP] empty file: {}", path);
-        return 0;
+        return None;
     }
+
+    Some(elf_data)
+}
+
+fn run_elf_test_from_vfs_args(path: &str, test_name: &str, args: &[&str]) -> i32 {
+    let Some(elf_data) = read_test_elf(path) else {
+        return 0;
+    };
 
     axlog::warn!("Preparing to run test: {} ({})", test_name, path);
     println!("  Running {} ({})...", test_name, path);
@@ -120,22 +128,6 @@ fn run_libcbench_suite_real() {
     run_single_binary_suite("libcbench", "libc-bench");
 }
 
-fn run_cyclictest_suite_real() {
-    println!("#### OS COMP TEST GROUP START cyclictest-glibc ####");
-    // Same workloads as the image's `cyclictest_testcode.sh`
-    // (`-a -i 1000 -t{1,8} -p99 -D 1s -q`) and a hackbench stress run. The
-    // shell script starts `hackbench -l 100000000` in the background and kills
-    // it with SIGINT; the runner has no job control, so the loop count is
-    // bounded instead and the run terminates by itself.
-    for threads in ["1", "8"] {
-        let args: &[&str] = &["-a", "-i", "1000", "-t", threads, "-p99", "-D", "1s", "-q"];
-        axlog::warn!("cyclictest with -t{}", threads);
-        run_elf_test_from_vfs_args("/glibc/cyclictest", "cyclictest", args);
-    }
-    run_elf_test_from_vfs_args("/glibc/hackbench", "hackbench", &["-l", "1000"]);
-    println!("#### OS COMP TEST GROUP END cyclictest-glibc ####");
-}
-
 fn run_libctest_suite_real() {
     println!("#### OS COMP TEST GROUP START libctest-glibc ####");
     let sample_tests = &[
@@ -180,11 +172,36 @@ fn run_ltp_suite_real() {
     println!("#### OS COMP TEST GROUP END ltp-glibc ####");
 }
 
-fn run_netperf_suite_real() {
-    println!("#### OS COMP TEST GROUP START netperf-glibc ####");
-    run_elf_test_from_vfs("/glibc/netperf", "netperf");
-    run_elf_test_from_vfs("/glibc/netperf", "netserver");
-    println!("#### OS COMP TEST GROUP END netperf-glibc ####");
+fn run_suite_script(group: &str, script: &str) -> bool {
+    if !axstd::fs::metadata(script).is_ok_and(|meta| meta.is_file() && meta.len() != 0) {
+        println!("[SKIP] {}: missing or empty suite script {}", group, script);
+        return true;
+    }
+    let Some(busybox) = read_test_elf("/glibc/busybox") else {
+        println!("[SKIP] {}: cannot start BusyBox shell", group);
+        return true;
+    };
+
+    // The image script prints its own group boundaries and per-case results.
+    // Its final echo can exit successfully even when a workload has failed.
+    println!("[test_runner] {}: executing {}", group, script);
+    // The bare contest image has BusyBox but no /bin/sleep. Expose the applet
+    // to the scripts without editing their commands or scheduling delays.
+    let command = r#"sleep() { ./busybox sleep "$@"; }; . "$1""#;
+    let (status, clean) = crate::test_elf_runner::run_elf_suite_script(
+        &busybox,
+        group,
+        &["sh", "-c", command, "oscomp-suite", script],
+        "/glibc",
+    );
+    println!("[test_runner] {}: shell exit {}", group, status);
+    if !clean {
+        println!(
+            "[test_runner] {}: session cleanup incomplete; stopping remaining groups",
+            group
+        );
+    }
+    clean
 }
 
 pub fn run_all_tests() {
@@ -202,9 +219,17 @@ pub fn run_all_tests() {
             "iperf" => run_iperf_suite_real(),
             "libcbench" => run_libcbench_suite_real(),
             "lmbench" => run_lmbench_suite_real(),
-            "cyclictest" => run_cyclictest_suite_real(),
+            "cyclictest" => {
+                if !run_suite_script("cyclictest-glibc", "/glibc/cyclictest_testcode.sh") {
+                    return;
+                }
+            }
             "ltp" => run_ltp_suite_real(),
-            "netperf" => run_netperf_suite_real(),
+            "netperf" => {
+                if !run_suite_script("netperf-glibc", "/glibc/netperf_testcode.sh") {
+                    return;
+                }
+            }
             _ => {}
         }
     }

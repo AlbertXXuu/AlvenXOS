@@ -1,5 +1,13 @@
 # RV64 运行验收
 
+## 本机整盘复跑
+
+使用干净源码构建 `kernel-rv`，然后通过 `make run-system arch=riscv64` 启动。`FS_IMG` 指定测试主盘，`AUX_IMG` 指定可选的第二块 VirtIO 盘，缺省时沿用根目录的 `disk.img`。内核按 1 GiB 单核 QEMU `virt` 配置构建。
+
+原版 `pre-20250615` RV64 主盘是裸 EXT4。其 `basic-glibc/mount` 请求将 `/dev/vda2` 以 `vfat` 挂载。本机可以把原 EXT4 原样放入 MBR 第一分区，再添加一块真实 FAT16 第二分区。记录原 EXT4、复合盘和两分区哈希，在复合盘副本上运行。保留原镜像、测试程序及脚本字节。这份复合盘用于本机验收。
+
+可写 VFAT 还需验证建文件、读回、卸载后重挂和冷启动仍能读取同一内容。整盘回执记录各组的来宾结果和真实退出，核对 cyclictest、netperf 的原脚本标记与进程清场。完整运行的验收以串口中所有接入组的结果和收尾状态为依据。
+
 ## 2026-11-29 · IPv4 UDP epoll
 
 在 WSL Ubuntu 的 QEMU 8.2.2 上运行 `make run-system arch=riscv64`。使用 RV64 `virt`、1 hart、1 GiB、OpenSBI、VirtIO 块盘和网卡。宿主从 `127.0.0.1` 经 QEMU 用户态网络向来宾 UDP 端口 39024 依次发送一个字节 `A`、`B`。独立 12 MiB EXT4 镜像在 runner 的 `/glibc/basic/pipe` 槽位放入 epoll 专项 ELF。

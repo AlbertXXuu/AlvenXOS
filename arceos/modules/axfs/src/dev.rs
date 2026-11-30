@@ -112,4 +112,9 @@ impl Disk {
         };
         Ok(write_size)
     }
+
+    /// Commit pending writes to the block device.
+    pub fn flush(&mut self) -> DevResult {
+        self.dev.flush()
+    }
 }

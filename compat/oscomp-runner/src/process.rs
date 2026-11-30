@@ -549,6 +549,9 @@ pub struct ProcessControlBlock {
     /// and the exiting thread makes that wakeup happen (see
     /// [`crate::task::clear_child_tid`]).
     pub clear_child_tid: usize,
+    /// Opaque user pointer registered by this thread with set_robust_list().
+    /// A zero value means the thread has no registered robust list.
+    pub robust_list_head: usize,
     pub fd_table: Arc<Mutex<FdTable>>,
     pub cwd: Arc<Mutex<crate::memfs::ResolvedPath>>,
     /// Path of the currently executing program (`/proc/self/exe`).
@@ -1133,6 +1136,11 @@ impl ProcessManager {
 
     pub fn count(&self) -> usize {
         self.processes.len()
+    }
+
+    /// Snapshot PCB references so callers can inspect them after dropping the table lock.
+    pub(crate) fn pcb_snapshot(&self) -> Vec<Arc<Mutex<ProcessControlBlock>>> {
+        self.processes.values().cloned().collect()
     }
 
     /// PCBs of every thread of the thread group `tgid` (leader included).
@@ -2003,6 +2011,7 @@ pub fn create_init_process(
         mmap_top: heap_base,
         // 阶段 6：init has no user program, so it never has a tid word to clear.
         clear_child_tid: 0,
+        robust_list_head: 0,
         fd_table: Arc::new(Mutex::new(FdTable::new())),
         cwd: Arc::new(Mutex::new(crate::memfs::ResolvedPath::at_root("/"))),
         exe_path: Arc::new(Mutex::new(String::from("/init"))),

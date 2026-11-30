@@ -8,10 +8,12 @@ use axio::PollState;
 use axsync::Mutex;
 
 use smoltcp::iface::SocketHandle;
-use smoltcp::socket::tcp::{self, ConnectError, State};
+use smoltcp::socket::tcp::{self, ConnectError, RecvError, State};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 
-use super::addr::{UNSPECIFIED_ENDPOINT, endpoint_to_sockaddr, sockaddr_to_endpoint};
+use super::addr::{
+    UNSPECIFIED_ENDPOINT, endpoint_to_sockaddr, loopback_source, sockaddr_to_endpoint,
+};
 use super::listen_table::ListenKey;
 use super::{ETH0, LISTEN_TABLE, SOCKET_SET, SocketSetWrapper};
 
@@ -65,6 +67,7 @@ pub struct TcpSocket {
     local_addr: Mutex<IpEndpoint>,
     peer_addr: Mutex<IpEndpoint>,
     nonblock: AtomicBool,
+    write_shut: AtomicBool,
     read_epoch: AtomicU64,
     write_epoch: AtomicU64,
     connect_epoch: AtomicU64,
@@ -82,6 +85,7 @@ impl TcpSocket {
             local_addr: Mutex::new(UNSPECIFIED_ENDPOINT),
             peer_addr: Mutex::new(UNSPECIFIED_ENDPOINT),
             nonblock: AtomicBool::new(false),
+            write_shut: AtomicBool::new(false),
             read_epoch: AtomicU64::new(0),
             write_epoch: AtomicU64::new(0),
             connect_epoch: AtomicU64::new(0),
@@ -103,6 +107,7 @@ impl TcpSocket {
             local_addr: Mutex::new(local_addr),
             peer_addr: Mutex::new(peer_addr),
             nonblock: AtomicBool::new(false),
+            write_shut: AtomicBool::new(false),
             read_epoch: AtomicU64::new(0),
             write_epoch: AtomicU64::new(0),
             connect_epoch: AtomicU64::new(0),
@@ -258,12 +263,21 @@ impl TcpSocket {
     ///
     /// It's must be called after [`bind`](Self::bind) and [`listen`](Self::listen).
     pub fn accept(&self) -> AxResult<TcpSocket> {
+        self.accept_impl(false)
+    }
+
+    /// Attempt one accept without changing the socket's blocking mode.
+    pub fn try_accept(&self) -> AxResult<TcpSocket> {
+        self.accept_impl(true)
+    }
+
+    fn accept_impl(&self, try_once: bool) -> AxResult<TcpSocket> {
         if !self.is_listening() {
             return ax_err!(InvalidInput, "socket accept() failed: not listen");
         }
 
         let key = self.listener.lock().clone().ok_or(AxError::InvalidInput)?;
-        self.block_on(|| {
+        self.block_on(try_once, || {
             let (handle, (local_addr, peer_addr)) = LISTEN_TABLE.accept(&key)?;
             debug!("TCP socket accepted a new connection {}", peer_addr);
             Ok(TcpSocket::new_connected(handle, local_addr, peer_addr))
@@ -300,8 +314,39 @@ impl TcpSocket {
         Ok(())
     }
 
+    /// Send FIN after queued data and keep the receive half available.
+    pub fn shutdown_write(&self) -> AxResult {
+        if self.is_connecting() {
+            SOCKET_SET.poll_interfaces();
+            self.refresh_connect_state()?;
+        }
+        let handle = self.socket_handle()?;
+        SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
+            if !self.is_connected() {
+                return Err(AxError::NotConnected);
+            }
+            self.write_shut.store(true, Ordering::Release);
+            socket.close();
+            Ok(())
+        })?;
+        SOCKET_SET.poll_interfaces();
+        Ok(())
+    }
+
     /// Receives data from the socket, stores it in the given buffer.
     pub fn recv(&self, buf: &mut [u8]) -> AxResult<usize> {
+        self.recv_impl(buf, false)
+    }
+
+    /// Attempt one receive without changing the socket's blocking mode.
+    pub fn try_recv(&self, buf: &mut [u8]) -> AxResult<usize> {
+        self.recv_impl(buf, true)
+    }
+
+    fn recv_impl(&self, buf: &mut [u8], try_once: bool) -> AxResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         if self.is_connecting() {
             SOCKET_SET.poll_interfaces();
             if matches!(
@@ -316,29 +361,21 @@ impl TcpSocket {
         }
 
         let handle = self.socket_handle()?;
-        self.block_on(|| {
+        self.block_on(try_once, || {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
-                if !socket.is_active() {
-                    // not open
-                    ax_err!(ConnectionRefused, "socket recv() failed")
-                } else if !socket.may_recv() {
-                    // connection closed
-                    Ok(0)
-                } else if socket.recv_queue() > 0 {
-                    // data available
-                    // TODO: use socket.recv(|buf| {...})
-                    let len = socket
-                        .recv_slice(buf)
-                        .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
-                    if len != 0 && socket.may_recv() && !socket.can_recv() {
-                        // EOF is still readable. Only rearm on losing data readiness.
-                        self.read_epoch.fetch_add(1, Ordering::Release);
+                let len = match socket.recv_slice(buf) {
+                    Ok(0) => return Err(AxError::WouldBlock),
+                    Ok(len) => len,
+                    Err(RecvError::Finished) => return Ok(0),
+                    Err(RecvError::InvalidState) => {
+                        return ax_err!(ConnectionRefused, "socket recv() failed");
                     }
-                    Ok(len)
-                } else {
-                    // no more data
-                    Err(AxError::WouldBlock)
+                };
+                if socket.may_recv() && !socket.can_recv() {
+                    // EOF is still readable. Only rearm on losing data readiness.
+                    self.read_epoch.fetch_add(1, Ordering::Release);
                 }
+                Ok(len)
             })
         })
     }
@@ -359,9 +396,11 @@ impl TcpSocket {
         }
 
         let handle = self.socket_handle()?;
-        self.block_on(|| {
+        self.block_on(false, || {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
-                if !socket.is_active() || !socket.may_send() {
+                if self.write_shut.load(Ordering::Acquire) {
+                    Err(AxError::BrokenPipe)
+                } else if !socket.is_active() || !socket.may_send() {
                     // closed by remote
                     ax_err!(ConnectionReset, "socket send() failed")
                 } else if socket.can_send() {
@@ -584,7 +623,8 @@ impl TcpSocket {
         }
 
         let result = (|| {
-            let endpoint = self.bound_endpoint()?;
+            let mut endpoint = self.bound_endpoint()?;
+            endpoint.addr = loopback_source(endpoint.addr, sockaddr_to_endpoint(remote_addr).addr)?;
             let handle = *self.handle.lock().get_or_insert_with(|| {
                 SOCKET_SET.add(SocketSetWrapper::new_tcp_socket())
             });
@@ -597,6 +637,7 @@ impl TcpSocket {
                             ConnectError::InvalidState => AxError::BadState,
                             ConnectError::Unaddressable => AxError::ConnectionRefused,
                         })?;
+                    self.write_shut.store(false, Ordering::Release);
                     Ok((socket.local_endpoint().unwrap(), socket.remote_endpoint().unwrap()))
                 },
             )?;
@@ -720,11 +761,11 @@ impl TcpSocket {
     /// If the socket is non-blocking, it calls the function once and returns
     /// immediately. Otherwise, it may call the function multiple times if it
     /// returns [`Err(WouldBlock)`](AxError::WouldBlock).
-    fn block_on<F, T>(&self, mut f: F) -> AxResult<T>
+    fn block_on<F, T>(&self, try_once: bool, mut f: F) -> AxResult<T>
     where
         F: FnMut() -> AxResult<T>,
     {
-        if self.is_nonblocking() {
+        if try_once || self.is_nonblocking() {
             SOCKET_SET.poll_interfaces();
             f()
         } else {

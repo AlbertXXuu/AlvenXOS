@@ -16,8 +16,36 @@ use alloc::format;
 /// 5. Waits for completion and returns the exit code
 ///
 /// Only available on RISC-V (requires trap module).
-#[cfg(target_arch = "riscv64")]
 pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: &str) -> i32 {
+    run_elf_test_inner(elf_data, test_name, extra_args, cwd, None)
+}
+
+/// Run a suite script and report whether its session was completely reaped.
+pub fn run_elf_suite_script(
+    elf_data: &[u8],
+    group: &str,
+    extra_args: &[&str],
+    cwd: &str,
+) -> (i32, bool) {
+    let mut clean = true;
+    let status = run_elf_test_inner(
+        elf_data,
+        "busybox",
+        extra_args,
+        cwd,
+        Some((group, &mut clean)),
+    );
+    (status, clean)
+}
+
+#[cfg(target_arch = "riscv64")]
+fn run_elf_test_inner(
+    elf_data: &[u8],
+    test_name: &str,
+    extra_args: &[&str],
+    cwd: &str,
+    suite: Option<(&str, &mut bool)>,
+) -> i32 {
     use crate::process::{self, ProcessState, layout};
     use crate::trap::TrapContext;
     use alloc::sync::Arc;
@@ -159,6 +187,7 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
         // 阶段 6：no tid word to clear until the test calls
         // `set_tid_address()`/`clone(CLONE_CHILD_CLEARTID)`.
         clear_child_tid: 0,
+        robust_list_head: 0,
         fd_table: Arc::new(Mutex::new(process::FdTable::new())),
         cwd: Arc::new(Mutex::new(crate::memfs::ResolvedPath::at_root(cwd))),
         exe_path: Arc::new(Mutex::new(alloc::format!("/{}", test_name))),
@@ -226,6 +255,12 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
         }
     }
 
+    // Each suite starts in its own session (SID = pid). Stop residual
+    // descendants before reaping or starting another group.
+    let cleanup = suite
+        .as_ref()
+        .map(|(name, _)| stop_suite_session(pid, name, tick));
+
     // Reap the finished test together with its zombie descendants: without
     // this every test would leave a PCB (plus its address space and fd table)
     // in the process manager.
@@ -249,16 +284,91 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
         process::process_manager().lock().count()
     );
 
+    if let (Some((name, clean)), Some((leftovers, signalled))) = (suite, cleanup) {
+        let remaining = suite_pcbs(pid, false).len();
+        *clean = remaining == 0;
+        println!(
+            "[test_runner] {}: session={} initial_live_tasks={} sigkill_queued={} remaining_pcbs={}",
+            name, pid, leftovers, signalled, remaining,
+        );
+    }
+
     exit_code
+}
+
+#[cfg(target_arch = "riscv64")]
+fn suite_pcbs(
+    sid: usize,
+    live_only: bool,
+) -> alloc::vec::Vec<alloc::sync::Arc<axstd::sync::Mutex<crate::process::ProcessControlBlock>>> {
+    use crate::process::{ProcessState, process_manager};
+
+    let snapshot = process_manager().lock().pcb_snapshot();
+    snapshot
+        .into_iter()
+        .filter(|pcb| {
+            let group = {
+                let process = pcb.lock();
+                if live_only && process.state == ProcessState::Exited {
+                    return false;
+                }
+                process.thread_group.clone()
+            };
+            group.lock().sid == sid
+        })
+        .collect()
+}
+
+#[cfg(target_arch = "riscv64")]
+fn stop_suite_session(sid: usize, name: &str, tick: core::time::Duration) -> (usize, usize) {
+    use crate::process::ProcessState;
+    use crate::task::SIGKILL;
+    use alloc::collections::BTreeSet;
+    use alloc::vec::Vec;
+    use core::time::Duration;
+
+    let mut live = suite_pcbs(sid, true);
+    let leftovers = live.len();
+    if leftovers != 0 {
+        let tids: Vec<_> = live.iter().map(|pcb| pcb.lock().pid).collect();
+        println!(
+            "[test_runner] {}: script left {} live task(s) in session {}: {:?}",
+            name, leftovers, sid, tids,
+        );
+    }
+
+    let started = axhal::time::monotonic_time();
+    let mut signalled = BTreeSet::new();
+    let limit = Duration::from_secs(1);
+    while !live.is_empty() {
+        for pcb in live {
+            let process = pcb.lock();
+            if process.state != ProcessState::Exited && signalled.insert(process.pid) {
+                // Set the real signal. The task's interruptible wait and trap
+                // path perform normal exit and release its resources.
+                process.pending_signals.lock().add(SIGKILL as i32);
+            }
+        }
+        let elapsed = axhal::time::monotonic_time().saturating_sub(started);
+        let remaining = limit.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            break;
+        }
+        axtask::sleep(tick.min(remaining));
+        live = suite_pcbs(sid, true);
+    }
+
+    (leftovers, signalled.len())
 }
 
 /// Fallback for non-RISC-V: run_elf_test returns -1 (not supported)
 #[cfg(not(target_arch = "riscv64"))]
-pub fn run_elf_test(
+fn run_elf_test_inner(
     _elf_data: &[u8],
     _test_name: &str,
     _extra_args: &[&str],
     _cwd: &str,
+    _suite: Option<(&str, &mut bool)>,
 ) -> i32 {
     -1
 }

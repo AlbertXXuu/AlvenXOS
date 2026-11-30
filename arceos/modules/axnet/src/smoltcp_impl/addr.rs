@@ -3,6 +3,25 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 
 pub const UNSPECIFIED_IP: IpAddress = IpAddress::v4(0, 0, 0, 0);
 pub const UNSPECIFIED_ENDPOINT: IpEndpoint = IpEndpoint::new(UNSPECIFIED_IP, 0);
+pub const IPV4_LOOPBACK: IpAddress = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
+
+pub fn is_ipv4_loopback(addr: IpAddress) -> bool {
+    matches!(addr, IpAddress::Ipv4(addr) if addr.is_loopback())
+}
+
+/// Select the supported local source address and reject mixed loopback routes.
+pub fn loopback_source(
+    local: Option<IpAddress>,
+    remote: IpAddress,
+) -> axerrno::AxResult<Option<IpAddress>> {
+    let loopback = is_ipv4_loopback(remote);
+    if (loopback && remote != IPV4_LOOPBACK)
+        || local.is_some_and(|addr| is_ipv4_loopback(addr) != loopback)
+    {
+        return Err(axerrno::AxError::ConnectionRefused);
+    }
+    Ok(if loopback { Some(IPV4_LOOPBACK) } else { local })
+}
 
 /// Convert an [`IpEndpoint`] to a [`SocketAddr`].
 /// This replaces the `From<IpEndpoint> for SocketAddr` impl that existed

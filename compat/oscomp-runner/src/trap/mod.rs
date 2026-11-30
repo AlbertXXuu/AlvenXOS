@@ -7,11 +7,9 @@ use core::arch::{asm, global_asm};
 use crate::config::TRAMPOLINE;
 use crate::syscall::syscall_dispatch;
 use crate::task::{
-    check_signals_of_current, check_fatal_signals, current_add_signal,
-    deliver_signal,
-    current_trap_cx, current_trap_cx_user_va, current_user_token,
-    exit_current_and_run_next_by_signal, suspend_current_and_run_next,
-    SIGSEGV, SIGILL, SIGFPE, SIGBUS,
+    SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, check_fatal_signals, check_signals_of_current,
+    current_add_signal, current_trap_cx, current_trap_cx_user_va, current_user_token,
+    deliver_signal, exit_current_and_run_next_by_signal, suspend_current_and_run_next,
 };
 use crate::timer::{check_timer, set_next_trigger};
 
@@ -275,8 +273,8 @@ pub fn trap_handler() -> ! {
                 current_add_signal(SIGILL);
             }
             EXC_BREAKPOINT => {
-                current_trap_cx().sepc += 4;
-                writeback_needed = true;
+                // Keep the breakpoint PC in the saved context for a user handler.
+                current_add_signal(SIGTRAP);
             }
             _ => {
                 panic!("Unsupported exception: code={}, stval={:#x}!", code, stval_val);

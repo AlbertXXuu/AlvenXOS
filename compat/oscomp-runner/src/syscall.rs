@@ -186,9 +186,11 @@ pub const SYS_TIMES:       usize = 153;
 pub const SYS_CLOCK_GETTIME: usize = 113;
 pub const SYS_CLOCK_GETRES: usize = 114;
 pub const SYS_CLOCK_NANOSLEEP: usize = 115;
-pub const SYS_NANOSLEEP:   usize = 101;
-pub const SYS_GETRUSAGE:   usize = 165;
-pub const SYS_SYSINFO:     usize = 179;
+pub const SYS_NANOSLEEP: usize = 101;
+pub const SYS_GETITIMER: usize = 102;
+pub const SYS_SETITIMER: usize = 103;
+pub const SYS_GETRUSAGE: usize = 165;
+pub const SYS_SYSINFO: usize = 179;
 
 // Network
 pub const SYS_SOCKET:     usize = 198;
@@ -411,8 +413,10 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_GETTIMEOFDAY => sys_gettimeofday(args[0]),
         SYS_TIMES      => sys_times(args[0]),
         SYS_CLOCK_GETTIME => sys_clock_gettime(args[0], args[1]),
-        SYS_CLOCK_GETRES  => sys_clock_getres(args[0], args[1]),
-        SYS_NANOSLEEP     => sys_nanosleep(args[0], args[1]),
+        SYS_CLOCK_GETRES => sys_clock_getres(args[0], args[1]),
+        SYS_NANOSLEEP => sys_nanosleep(args[0], args[1]),
+        SYS_GETITIMER => sys_itimer(args[0], None, args[1]),
+        SYS_SETITIMER => sys_itimer(args[0], Some(args[1]), args[2]),
         SYS_CLOCK_NANOSLEEP => sys_clock_nanosleep(args[0], args[1], args[2], args[3]),
         SYS_GETRUSAGE  => sys_getrusage(args[0], args[1]),
         SYS_SYSINFO    => sys_sysinfo(args[0]),
@@ -422,7 +426,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_KILL          => sys_kill(args[0], args[1]),
         SYS_TKILL         => sys_tkill(args[0], args[1]),
         SYS_TGKILL        => sys_tgkill(args[0], args[1], args[2]),
-        SYS_SIGACTION | SYS_RT_SIGACTION => sys_sigaction(args[0], args[1], args[2]),
+        SYS_SIGACTION | SYS_RT_SIGACTION => sys_sigaction(args[0], args[1], args[2], args[3]),
         SYS_SIGPROCMASK | SYS_RT_SIGPROCMASK => sys_sigprocmask(args[0], args[1], args[2]),
         SYS_SIGRETURN | SYS_RT_SIGRETURN => sys_sigreturn(),
         SYS_RT_SIGPENDING  => sys_sigpending(args[0]),
@@ -472,10 +476,11 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_PRCTL      => sys_prctl(args[0], args[1], args[2], args[3]),
         SYS_PRLIMIT64  => sys_prlimit64(args[0], args[1], args[2], args[3]),
         SYS_RSEQ       => Ok(0),
-        SYS_MEMBARRIER | SYS_SET_ROBUST_LIST | SYS_MLOCK | SYS_MUNLOCK => Ok(0),
-        SYS_GET_ROBUST_LIST => sys_get_robust_list(args[0], args[1], args[2]),
+        SYS_MEMBARRIER | SYS_MLOCK | SYS_MUNLOCK => Ok(0),
+        SYS_SET_ROBUST_LIST => sys_set_robust_list(args[0], args[1]),
+        SYS_GET_ROBUST_LIST => sys_get_robust_list(args[0] as i32, args[1], args[2]),
         SYS_FUTEX      => sys_futex(args[0], args[1], args[2]),
-        SYS_SCHED_SETAFFINITY => Ok(0),
+        SYS_SCHED_SETAFFINITY => sys_setaffinity(args[0], args[1], args[2]),
         SYS_SCHED_GETAFFINITY => sys_getaffinity(args[0], args[1], args[2]),
         SYS_SCHED_SETSCHEDULER => sys_setscheduler(args[0], args[1], args[2]),
         SYS_SCHED_GETSCHEDULER => sys_getscheduler(args[0]),
@@ -713,6 +718,7 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
         // 阶段 6：a forked child starts with no tid word to clear (Linux resets
         // `clear_child_tid` in `copy_process()` as well).
         clear_child_tid: 0,
+        robust_list_head: 0,
         fd_table: Arc::new(axstd::sync::Mutex::new(child_fd_table)),
         cwd: Arc::new(axstd::sync::Mutex::new(parent.cwd.lock().clone())),
         exe_path: Arc::new(axstd::sync::Mutex::new(parent.exe_path.lock().clone())),
@@ -937,6 +943,8 @@ fn sys_clone(
         // 这就是 `pthread_join()` 睡觉的那个 tid 字；`CLONE_CHILD_SETTID` 只是
         // 现在把 TID 写进去（上面已经写过）。两个标志都没带 -> 退出时无事可做。
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
+        // A new task has no registration even when it shares the address space.
+        robust_list_head: 0,
         // 阶段 7：只有 `CLONE_FILES` 才共享 fd 表。共享地址空间但不带
         // `CLONE_FILES` 的 clone 也必须有自己的一份**拷贝**：
         // 否则子进程 `close()` 一个 socket 会把父进程的同一个描述符一起关掉，
@@ -1344,6 +1352,7 @@ fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> AxResult<isi
         // meaningless (and probably unmapped) — drop it, like Linux does when the
         // memory map is replaced.
         guard.clear_child_tid = 0;
+        guard.robust_list_head = 0;
         guard.user_stack_base = VirtAddr::from_usize(
             layout::user_stack_top().as_usize() - layout::USER_STACK_SIZE,
         );
@@ -2534,10 +2543,10 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             Ok(n as isize)
         }
         // 阶段 8：块设备 —— fd 偏移就是字节偏移；越界读返回 0（EOF）。
-        FdKind::Block(_) => {
+        FdKind::Block(node) => {
             let mut data = alloc::vec![0u8; count];
             let off = *entry.offset.lock();
-            let n = crate::drivers::blockdev::read_root_at(off, &mut data)?;
+            let n = node.read_at(off, &mut data)?;
             if n > 0 {
                 let pcb = current_pcb();
                 let guard = pcb.lock();
@@ -2547,6 +2556,22 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             Ok(n as isize)
         }
         FdKind::File => {
+            if entry.file_system.is_vfat() {
+                if entry.flags & O_WRONLY != 0 {
+                    return Err(AxError::BadFileDescriptor);
+                }
+                let pcb = current_pcb();
+                let guard = pcb.lock();
+                let mut offset = entry.offset.lock();
+                let data = entry
+                    .file_system
+                    .read_vfat_at(&entry.path, *offset, count)?;
+                if !data.is_empty() {
+                    write_user_bytes(&guard, buf_ptr, &data)?;
+                    *offset += data.len() as u64;
+                }
+                return Ok(data.len() as isize);
+            }
             // 阶段 8: `/proc/self/...` is generated from the PCB on every read;
             // everything else comes from the memory/ext4 filesystem.
             let pcb = current_pcb();
@@ -2656,6 +2681,19 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
     let entry = fd_entry_of(fd)?;
     match entry.kind {
         FdKind::File => {
+            if entry.file_system.is_vfat() {
+                if entry.flags & O_WRONLY != 0 {
+                    return Err(AxError::BadFileDescriptor);
+                }
+                let data = entry
+                    .file_system
+                    .read_vfat_at(&entry.path, offset as u64, count)?;
+                if !data.is_empty() {
+                    let pcb = current_pcb();
+                    write_user_bytes(&pcb.lock(), buf_ptr, &data)?;
+                }
+                return Ok(data.len() as isize);
+            }
             // 阶段 8: `/proc/self/...` is generated from the PCB, like `read()`.
             let pcb = current_pcb();
             let data = {
@@ -2676,9 +2714,9 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
         }
         // 阶段 8：块设备上的 `pread` 用参数里的偏移，而不是 fd 的游标
         // （这正是 `pread` 与 `read` 的唯一区别）。
-        FdKind::Block(_) => {
+        FdKind::Block(node) => {
             let mut data = alloc::vec![0u8; count];
-            let n = crate::drivers::blockdev::read_root_at(offset as u64, &mut data)?;
+            let n = node.read_at(offset as u64, &mut data)?;
             if n > 0 {
                 let pcb = current_pcb();
                 let guard = pcb.lock();
@@ -2839,14 +2877,13 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             if entry.flags & O_WRONLY as u32 == 0 && entry.flags & O_RDWR as u32 == 0 {
                 return Err(AxError::BadFileDescriptor);
             }
-            let off = if entry.flags & O_APPEND != 0 {
-                entry.file_system.metadata(&entry.path).map(|m| m.size as usize).unwrap_or(0)
-            } else {
-                *entry.offset.lock() as usize
-            };
-            entry.file_system.write_at(&entry.path, off, &buf).ok_or(AxError::Io)?;
-            *entry.offset.lock() = (off + buf.len()) as u64;
-            Ok(buf.len() as isize)
+            entry.file_system.require_writable()?;
+            drop(pcb_guard);
+            let mut offset = entry.offset.lock();
+            let pos = (entry.flags & O_APPEND == 0).then_some(*offset);
+            let (written, end) = entry.file_system.write_at(&entry.path, pos, &buf)?;
+            *offset = end;
+            Ok(written as isize)
         }
         FdKind::Dir => Err(AxError::IsADirectory),
         // 阶段 8：字符设备的写路径（null/zero 丢弃、full 返回 ENOSPC、
@@ -2858,14 +2895,8 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             let n = node.driver.write(&buf)?;
             Ok(n as isize)
         }
-        // 阶段 8：块设备的写路径。根分区只读，驱动自己返回 `EROFS` ——
-        // 只读这个约束属于驱动，而不是 syscall 层的 if。
-        FdKind::Block(_) => {
-            let off = *entry.offset.lock();
-            let n = crate::drivers::blockdev::write_root_at(off, &buf)?;
-            *entry.offset.lock() = off + n as u64;
-            Ok(n as isize)
-        }
+        // Keep raw writes from invalidating the read-only root disk cache.
+        FdKind::Block(_) => Err(AxError::ReadOnlyFilesystem),
         // 维度四：eventfd —— 写入即累加（这就是 sem_post 的内核侧）。
         FdKind::EventFd(ef) => {
             if buf.len() < 8 {
@@ -2888,14 +2919,21 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
     }
     let count = crate::uaccess::clamp_rw_count(count);
     let entry = fd_entry_of(fd)?;
-    if !matches!(entry.kind, FdKind::File) {
+    match entry.kind {
+        FdKind::File => {}
+        FdKind::Block(_) => return Err(AxError::ReadOnlyFilesystem),
+        _ => return Err(AxError::BadFileDescriptor),
+    }
+    entry.file_system.require_writable()?;
+    if entry.file_system.is_vfat() && entry.flags & (O_WRONLY | O_RDWR) == 0 {
         return Err(AxError::BadFileDescriptor);
     }
     let pcb = current_pcb();
-    let guard = pcb.lock();
-    let buf = read_user_vec(&guard, buf_ptr, count)?;
-    entry.file_system.write_at(&entry.path, offset as usize, &buf).ok_or(AxError::Io)?;
-    Ok(buf.len() as isize)
+    let buf = read_user_vec(&pcb.lock(), buf_ptr, count)?;
+    let (written, _) = entry
+        .file_system
+        .write_at(&entry.path, Some(offset as u64), &buf)?;
+    Ok(written as isize)
 }
 
 fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
@@ -3006,9 +3044,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
             return fd.map(|f| f as isize).ok_or(AxError::NoMemory);
         }
         if let Some(node) = crate::drivers::blockdev::lookup(&path) {
-            // 块设备节点只读打开没有意义以外的情况：根分区只读，写请求在
-            // `write` 里返回 EACCES，这里不做额外限制（`O_RDWR` 也允许打开，
-            // 与 Linux 一致）。
+            // The read-only disk rejects writes at the I/O entry points.
             let fd = {
                 let mut fd_table = pcb_guard.fd_table.lock();
                 fd_table.alloc_entry(flags, path, FdKind::Block(node))
@@ -3056,6 +3092,9 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
     }
 
     let existed = file_system.exists(&path);
+    if flags & (O_WRONLY | O_RDWR | O_TRUNC) != 0 || !existed && flags & O_CREAT != 0 {
+        file_system.require_writable()?;
+    }
     if !existed {
         if flags & O_CREAT == 0 {
             return Err(AxError::NotFound);
@@ -3067,9 +3106,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
         if !file_system.is_dir(parent) {
             return Err(AxError::NotFound);
         }
-        if !file_system.create_file(&path) {
-            return Err(AxError::Io);
-        }
+        file_system.create_file(&path, flags & O_EXCL != 0)?;
     } else if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
         return Err(AxError::AlreadyExists);
     }
@@ -3087,8 +3124,8 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
     if flags & O_DIRECTORY != 0 {
         return Err(AxError::NotADirectory);
     }
-    if flags & O_TRUNC != 0 && !file_system.truncate(&path, 0) {
-        return Err(AxError::Io);
+    if flags & O_TRUNC != 0 {
+        file_system.truncate(&path, 0)?;
     }
 
     let mut fd_table = pcb_guard.fd_table.lock();
@@ -3250,7 +3287,7 @@ fn sys_lseek(fd: usize, offset: i64, whence: usize) -> AxResult<isize> {
     // 阶段 8：`/dev/vda` 的"文件大小"就是盘的容量 —— `memfs` 里没有这个
     // 路径，直接查文件系统会得到 0，`SEEK_END` 就会永远停在 0。
     let size = match entry.kind {
-        FdKind::Block(_) => crate::drivers::blockdev::root_size_bytes() as i64,
+        FdKind::Block(node) => node.size_bytes() as i64,
         _ => file_size(&entry),
     };
     let base = match whence {
@@ -3297,16 +3334,16 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
         // 阶段 8：两个块设备 ioctl。非块设备 fd 上调用返回 ENOTTY，
         // 与 Linux 一致（`ioctl(2)`: "inappropriate ioctl for device"）。
         BLKGETSIZE64 | BLKSSZGET => {
-            if !matches!(entry.kind, FdKind::Block(_)) {
+            let FdKind::Block(node) = entry.kind else {
                 return Err(linux_err(LinuxError::ENOTTY));
-            }
+            };
             let pcb = current_pcb();
             let guard = pcb.lock();
             if request == BLKGETSIZE64 {
-                let size = crate::drivers::blockdev::root_size_bytes();
+                let size = node.size_bytes();
                 write_user_bytes(&guard, arg, &size.to_le_bytes())?;
             } else {
-                let bs = crate::drivers::blockdev::root_block_size() as i32;
+                let bs = node.block_size() as i32;
                 write_user_bytes(&guard, arg, &bs.to_le_bytes())?;
             }
             Ok(0)
@@ -3416,6 +3453,9 @@ fn stat_for_path(
     path: &str,
     file_system: &memfs::FileSystem,
 ) -> AxResult<StatInfo> {
+    if let Some(node) = crate::drivers::blockdev::lookup(path) {
+        return Ok(block_stat(node));
+    }
     // 阶段 8: a `/proc` pseudo file exists even though no filesystem has it.
     if let Some(entry) = crate::procfs::lookup(guard, path) {
         return Ok(StatInfo {
@@ -3474,17 +3514,7 @@ fn stat_for_fd(
             blocks: 0,
             rdev: node.rdev(),
         }),
-        // 阶段 8：块设备的 `st_size` 是容量（Linux 对块设备节点也是这么报）。
-        FdKind::Block(node) => Ok(StatInfo {
-            ino: 0x300 + fd as u64,
-            mode: S_IFBLK | 0o660,
-            nlink: 1,
-            uid: 0,
-            gid: 0,
-            size: crate::drivers::blockdev::root_size_bytes(),
-            blocks: 0,
-            rdev: node.rdev(),
-        }),
+        FdKind::Block(node) => Ok(block_stat(node)),
         FdKind::SocketPair { .. } => Ok(StatInfo {
             ino: 0x400 + fd as u64,
             mode: S_IFSOCK | 0o600,
@@ -3538,6 +3568,19 @@ fn stat_for_fd(
                 rdev: 0,
             })
         }
+    }
+}
+
+fn block_stat(node: &crate::drivers::blockdev::BlockNode) -> StatInfo {
+    StatInfo {
+        ino: 0x300 + u64::from(node.minor),
+        mode: S_IFBLK | 0o660,
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        size: node.size_bytes(),
+        blocks: 0,
+        rdev: node.rdev(),
     }
 }
 
@@ -3676,6 +3719,15 @@ fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
     for (name, is_dir) in names {
         entries.push((name, if is_dir { 4 } else { 8 }));
     }
+    if entry.path == "/dev" {
+        for node in crate::drivers::blockdev::nodes() {
+            if let Some((_, kind)) = entries.iter_mut().find(|(name, _)| name == node.name) {
+                *kind = 6; // DT_BLK
+            } else {
+                entries.push((String::from(node.name), 6));
+            }
+        }
+    }
     if start >= entries.len() {
         return Ok(0);
     }
@@ -3704,7 +3756,9 @@ fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
         } else {
             alloc::format!("{}/{}", entry.path, name)
         };
-        let ino = if name == ".." {
+        let ino = if *ty == 6 {
+            crate::drivers::blockdev::lookup(&full).map_or(0, |node| block_stat(node).ino)
+        } else if name == ".." {
             memfs::filesystem(&full).ino(&full)
         } else {
             entry.file_system.ino(&full)
@@ -3793,11 +3847,9 @@ fn sys_mkdirat(dirfd: usize, path_ptr: usize, _mode: usize) -> AxResult<isize> {
     if path.file_system.exists(&path) {
         return Err(AxError::AlreadyExists);
     }
-    if path.file_system.create_dir(&path) {
-        Ok(0)
-    } else {
-        Err(AxError::NotFound)
-    }
+    path.file_system.require_writable()?;
+    path.file_system.create_dir(&path)?;
+    Ok(0)
 }
 
 fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<isize> {
@@ -3816,11 +3868,13 @@ fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<isize> 
         if !is_dir {
             return Err(AxError::NotADirectory);
         }
+        path.file_system.require_overlay_mutation()?;
         if path.file_system.remove_dir(&path) { Ok(0) } else { Err(AxError::DirectoryNotEmpty) }
     } else {
         if is_dir {
             return Err(AxError::IsADirectory);
         }
+        path.file_system.require_overlay_mutation()?;
         if path.file_system.remove_file(&path) { Ok(0) } else { Err(AxError::NotFound) }
     }
 }
@@ -3851,6 +3905,7 @@ fn sys_linkat(
     if !old.file_system.same_as(&new.file_system) {
         return Err(linux_err(LinuxError::EXDEV));
     }
+    new.file_system.require_overlay_mutation()?;
     if old.file_system.link(&old, &new) { Ok(0) } else { Err(AxError::Io) }
 }
 
@@ -3879,10 +3934,11 @@ fn sys_renameat(
     if memfs::mount_covers_path(&old) || memfs::mount_covers_path(&new) {
         return Err(linux_err(LinuxError::EBUSY));
     }
+    old.file_system.require_overlay_mutation()?;
     if old.file_system.rename(&old, &new) { Ok(0) } else { Err(AxError::Io) }
 }
 
-/// Mount a new RAM filesystem over an existing directory.
+/// Mount a RAM filesystem or FAT volume over an existing directory.
 fn sys_mount(
     source_ptr: usize,
     target_ptr: usize,
@@ -3890,32 +3946,48 @@ fn sys_mount(
     flags: usize,
     data_ptr: usize,
 ) -> AxResult<isize> {
-    if flags != 0 {
+    const MS_RDONLY: usize = 1;
+    if flags & !MS_RDONLY != 0 {
         return Err(AxError::InvalidInput);
     }
-    let (target, fstype) = {
+    let (source, target, fstype) = {
         let pcb = current_pcb();
         let guard = pcb.lock();
-        if source_ptr != 0 {
-            read_user_string(&guard, source_ptr, 4096)?;
-        }
+        let source = if source_ptr != 0 {
+            read_user_string(&guard, source_ptr, 4096)?
+        } else {
+            String::new()
+        };
         if data_ptr != 0 && !read_user_string(&guard, data_ptr, 4096)?.is_empty() {
             return Err(AxError::InvalidInput);
         }
         (
+            source,
             read_user_string(&guard, target_ptr, 4096)?,
             read_user_string(&guard, fstype_ptr, 32)?,
         )
     };
-    if !matches!(fstype.as_str(), "tmpfs" | "ramfs") {
-        return Err(linux_err(LinuxError::ENODEV));
+    match fstype.as_str() {
+        "tmpfs" | "ramfs" if flags == 0 => {
+            let target = resolve_at(AT_FDCWD as usize, &target)?;
+            memfs::mount_memory(&target)?;
+        }
+        "tmpfs" | "ramfs" => return Err(AxError::InvalidInput),
+        "vfat" => {
+            let source = resolve_at(AT_FDCWD as usize, &source)?;
+            let disk = crate::drivers::blockdev::lookup(&source)
+                .and_then(|node| node.device())
+                .ok_or_else(|| linux_err(LinuxError::ENODEV))?;
+            let target = resolve_at(AT_FDCWD as usize, &target)?;
+            let volume = crate::vfat::Volume::mount(disk, flags & MS_RDONLY == 0)?;
+            memfs::mount_vfat(&target, volume)?;
+        }
+        _ => return Err(linux_err(LinuxError::ENODEV)),
     }
-    let target = resolve_at(AT_FDCWD as usize, &target)?;
-    memfs::mount_memory(&target)?;
     Ok(0)
 }
 
-/// Unmount a RAM filesystem and uncover the original directory.
+/// Unmount the current filesystem and uncover the original directory.
 fn sys_umount2(target_ptr: usize, flags: usize) -> AxResult<isize> {
     if flags != 0 {
         return Err(AxError::InvalidInput);
@@ -3942,6 +4014,7 @@ fn sys_symlinkat(target_ptr: usize, newdirfd: usize, linkpath_ptr: usize) -> AxR
         )
     };
     let linkpath = resolve_at_nofollow(newdirfd, &linkpath)?;
+    linkpath.file_system.require_overlay_mutation()?;
     if linkpath.file_system.create_symlink(&target, &linkpath) {
         Ok(0)
     } else if linkpath.file_system.exists(&linkpath) {
@@ -3995,6 +4068,7 @@ fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, _flags: usize) -> Ax
     if !path.file_system.exists(&path) {
         return Err(AxError::NotFound);
     }
+    path.file_system.require_overlay_mutation()?;
     path.file_system.set_mode(&path, mode as u32);
     Ok(0)
 }
@@ -4005,6 +4079,7 @@ fn sys_fchmod(fd: usize, mode: usize) -> AxResult<isize> {
     if !matches!(entry.kind, FdKind::File | FdKind::Dir) {
         return Err(AxError::InvalidInput);
     }
+    entry.file_system.require_overlay_mutation()?;
     entry.file_system.set_mode(&entry.path, mode as u32);
     Ok(0)
 }
@@ -4020,6 +4095,7 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, owner: usize, group: usize, _flag
     let meta = path.file_system.metadata(&path).ok_or(AxError::NotFound)?;
     let uid = if owner == usize::MAX { meta.uid } else { owner as u32 };
     let gid = if group == usize::MAX { meta.gid } else { group as u32 };
+    path.file_system.require_overlay_mutation()?;
     path.file_system.set_owner(&path, uid, gid);
     Ok(0)
 }
@@ -4030,6 +4106,7 @@ fn sys_fchown(fd: usize, owner: usize, group: usize) -> AxResult<isize> {
     let meta = entry.file_system.metadata(&entry.path).ok_or(AxError::NotFound)?;
     let uid = if owner == usize::MAX { meta.uid } else { owner as u32 };
     let gid = if group == usize::MAX { meta.gid } else { group as u32 };
+    entry.file_system.require_overlay_mutation()?;
     entry.file_system.set_owner(&entry.path, uid, gid);
     Ok(0)
 }
@@ -4046,9 +4123,8 @@ fn sys_truncate(path_ptr: usize, length: usize) -> AxResult<isize> {
     if meta.is_dir {
         return Err(AxError::IsADirectory);
     }
-    if !path.file_system.truncate(&path, length) {
-        return Err(AxError::Io);
-    }
+    path.file_system.require_writable()?;
+    path.file_system.truncate(&path, length)?;
     Ok(0)
 }
 
@@ -4061,23 +4137,18 @@ fn sys_ftruncate(fd: usize, length: usize) -> AxResult<isize> {
     if !matches!(entry.kind, FdKind::File) {
         return Err(AxError::InvalidInput);
     }
-    if !entry.file_system.truncate(&entry.path, length) {
-        return Err(AxError::Io);
+    entry.file_system.require_writable()?;
+    if entry.file_system.is_vfat() && entry.flags & (O_WRONLY | O_RDWR) == 0 {
+        return Err(AxError::InvalidInput);
     }
+    entry.file_system.truncate(&entry.path, length)?;
     Ok(0)
 }
 
 /// sys_fsync: Synchronize a file's in-core state with storage.
 fn sys_fsync(fd: usize) -> AxResult<isize> {
-    let pcb = current_pcb();
-    let pcb_guard = pcb.lock();
-    let fd_table = pcb_guard.fd_table.lock();
-    if fd_table.get(fd).is_some() {
-        // In-memory filesystem: sync is a no-op
-        Ok(0)
-    } else {
-        Err(AxError::BadFileDescriptor)
-    }
+    fd_entry_of(fd)?.file_system.sync()?;
+    Ok(0)
 }
 
 /// sys_fdatasync: Synchronize a file's data with storage.
@@ -4119,21 +4190,83 @@ fn sys_gettimeofday(tv_ptr: usize) -> AxResult<isize> {
     Ok(0)
 }
 
-fn clock_now(clockid: usize) -> axhal::time::TimeValue {
-    const CLOCK_REALTIME: usize = 0;
-    const CLOCK_REALTIME_COARSE: usize = 5;
-    const CLOCK_TAI: usize = 11;
+fn read_timeval_duration(bytes: &[u8]) -> AxResult<core::time::Duration> {
+    let seconds = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let micros = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    if seconds < 0 || !(0..1_000_000).contains(&micros) {
+        return Err(AxError::InvalidInput);
+    }
+    let total = (seconds as u64)
+        .checked_mul(1_000_000)
+        .and_then(|total| total.checked_add(micros as u64))
+        .ok_or(AxError::InvalidInput)?;
+    Ok(core::time::Duration::from_micros(total))
+}
+
+fn sys_itimer(which: usize, new_ptr: Option<usize>, old_ptr: usize) -> AxResult<isize> {
+    use core::time::Duration;
+
+    match which {
+        0 => (), // ITIMER_REAL uses the process's elapsed time.
+        1 | 2 => return Err(linux_err(LinuxError::EOPNOTSUPP)),
+        _ => return Err(AxError::InvalidInput),
+    }
+    if new_ptr.is_none() && old_ptr == 0 {
+        return Err(linux_err(LinuxError::EFAULT));
+    }
+    let pcb = current_pcb();
+    let (tgid, group, aspace) = {
+        let proc = pcb.lock();
+        (proc.tgid, proc.thread_group.clone(), proc.aspace.clone())
+    };
+    let next = match new_ptr {
+        None => None,
+        Some(0) => Some((Duration::ZERO, Duration::ZERO)),
+        Some(ptr) => {
+            let bytes = crate::uaccess::copy_from_user(&aspace.lock(), ptr, 32)?;
+            Some((
+                read_timeval_duration(&bytes[..16])?,
+                read_timeval_duration(&bytes[16..])?,
+            ))
+        }
+    };
+    crate::timer::update_real_timer(tgid, &group, next, |interval, left| {
+        if old_ptr == 0 {
+            return Ok(());
+        }
+        let mut bytes = [0; 32];
+        for (slot, value) in bytes.chunks_exact_mut(16).zip([interval, left]) {
+            slot[..8].copy_from_slice(&value.as_secs().to_le_bytes());
+            slot[8..].copy_from_slice(&u64::from(value.subsec_micros()).to_le_bytes());
+        }
+        crate::uaccess::copy_to_user(&mut aspace.lock(), old_ptr, &bytes)
+    })?;
+    Ok(0)
+}
+
+const CLOCK_REALTIME: usize = 0;
+const CLOCK_MONOTONIC: usize = 1;
+const CLOCK_MONOTONIC_RAW: usize = 4;
+const CLOCK_REALTIME_COARSE: usize = 5;
+const CLOCK_MONOTONIC_COARSE: usize = 6;
+const CLOCK_BOOTTIME: usize = 7;
+const CLOCK_TAI: usize = 11;
+
+fn clock_now(clockid: usize) -> AxResult<axhal::time::TimeValue> {
     match clockid {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_TAI => axhal::time::wall_time(),
-        _ => axhal::time::monotonic_time(),
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_TAI => Ok(axhal::time::wall_time()),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
+            Ok(axhal::time::monotonic_time())
+        }
+        _ => Err(AxError::InvalidInput),
     }
 }
 
 /// sys_clock_gettime: Get clock time.
 fn sys_clock_gettime(clockid: usize, tp_ptr: usize) -> AxResult<isize> {
+    let time = clock_now(clockid)?;
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let time = clock_now(clockid);
     let mut buf = [0u8; 16];
     buf[0..8].copy_from_slice(&(time.as_secs() as i64).to_le_bytes());
     buf[8..16].copy_from_slice(&(time.subsec_nanos() as i64).to_le_bytes());
@@ -4142,7 +4275,7 @@ fn sys_clock_gettime(clockid: usize, tp_ptr: usize) -> AxResult<isize> {
 }
 
 fn sys_clock_getres(clockid: usize, tp_ptr: usize) -> AxResult<isize> {
-    let _ = clockid;
+    clock_now(clockid)?;
     if tp_ptr == 0 {
         return Ok(0);
     }
@@ -4173,16 +4306,25 @@ fn sys_clock_nanosleep(
     _rem_ptr: usize,
 ) -> AxResult<isize> {
     const TIMER_ABSTIME: usize = 1;
-    let dur = read_timespec(req_ptr)?;
-    if flags & TIMER_ABSTIME != 0 {
-        let now = clock_now(clockid);
-        let now_ns = now.as_nanos();
-        let want_ns = dur.as_nanos();
-        if want_ns > now_ns {
-            axtask::sleep(core::time::Duration::from_nanos((want_ns - now_ns) as u64));
+    if flags & !TIMER_ABSTIME != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    match clockid {
+        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_TAI => {}
+        CLOCK_MONOTONIC_RAW | CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => {
+            return Err(AxError::OperationNotSupported);
         }
+        _ => return Err(AxError::InvalidInput),
+    }
+
+    let requested = read_timespec(req_ptr)?;
+    let delay = if flags & TIMER_ABSTIME != 0 {
+        requested.saturating_sub(clock_now(clockid)?)
     } else {
-        axtask::sleep(dur);
+        requested
+    };
+    if !delay.is_zero() {
+        axtask::sleep(delay);
     }
     Ok(0)
 }
@@ -4490,13 +4632,38 @@ fn sys_sysinfo(buf_ptr: usize) -> AxResult<isize> {
     Ok(0)
 }
 
-fn sys_get_robust_list(_pid: usize, head_ptr: usize, len_ptr: usize) -> AxResult<isize> {
+// Native LP64 ABI: list.next, futex_offset, and list_op_pending.
+const ROBUST_LIST_HEAD_SIZE: usize = 3 * core::mem::size_of::<u64>();
+
+fn sys_set_robust_list(head: usize, len: usize) -> AxResult<isize> {
+    if len != ROBUST_LIST_HEAD_SIZE {
+        return Err(AxError::InvalidInput);
+    }
+    // Registration stores the pointer without reading the userspace list.
+    current_pcb().lock().robust_list_head = head;
+    Ok(0)
+}
+
+fn sys_get_robust_list(tid: i32, head_ptr: usize, len_ptr: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let mut aspace = guard.aspace.lock();
-    // `NULL` head (no registered list) and `sizeof(struct robust_list_head)`.
-    crate::uaccess::copy_to_user_u64(&mut aspace, head_ptr, 0)?;
-    crate::uaccess::copy_to_user_u64(&mut aspace, len_ptr, 24)?;
+    // This ABI subset exposes the calling thread's registration only.
+    if tid != 0 && tid as usize != guard.pid {
+        return Err(linux_err(LinuxError::EPERM));
+    }
+    // Linux publishes the size before the head, including for aliased outputs.
+    write_user_bytes(
+        &guard,
+        len_ptr,
+        &(ROBUST_LIST_HEAD_SIZE as u64).to_le_bytes(),
+    )
+    .map_err(|_| AxError::BadAddress)?;
+    write_user_bytes(
+        &guard,
+        head_ptr,
+        &(guard.robust_list_head as u64).to_le_bytes(),
+    )
+    .map_err(|_| AxError::BadAddress)?;
     Ok(0)
 }
 
@@ -4607,22 +4774,61 @@ fn sys_futex(uaddr: usize, op: usize, val: usize) -> AxResult<isize> {
     }
 }
 
-fn sys_getaffinity(_pid: usize, cpusetsize: usize, mask_ptr: usize) -> AxResult<isize> {
+fn check_affinity_target(pid: usize) -> AxResult<()> {
+    if pid == 0 || pid == crate::task::current_tid() {
+        return Ok(());
+    }
+    if pid > i32::MAX as usize || process::process_manager().lock().get(pid).is_none() {
+        return Err(AxError::NoSuchProcess);
+    }
+    // The scheduler exposes affinity changes for the calling task.
+    Err(AxError::OperationNotSupported)
+}
+
+fn sys_setaffinity(pid: usize, cpusetsize: usize, mask_ptr: usize) -> AxResult<isize> {
+    check_affinity_target(pid)?;
+    if cpusetsize == 0 {
+        return Err(AxError::InvalidInput);
+    }
+
+    let cpus = axhal::cpu_num();
+    let mask_capacity = cpus.div_ceil(usize::BITS as usize) * core::mem::size_of::<usize>();
+    let requested = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        read_user_vec(&guard, mask_ptr, cpusetsize.min(mask_capacity))?
+    };
+    let mut allowed = axtask::AxCpuMask::new();
+    // Intersect with online CPUs before calling the scheduler, since an
+    // unavailable CPU must not become a migration destination.
+    for cpu in 0..cpus.min(requested.len() * 8) {
+        if requested[cpu / 8] & (1 << (cpu % 8)) != 0 {
+            allowed.set(cpu, true);
+        }
+    }
+    if !axtask::set_current_affinity(allowed) {
+        return Err(AxError::InvalidInput);
+    }
+    Ok(0)
+}
+
+fn sys_getaffinity(pid: usize, cpusetsize: usize, mask_ptr: usize) -> AxResult<isize> {
+    check_affinity_target(pid)?;
     let cpus = axhal::cpu_num();
     let bytes = cpus.div_ceil(8);
-    // Linux accepts a buffer that is *larger* than the kernel's cpumask and
-    // zero-fills the rest; only a too-small buffer is EINVAL. glibc relies on
-    // this (`sched_getaffinity()` passes a 4096-byte cpu_set_t), and its
-    // `get_nprocs()` fallback fails without it.
+    // Preserve zero padding for callers that provide a larger cpu_set_t.
     if cpusetsize < bytes || cpusetsize > 0x10000 {
         return Err(AxError::InvalidInput);
     }
-    let pcb = current_pcb();
-    let guard = pcb.lock();
+    let allowed = axtask::current().cpumask();
     let mut mask = alloc::vec![0u8; cpusetsize];
     for cpu in 0..cpus {
-        mask[cpu / 8] |= 1 << (cpu % 8);
+        if allowed.get(cpu) {
+            mask[cpu / 8] |= 1 << (cpu % 8);
+        }
     }
+    let pcb = current_pcb();
+    let guard = pcb.lock();
     write_user_bytes(&guard, mask_ptr, &mask)?;
     Ok(bytes as isize)
 }
@@ -5071,22 +5277,21 @@ fn sys_tkill(tid: usize, signum: usize) -> AxResult<isize> {
     sys_tgkill(tgid, tid, signum)
 }
 
-/// sys_sigaction: Examine and change a signal action.
-///
-/// # Arguments
-/// * `signum` - Signal number
-/// * `act_ptr` - Pointer to new sigaction structure (0 = no change)
-/// * `oldact_ptr` - Pointer to store old sigaction (0 = don't store)
-///
-/// Linux sigaction structure (RISC-V):
-///   struct sigaction {
-///       void (*sa_handler)(int);           // offset 0, 8 bytes
-///       unsigned long sa_flags;            // offset 8, 8 bytes
-///       void (*sa_restorer)(void);         // offset 16, 8 bytes
-///       sigset_t sa_mask;                  // offset 24, 8 bytes
-///   };
-/// Total size: 32 bytes
-fn sys_sigaction(signum: usize, act_ptr: usize, oldact_ptr: usize) -> AxResult<isize> {
+/// Examine and change a signal action using the Linux kernel ABI.
+fn sys_sigaction(
+    signum: usize,
+    act_ptr: usize,
+    oldact_ptr: usize,
+    sigset_size: usize,
+) -> AxResult<isize> {
+    // RV64 has no sa_restorer field and uses the kernel-supplied trampoline.
+    const HAS_RESTORER: bool = !cfg!(target_arch = "riscv64");
+    const MASK_OFFSET: usize = if HAS_RESTORER { 24 } else { 16 };
+    const ACTION_SIZE: usize = MASK_OFFSET + size_of::<u64>();
+
+    if cfg!(target_arch = "riscv64") && sigset_size != size_of::<u64>() {
+        return Err(AxError::InvalidInput);
+    }
     if signum == 0 || signum > 31 {
         return Err(AxError::InvalidInput);
     }
@@ -5099,41 +5304,39 @@ fn sys_sigaction(signum: usize, act_ptr: usize, oldact_ptr: usize) -> AxResult<i
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
 
-    // glibc struct sigaction layout on RISC-V (total 32 bytes):
-    //   offset 0:  sa_handler  (8 bytes, function pointer)
-    //   offset 8:  sa_flags    (8 bytes, unsigned long)
-    //   offset 16: sa_restorer (8 bytes, function pointer)
-    //   offset 24: sa_mask     (8 bytes, sigset_t)
+    let new_action = if act_ptr != 0 {
+        let buf = crate::uaccess::copy_from_user(&pcb_guard.aspace.lock(), act_ptr, ACTION_SIZE)?;
+        let restorer = if HAS_RESTORER {
+            u64::from_le_bytes(buf[16..24].try_into().unwrap()) as usize
+        } else {
+            0
+        };
+        Some(process::SigAction {
+            handler: u64::from_le_bytes(buf[0..8].try_into().unwrap()) as usize,
+            flags: u64::from_le_bytes(buf[8..16].try_into().unwrap()) as u32,
+            mask: axtask::SigSet::from_bits(u64::from_le_bytes(
+                buf[MASK_OFFSET..ACTION_SIZE].try_into().unwrap(),
+            )),
+            restorer,
+        })
+    } else {
+        None
+    };
 
-    // Save old action if requested
+    let mut actions = pcb_guard.signal_actions.lock();
+    let action = &mut actions[signum - 1];
     if oldact_ptr != 0 {
-        let actions = pcb_guard.signal_actions.lock();
-        let old_action = &actions[signum - 1];
-        let mut buf = [0u8; 32];
-        buf[0..8].copy_from_slice(&(old_action.handler as u64).to_le_bytes());
-        buf[8..16].copy_from_slice(&(old_action.flags as u64).to_le_bytes());
-        buf[16..24].copy_from_slice(&(old_action.restorer as u64).to_le_bytes());
-        buf[24..32].copy_from_slice(&old_action.mask.bits().to_le_bytes());
+        let mut buf = [0u8; ACTION_SIZE];
+        buf[0..8].copy_from_slice(&(action.handler as u64).to_le_bytes());
+        buf[8..16].copy_from_slice(&(action.flags as u64).to_le_bytes());
+        if HAS_RESTORER {
+            buf[16..24].copy_from_slice(&(action.restorer as u64).to_le_bytes());
+        }
+        buf[MASK_OFFSET..ACTION_SIZE].copy_from_slice(&action.mask.bits().to_le_bytes());
         crate::uaccess::copy_to_user(&mut pcb_guard.aspace.lock(), oldact_ptr, &buf)?;
     }
-
-    // Set new action if requested
-    if act_ptr != 0 {
-        let mut buf = [0u8; 32];
-        buf.copy_from_slice(&crate::uaccess::copy_from_user(&pcb_guard.aspace.lock(), act_ptr, 32)?);
-        let handler = u64::from_le_bytes(buf[0..8].try_into().unwrap()) as usize;
-        let flags = u64::from_le_bytes(buf[8..16].try_into().unwrap()) as u32;
-        let restorer = u64::from_le_bytes(buf[16..24].try_into().unwrap()) as usize;
-        let mask_bits = u64::from_le_bytes(buf[24..32].try_into().unwrap());
-        let mask = axtask::SigSet::from_bits(mask_bits);
-
-        let mut actions = pcb_guard.signal_actions.lock();
-        actions[signum - 1] = process::SigAction {
-            handler,
-            mask,
-            flags,
-            restorer,
-        };
+    if let Some(new_action) = new_action {
+        *action = new_action;
     }
 
     Ok(0)
@@ -5683,12 +5886,9 @@ fn sys_sigsuspend(mask_ptr: usize, sigsetsize: usize) -> AxResult<isize> {
         let newbits = u64::from_le_bytes(raw[0..8].try_into().unwrap());
         let mut m = g.signal_mask.lock();
         let old = m.bits();
-        // SIGKILL / SIGSTOP 永远不能被屏蔽。
-        m.set_bits(
-            newbits
-                | signal_to_bit(crate::task::SIGKILL)
-                | signal_to_bit(crate::task::SIGSTOP),
-        );
+        // SIGKILL and SIGSTOP remain deliverable under the temporary mask.
+        let unmaskable = signal_to_bit(crate::task::SIGKILL) | signal_to_bit(crate::task::SIGSTOP);
+        m.set_bits(newbits & !unmaskable);
         old
     };
 
@@ -5700,7 +5900,7 @@ fn sys_sigsuspend(mask_ptr: usize, sigsetsize: usize) -> AxResult<isize> {
             let rt = g.model.rt_pending.lock();
             (pending & !mask) != 0 || rt.peek_signo(mask).is_some()
         };
-        if ready {
+        if ready || crate::task::pending_group_exit_code().is_some() {
             break;
         }
         axtask::sleep(core::time::Duration::from_millis(10));

@@ -35,6 +35,7 @@ axdriver = { path = "../../arceos/modules/axdriver", features = ["dyn", "block"]
 
 # Keep old dependencies for compatibility during migration
 ext4_view = { package = "ext4-view", path = "../ext4_view" }
+fatfs = { path = "../vendor/fatfs", default-features = false, features = ["alloc", "lfn", "unicode"] }
 axnet = { path = "../../arceos/modules/axnet" }
 axfs_ramfs = "0.1"
 axfs_vfs = "0.1"

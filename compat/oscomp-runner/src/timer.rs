@@ -1,4 +1,3 @@
-
 //! Timer management: periodic ticks and sleep timeouts.
 //!
 //! The hardware timer is re-armed on every tick, and each tick is turned into
@@ -8,6 +7,119 @@
 
 /// Scheduling tick period: 100 Hz => 10 ms.
 pub const TICK_INTERVAL_NANOS: u64 = 10_000_000;
+
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use axstd::sync::Mutex;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
+
+use crate::process::{self, Pid, ProcessState, ThreadGroup};
+
+struct RealTimer {
+    group: Weak<Mutex<ThreadGroup>>,
+    expires: Duration,
+    interval: Duration,
+}
+
+static REAL_TIMERS: Mutex<BTreeMap<Pid, RealTimer>> = Mutex::new(BTreeMap::new());
+static REAL_TIMER_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+
+// Query or replace ITIMER_REAL. Report the previous value before changing it so
+// concurrent callers and failing user copy-outs cannot partially arm a timer.
+pub(crate) fn update_real_timer<E>(
+    tgid: Pid,
+    group: &Arc<Mutex<ThreadGroup>>,
+    new: Option<(Duration, Duration)>,
+    report_previous: impl FnOnce(Duration, Duration) -> Result<(), E>,
+) -> Result<(), E> {
+    let identity = Arc::downgrade(group);
+    let mut timers = REAL_TIMERS.lock();
+    let now = axhal::time::monotonic_time();
+    let previous = timers
+        .get(&tgid)
+        .filter(|timer| timer.group.ptr_eq(&identity));
+    let (interval, left) = previous.map_or((Duration::ZERO, Duration::ZERO), |timer| {
+        (timer.interval, timer.expires.saturating_sub(now))
+    });
+    report_previous(interval, left)?;
+
+    let Some((interval, value)) = new else {
+        return Ok(());
+    };
+    if value.is_zero() {
+        timers.remove(&tgid);
+        return Ok(());
+    }
+    timers.insert(
+        tgid,
+        RealTimer {
+            group: identity,
+            expires: now.saturating_add(value),
+            interval,
+        },
+    );
+    drop(timers);
+    if !REAL_TIMER_WORKER_STARTED.swap(true, Ordering::AcqRel) {
+        axtask::spawn(real_timer_worker);
+    }
+    Ok(())
+}
+
+fn real_timer_worker() {
+    let tick = Duration::from_nanos(TICK_INTERVAL_NANOS);
+    loop {
+        axtask::sleep(tick);
+        let now = axhal::time::monotonic_time();
+        let mut expired = Vec::new();
+        REAL_TIMERS.lock().retain(|_, timer| {
+            if timer.group.strong_count() == 0 {
+                return false;
+            }
+            if timer.expires > now {
+                return true;
+            }
+            expired.push(timer.group.clone());
+            if timer.interval.is_zero() {
+                return false;
+            }
+            let elapsed = now - timer.expires;
+            let remainder = elapsed.as_micros() % timer.interval.as_micros();
+            timer.expires =
+                now.saturating_add(timer.interval - Duration::from_micros(remainder as u64));
+            true
+        });
+        for group in expired.into_iter().filter_map(|group| group.upgrade()) {
+            signal_alarm(&group);
+        }
+    }
+}
+
+fn signal_alarm(group: &Arc<Mutex<ThreadGroup>>) {
+    let members = group.lock().threads.clone();
+    let signal = crate::task::SIGALRM as i32;
+    let mut blocked_target = None;
+    for tid in members {
+        let target = { process::process_manager().lock().get(tid) };
+        let Some(target) = target else { continue };
+        let pcb = target.lock();
+        if !Arc::ptr_eq(group, &pcb.thread_group) || pcb.state == ProcessState::Exited {
+            continue;
+        }
+        if !pcb.signal_mask.lock().contains(signal) {
+            pcb.pending_signals.lock().add(signal);
+            return;
+        }
+        blocked_target.get_or_insert_with(|| target.clone());
+    }
+    if let Some(target) = blocked_target {
+        let pcb = target.lock();
+        if pcb.state != ProcessState::Exited {
+            pcb.pending_signals.lock().add(signal);
+        }
+    }
+}
 
 /// Set the next timer trigger, [`TICK_INTERVAL_NANOS`] from now.
 ///

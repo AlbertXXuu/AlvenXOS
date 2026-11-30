@@ -2,11 +2,14 @@ mod addr;
 mod bench;
 mod dns;
 mod listen_table;
+mod loopback;
 mod tcp;
 mod udp;
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::DerefMut;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +25,9 @@ use smoltcp::socket::{self, AnySocket};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
 
+use self::addr::IPV4_LOOPBACK;
 use self::listen_table::ListenTable;
+use self::loopback::FrameRoute;
 
 pub use self::dns::dns_query;
 pub use self::tcp::TcpSocket;
@@ -43,6 +48,7 @@ const DNS_SEVER: &str = "8.8.8.8";
 const IP_PREFIX: u8 = 24;
 
 const STANDARD_MTU: usize = 1500;
+const ETHERNET_FRAME_MTU: usize = STANDARD_MTU + 14;
 
 const RANDOM_SEED: u64 = 0xA2CE_05A2_CE05_A2CE;
 
@@ -68,6 +74,8 @@ struct SocketSetWrapper<'a>(Mutex<SocketSet<'a>>);
 
 struct DeviceWrapper {
     inner: RefCell<AxNetDevice>, // use `RefCell` is enough since it's wrapped in `Mutex` in `InterfaceWrapper`.
+    loopback: RefCell<VecDeque<Vec<u8>>>,
+    prefer_loopback: bool,
 }
 
 struct InterfaceWrapper {
@@ -220,7 +228,36 @@ impl DeviceWrapper {
     fn new(inner: AxNetDevice) -> Self {
         Self {
             inner: RefCell::new(inner),
+            loopback: RefCell::new(VecDeque::new()),
+            prefer_loopback: true,
         }
+    }
+
+    fn receive_ethernet(&self) -> Option<RxFrame> {
+        let mut dev = self.inner.borrow_mut();
+        if let Err(err) = dev.recycle_tx_buffers() {
+            warn!("recycle_tx_buffers failed: {:?}", err);
+            return None;
+        }
+        if !dev.can_transmit() {
+            return None;
+        }
+        let buf = match dev.receive() {
+            Ok(buf) => buf,
+            Err(err) => {
+                if !matches!(err, DevError::Again) {
+                    warn!("receive failed: {:?}", err);
+                }
+                return None;
+            }
+        };
+        if matches!(FrameRoute::for_frame(buf.packet()), FrameRoute::Ethernet) {
+            return Some(RxFrame::Ethernet(buf));
+        }
+        if let Err(err) = dev.recycle_rx_buffer(buf) {
+            warn!("recycle_rx_buffer failed: {:?}", err);
+        }
+        None
     }
 }
 
@@ -235,25 +272,18 @@ impl Device for DeviceWrapper {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let mut dev = self.inner.borrow_mut();
-        if let Err(e) = dev.recycle_tx_buffers() {
-            warn!("recycle_tx_buffers failed: {:?}", e);
-            return None;
-        }
-
-        if !dev.can_transmit() {
-            return None;
-        }
-        let rx_buf = match dev.receive() {
-            Ok(buf) => buf,
-            Err(err) => {
-                if !matches!(err, DevError::Again) {
-                    warn!("receive failed: {:?}", err);
-                }
-                return None;
-            }
-        };
-        Some((AxNetRxToken(&self.inner, rx_buf), AxNetTxToken(&self.inner)))
+        let frame = if self.prefer_loopback {
+            self.loopback
+                .get_mut()
+                .pop_front()
+                .map(RxFrame::Loopback)
+                .or_else(|| self.receive_ethernet())
+        } else {
+            self.receive_ethernet()
+                .or_else(|| self.loopback.get_mut().pop_front().map(RxFrame::Loopback))
+        }?;
+        self.prefer_loopback = matches!(frame, RxFrame::Ethernet(_));
+        Some((AxNetRxToken(&self.inner, frame), AxNetTxToken(self)))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
@@ -263,7 +293,7 @@ impl Device for DeviceWrapper {
             return None;
         }
         if dev.can_transmit() {
-            Some(AxNetTxToken(&self.inner))
+            Some(AxNetTxToken(self))
         } else {
             None
         }
@@ -271,22 +301,30 @@ impl Device for DeviceWrapper {
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
-        caps.max_transmission_unit = 1514;
+        caps.max_transmission_unit = ETHERNET_FRAME_MTU;
         caps.max_burst_size = None;
         caps.medium = Medium::Ethernet;
         caps
     }
 }
 
-struct AxNetRxToken<'a>(&'a RefCell<AxNetDevice>, NetBufPtr);
-struct AxNetTxToken<'a>(&'a RefCell<AxNetDevice>);
+enum RxFrame {
+    Ethernet(NetBufPtr),
+    Loopback(Vec<u8>),
+}
+
+struct AxNetRxToken<'a>(&'a RefCell<AxNetDevice>, RxFrame);
+struct AxNetTxToken<'a>(&'a DeviceWrapper);
 
 impl RxToken for AxNetRxToken<'_> {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        let rx_buf = self.1;
+        let rx_buf = match self.1 {
+            RxFrame::Loopback(bytes) => return f(&bytes),
+            RxFrame::Ethernet(buf) => buf,
+        };
         trace!(
             "RECV {} bytes: {:02X?}",
             rx_buf.packet_len(),
@@ -305,11 +343,34 @@ impl TxToken for AxNetTxToken<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut dev = self.0.borrow_mut();
-        let mut tx_buf = dev.alloc_tx_buffer(len).unwrap();
-        let ret = f(tx_buf.packet_mut());
-        trace!("SEND {} bytes: {:02X?}", len, tx_buf.packet());
-        dev.transmit(tx_buf).unwrap();
+        let mut packet = [0; ETHERNET_FRAME_MTU];
+        let bytes = &mut packet[..len];
+        let ret = f(bytes);
+        let route = FrameRoute::for_frame(bytes);
+        if matches!(route, FrameRoute::Ethernet) {
+            let mut dev = self.0.inner.borrow_mut();
+            if dev.can_transmit() {
+                let mut tx_buf = dev.alloc_tx_buffer(len).unwrap();
+                tx_buf.packet_mut().copy_from_slice(bytes);
+                trace!("SEND {} bytes: {:02X?}", len, tx_buf.packet());
+                dev.transmit(tx_buf).unwrap();
+            }
+            return ret;
+        }
+
+        let mut pending = self.0.loopback.borrow_mut();
+        if pending.len() < INGRESS_BUDGET {
+            match route {
+                FrameRoute::Loopback => pending.push_back(bytes.to_vec()),
+                FrameRoute::Resolve {
+                    hardware_addr,
+                    protocol_addr,
+                } => {
+                    pending.push_back(loopback::arp_reply(hardware_addr, protocol_addr));
+                }
+                _ => {}
+            }
+        }
         ret
     }
 }
@@ -357,6 +418,7 @@ pub(crate) fn init(net_dev: AxNetDevice) {
     let ip = IP.parse().expect("invalid IP address");
     let gateway = GATEWAY.parse().expect("invalid gateway IP address");
     eth0.setup_ip_addr(ip, IP_PREFIX);
+    eth0.setup_ip_addr(IPV4_LOOPBACK, 32);
     eth0.setup_gateway(gateway);
 
     ETH0.init_once(eth0);

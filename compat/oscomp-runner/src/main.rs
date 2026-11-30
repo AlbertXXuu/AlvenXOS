@@ -47,13 +47,16 @@ mod trap;
 mod process;
 mod elf_loader;
 mod syscall;
+// Filesystem, network and task support modules.
+mod epoll;
+mod memfs;
+mod net;
+mod task;
+
 // User-pointer validation + bounded copies (`EFAULT`/`EINVAL` instead of a
 // kernel panic on a bogus `ptr + len`).
 mod uaccess;
-mod task;
-mod net;
-mod epoll;
-mod memfs;
+mod vfat;
 // 阶段 8：设备层 —— 设备注册表、字符/块设备节点、中断注册与 `/proc` 视图。
 mod drivers;
 // 维度一/二/三/六：凭证、rlimit、会话/控制终端、实时信号队列、ptrace 状态。

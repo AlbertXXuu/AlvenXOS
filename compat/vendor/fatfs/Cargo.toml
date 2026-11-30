@@ -1,0 +1,27 @@
+[package]
+name = "fatfs"
+version = "0.4.0"
+edition = "2021"
+rust-version = "1.65"
+authors = ["Rafał Harabień <rafalh92@outlook.com>"]
+description = "FAT filesystem library"
+license = "MIT"
+repository = "https://github.com/rafalh/rust-fatfs"
+readme = "README.md"
+
+[features]
+alloc = []
+default = ["chrono", "std", "alloc", "lfn", "unicode", "log_level_trace"]
+lfn = []
+log_level_debug = ["log_level_info"]
+log_level_error = []
+log_level_info = ["log_level_warn"]
+log_level_trace = ["log_level_debug"]
+log_level_warn = ["log_level_error"]
+std = []
+unicode = []
+
+[dependencies]
+bitflags = { version = "2", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+log = { version = "0.4", default-features = false }

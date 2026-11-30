@@ -7,15 +7,28 @@ use axstd::sync::Mutex;
 use core::error::Error;
 use core::fmt::{self, Display, Formatter};
 
-use crate::ext4_vfs::Ext4FileSystem;
+use crate::{
+    drivers::blockdev::{self, DiskRegion},
+    ext4_vfs::Ext4FileSystem,
+};
 
-/// Adapter from ArceOS `AxDisk` to the `Ext4Read` trait used by `ext4_view`.
+/// Adapter from a disk or partition to the `Ext4Read` trait used by `ext4_view`.
 struct DiskReader {
-    disk: Arc<Mutex<AxDisk>>,
+    disk: Arc<DiskRegion>,
     cache_start: u64,
     cache: Vec<u8>,
-    disk_size: u64,
     misses: usize,
+}
+
+impl DiskReader {
+    fn new(disk: Arc<DiskRegion>) -> Self {
+        Self {
+            disk,
+            cache_start: 0,
+            cache: Vec::new(),
+            misses: 0,
+        }
+    }
 }
 
 // ext4_view issues 32 KiB reads. Match that size: larger requests spend
@@ -59,29 +72,23 @@ impl ext4_view::Ext4Read for DiskReader {
         if self.misses <= 40 {
             println!(
                 "[disk] miss #{} start={} need={} cache={}..{}",
-                self.misses, start_byte, need,
-                self.cache_start, self.cache_start + self.cache.len() as u64
+                self.misses,
+                start_byte,
+                need,
+                self.cache_start,
+                self.cache_start + self.cache.len() as u64
             );
         }
 
-        let available = self.disk_size.saturating_sub(start_byte) as usize;
+        let available = self.disk.size_bytes().saturating_sub(start_byte) as usize;
         let want = core::cmp::min(core::cmp::max(READAHEAD_BYTES, need), available);
         if want < need {
             return Err(Box::new(DiskIoError));
         }
 
         let mut buf = vec![0u8; want];
-        let mut done = 0;
-        while done < want {
-            let n = self
-                .disk
-                .lock()
-                .read_at(start_byte + done as u64, &mut buf[done..])
-                .map_err(|_| Box::new(DiskIoError) as Box<dyn Error + Send + Sync>)?;
-            if n == 0 {
-                return Err(Box::new(DiskIoError));
-            }
-            done += n;
+        if self.disk.read_at(start_byte, &mut buf) != Ok(want) {
+            return Err(Box::new(DiskIoError));
         }
 
         dst.copy_from_slice(&buf[..need]);
@@ -97,26 +104,28 @@ struct CompatFs;
 impl MyFileSystemIf for CompatFs {
     fn new_myfs(disk: AxDisk) -> Arc<dyn VfsOps> {
         println!("[myfs] mounting ext4 (read-only) via ext4_view...");
-        let disk_size = disk.size();
-        let disk = Arc::new(Mutex::new(disk));
-        // 阶段 8：把这块盘再登记一份，`/dev/vda` 才有东西可读。共享同一个
-        // `AxDisk`（同一组 virtio 队列），所以裸设备读和文件系统读不会打架。
-        crate::drivers::blockdev::register_root(disk.clone());
-        let reader = DiskReader {
-            disk,
-            cache_start: 0,
-            cache: Vec::new(),
-            disk_size,
-            misses: 0,
-        };
+        let whole_disk = blockdev::register_root(Arc::new(Mutex::new(disk)));
+        let root = Ext4FileSystem::new(DiskReader::new(whole_disk));
+        let root = root.or_else(|error| {
+            match blockdev::lookup("/dev/vda1").and_then(|node| node.device()) {
+                Some(partition) => {
+                    println!("[myfs] trying EXT4 root on /dev/vda1");
+                    Ext4FileSystem::new(DiskReader::new(partition))
+                }
+                None => Err(error),
+            }
+        });
 
-        match ext4_view::Ext4::load(Box::new(reader)) {
-            Ok(ext4) => {
+        match root {
+            Ok(fs) => {
                 println!("[myfs] ext4 mounted successfully");
-                Arc::new(Ext4FileSystem::new(ext4))
+                Arc::new(fs)
             }
             Err(e) => {
-                println!("[myfs] failed to mount ext4: {:?}; falling back to ramfs", e);
+                println!(
+                    "[myfs] failed to mount ext4: {:?}; falling back to ramfs",
+                    e
+                );
                 Arc::new(axfs_ramfs::RamFileSystem::new())
             }
         }

@@ -970,6 +970,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fatfs"
+version = "0.4.0"
+dependencies = [
+ "bitflags 2.13.0",
+ "log",
+]
+
+[[package]]
 name = "handler_table"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1236,6 +1244,7 @@ dependencies = [
  "bitflags 2.13.0",
  "crate_interface",
  "ext4-view",
+ "fatfs",
  "lazyinit",
  "log",
  "memory_addr",

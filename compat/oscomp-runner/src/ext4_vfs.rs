@@ -9,15 +9,17 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use axfs_vfs::{VfsDirEntry, VfsError, VfsNodeAttr, VfsNodeOps, VfsNodePerm, VfsNodeRef, VfsNodeType, VfsOps, VfsResult};
 use axstd::sync::Mutex;
-use ext4_view::FileType;
+use ext4_view::{Ext4, Ext4Error, Ext4Read, FileType};
 use lazyinit::LazyInit;
 
 const BLOCK_SIZE: u64 = 512;
 
-/// Global ext4 filesystem instance, initialized once during mount.
-/// We use a static because Ext4 (which uses Rc internally) is not Send+Sync,
-/// so we cannot store it inside VfsNodeRef objects.
-static EXT4_FS: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+struct Ext4Volume(Ext4);
+
+// The reader is Send and Ext4 is constructed inside this adapter. Its Rc
+// handles and mutably borrowed caches are only accessed under the volume lock
+// and never escape it.
+unsafe impl Send for Ext4Volume {}
 
 /// Directories that only exist as mount points ("/dev", "/tmp", "/proc", ...).
 ///
@@ -45,26 +47,14 @@ pub struct Ext4FileSystem {
     root_dir: Arc<Ext4DirNode>,
 }
 
-unsafe impl Send for Ext4FileSystem {}
-unsafe impl Sync for Ext4FileSystem {}
-
 impl Ext4FileSystem {
-    pub fn new(ext4: ext4_view::Ext4) -> Self {
-        // Store the Ext4 instance in a Box on the heap
-        let boxed = Box::new(ext4);
-        let ptr = Box::into_raw(boxed);
-        EXT4_FS.store(ptr as *mut u8, core::sync::atomic::Ordering::SeqCst);
-
+    pub fn new(reader: impl Ext4Read + Send + 'static) -> Result<Self, Ext4Error> {
+        let volume = Arc::new(Mutex::new(Ext4Volume(Ext4::load(Box::new(reader))?)));
         let root_dir = Arc::new(Ext4DirNode {
             path: String::from("/"),
+            volume,
         });
-        Self { root_dir }
-    }
-
-    /// Get a reference to the global Ext4 instance.
-    fn get_ext4() -> &'static ext4_view::Ext4 {
-        let ptr = EXT4_FS.load(core::sync::atomic::Ordering::SeqCst) as *const ext4_view::Ext4;
-        unsafe { &*ptr }
+        Ok(Self { root_dir })
     }
 }
 
@@ -77,20 +67,17 @@ impl VfsOps for Ext4FileSystem {
 /// Directory node in the ext4 filesystem.
 pub struct Ext4DirNode {
     path: String,
+    volume: Arc<Mutex<Ext4Volume>>,
 }
 
 /// File node in the ext4 filesystem.
 pub struct Ext4FileNode {
     path: String,
     size: u64,
+    volume: Arc<Mutex<Ext4Volume>>,
     /// Cached file content to avoid repeated slow ext4 reads.
     cache: Mutex<Option<Vec<u8>>>,
 }
-
-unsafe impl Send for Ext4DirNode {}
-unsafe impl Sync for Ext4DirNode {}
-unsafe impl Send for Ext4FileNode {}
-unsafe impl Sync for Ext4FileNode {}
 
 fn as_vfs_err(e: ext4_view::Ext4Error) -> VfsError {
     use ext4_view::Ext4Error::*;
@@ -143,6 +130,7 @@ impl VfsNodeOps for Ext4DirNode {
         };
         Some(Arc::new(Ext4DirNode {
             path: parent_path,
+            volume: self.volume.clone(),
         }))
     }
 
@@ -166,18 +154,19 @@ impl VfsNodeOps for Ext4DirNode {
         };
 
         let child_path = join_path(&self.path, first);
-        let ext4 = Ext4FileSystem::get_ext4();
-
-        match ext4.metadata(&child_path) {
+        let metadata = self.volume.lock().0.metadata(&child_path);
+        match metadata {
             Ok(meta) => {
                 let node: VfsNodeRef = if meta.is_dir() {
                     Arc::new(Ext4DirNode {
                         path: child_path,
+                        volume: self.volume.clone(),
                     })
                 } else {
                     Arc::new(Ext4FileNode {
                         path: child_path,
                         size: meta.len(),
+                        volume: self.volume.clone(),
                         cache: Mutex::new(None),
                     })
                 };
@@ -195,6 +184,7 @@ impl VfsNodeOps for Ext4DirNode {
                 if rest.is_none() && virtual_dirs().lock().contains(&child_path) {
                     Ok(Arc::new(Ext4DirNode {
                         path: child_path,
+                        volume: self.volume.clone(),
                     }))
                 } else {
                     Err(VfsError::NotFound)
@@ -229,14 +219,11 @@ impl VfsNodeOps for Ext4DirNode {
     }
 
     fn read_dir(&self, start_idx: usize, dirents: &mut [VfsDirEntry]) -> VfsResult<usize> {
-        let ext4 = Ext4FileSystem::get_ext4();
-        let entries: Vec<_> = match ext4.read_dir(&self.path) {
-            Ok(iter) => iter.collect(),
-            Err(e) => return Err(as_vfs_err(e)),
-        };
+        let volume = self.volume.lock();
+        let entries = volume.0.read_dir(&self.path).map_err(as_vfs_err)?;
 
         let mut count = 0;
-        for (i, entry) in entries.iter().enumerate().skip(start_idx) {
+        for entry in entries.skip(start_idx) {
             if count >= dirents.len() {
                 break;
             }
@@ -271,8 +258,8 @@ impl VfsNodeOps for Ext4FileNode {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
         let mut cache = self.cache.lock();
         if cache.is_none() {
-            let ext4 = Ext4FileSystem::get_ext4();
-            let mut file = ext4.open(&self.path).map_err(as_vfs_err)?;
+            let volume = self.volume.lock();
+            let mut file = volume.0.open(&self.path).map_err(as_vfs_err)?;
             let mut data = alloc::vec![0u8; self.size as usize];
             let mut total = 0usize;
             
