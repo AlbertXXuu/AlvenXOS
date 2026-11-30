@@ -1,5 +1,5 @@
 use crate::io::AxPollState;
-use axerrno::AxResult;
+use axerrno::{AxError, AxResult};
 use axnet::{UdpSocket, TcpSocket};
 use core::net::{IpAddr, SocketAddr};
 
@@ -30,12 +30,20 @@ pub fn ax_tcp_set_nonblocking(socket: &AxTcpSocketHandle, nonblocking: bool) -> 
     Ok(())
 }
 
+pub fn ax_tcp_is_nonblocking(socket: &AxTcpSocketHandle) -> bool {
+    socket.0.is_nonblocking()
+}
+
 pub fn ax_tcp_set_nodelay(socket: &AxTcpSocketHandle, nodelay: bool) -> AxResult {
     socket.0.set_nodelay(nodelay)
 }
 
 pub fn ax_tcp_nodelay(socket: &AxTcpSocketHandle) -> AxResult<bool> {
     socket.0.nodelay()
+}
+
+pub fn ax_tcp_is_listening(socket: &AxTcpSocketHandle) -> bool {
+    socket.0.is_listening()
 }
 
 pub fn ax_tcp_connect(socket: &AxTcpSocketHandle, addr: SocketAddr) -> AxResult {
@@ -68,6 +76,21 @@ pub fn ax_tcp_poll(socket: &AxTcpSocketHandle) -> AxResult<AxPollState> {
     socket.0.poll()
 }
 
+pub fn ax_tcp_poll_with_connect_status(socket: &AxTcpSocketHandle) -> AxResult<(AxPollState, bool, bool)> {
+    socket.0.poll_with_connect_status()
+}
+
+pub fn ax_tcp_readiness_epochs(socket: &AxTcpSocketHandle) -> [u64; 3] {
+    socket.0.readiness_epochs()
+}
+
+pub fn ax_tcp_copy_connect_error(
+    socket: &AxTcpSocketHandle,
+    copyout: &mut dyn FnMut(Option<AxError>) -> bool,
+) -> bool {
+    socket.0.copy_connect_error(copyout)
+}
+
 pub fn ax_tcp_shutdown(socket: &AxTcpSocketHandle) -> AxResult {
     socket.0.shutdown()
 }
@@ -91,6 +114,10 @@ pub fn ax_udp_peer_addr(socket: &AxUdpSocketHandle) -> AxResult<SocketAddr> {
 pub fn ax_udp_set_nonblocking(socket: &AxUdpSocketHandle, nonblocking: bool) -> AxResult {
     socket.0.set_nonblocking(nonblocking);
     Ok(())
+}
+
+pub fn ax_udp_is_nonblocking(socket: &AxUdpSocketHandle) -> bool {
+    socket.0.is_nonblocking()
 }
 
 pub fn ax_udp_bind(socket: &AxUdpSocketHandle, addr: SocketAddr) -> AxResult {
@@ -123,6 +150,10 @@ pub fn ax_udp_recv(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> AxResult<usize
 
 pub fn ax_udp_poll(socket: &AxUdpSocketHandle) -> AxResult<AxPollState> {
     socket.0.poll()
+}
+
+pub fn ax_udp_readiness_epochs(socket: &AxUdpSocketHandle) -> [u64; 3] {
+    socket.0.readiness_epochs()
 }
 
 ////////////////////////////////////////////////////////////////////////////////

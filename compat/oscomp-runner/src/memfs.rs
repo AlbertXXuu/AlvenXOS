@@ -8,6 +8,8 @@ extern crate alloc;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use axerrno::{AxError, AxResult, LinuxError};
 use alloc::vec::Vec;
 use axstd::sync::Mutex;
 use lazyinit::LazyInit;
@@ -38,9 +40,94 @@ struct MemFs {
     removed: BTreeSet<String>,
 }
 
-static MEMFS: LazyInit<Mutex<MemFs>> = LazyInit::new();
+impl MemFs {
+    fn new(dirs: BTreeSet<String>) -> Self {
+        Self {
+            files: BTreeMap::new(),
+            dirs,
+            symlinks: BTreeMap::new(),
+            links: BTreeMap::new(),
+            modes: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            removed: BTreeSet::new(),
+        }
+    }
+}
 
-fn fs() -> &'static Mutex<MemFs> {
+static MEMFS: LazyInit<Mutex<MemFs>> = LazyInit::new();
+static MOUNTS: Mutex<BTreeMap<String, Arc<Mount>>> = Mutex::new(BTreeMap::new());
+
+struct Mount {
+    path: String,
+    fs: Mutex<MemFs>,
+}
+
+/// The filesystem selected at open time. A mounted filesystem stays busy
+/// while any open descriptor or filesystem operation holds this reference.
+#[derive(Clone, Default)]
+pub struct FileSystem(Option<Arc<Mount>>);
+
+impl core::fmt::Debug for FileSystem {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0.as_deref() {
+            Some(mount) => f.debug_tuple("Mounted").field(&mount.path).finish(),
+            None => f.write_str("RootFileSystem"),
+        }
+    }
+}
+
+fn under(path: &str, directory: &str) -> bool {
+    path == directory || path.strip_prefix(directory).is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub fn filesystem(path: &str) -> FileSystem {
+    let mounts = MOUNTS.lock();
+    FileSystem(
+        mounts
+            .iter()
+            .find(|(point, _)| under(path, point))
+            .map(|(_, mount)| Arc::clone(mount)),
+    )
+}
+
+pub fn mount_memory(target: &str) -> AxResult {
+    if target == "/" || ["/proc", "/dev", "/sys"].iter().any(|path| under(target, path)) {
+        return Err(AxError::from(LinuxError::EBUSY));
+    }
+    let mut mounts = MOUNTS.lock();
+    if mounts.keys().any(|path| under(target, path) || under(path, target)) {
+        return Err(AxError::from(LinuxError::EBUSY));
+    }
+    let meta = FileSystem::default().metadata(target).ok_or(AxError::NotFound)?;
+    if !meta.is_dir {
+        return Err(AxError::NotADirectory);
+    }
+    let dirs = BTreeSet::from([target.to_string()]);
+    mounts.insert(
+        target.to_string(),
+        Arc::new(Mount {
+            path: target.to_string(),
+            fs: Mutex::new(MemFs::new(dirs)),
+        }),
+    );
+    Ok(())
+}
+
+pub fn unmount(target: &str) -> AxResult {
+    let mut mounts = MOUNTS.lock();
+    let mount = mounts.get(target).ok_or(AxError::InvalidInput)?;
+    if Arc::strong_count(mount) != 1 {
+        return Err(AxError::from(LinuxError::EBUSY));
+    }
+    mounts.remove(target);
+    Ok(())
+}
+
+pub fn mount_covers_path(path: &str) -> bool {
+    MOUNTS.lock().keys().any(|point| under(point, path))
+}
+
+fn root_fs() -> &'static Mutex<MemFs> {
     if !MEMFS.is_inited() {
         let mut dirs = BTreeSet::new();
         for d in [
@@ -52,21 +139,13 @@ fn fs() -> &'static Mutex<MemFs> {
         ] {
             dirs.insert(String::from(d));
         }
-        MEMFS.init_once(Mutex::new(MemFs {
-            files: BTreeMap::new(),
-            dirs,
-            symlinks: BTreeMap::new(),
-            links: BTreeMap::new(),
-            modes: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            removed: BTreeSet::new(),
-        }));
+        MEMFS.init_once(Mutex::new(MemFs::new(dirs)));
     }
     &MEMFS
 }
 
 pub fn init() {
-    let _ = fs();
+    let _ = root_fs();
 }
 
 fn hash_path(path: &str) -> u64 {
@@ -101,42 +180,82 @@ fn normalize(base: &str, path: &str) -> String {
     }
 }
 
-/// Normalize a path against a base directory and expand runtime symlinks.
-pub fn resolve(_cwd: &str, dir: &str, path: &str) -> String {
-    let base = if path.starts_with('/') { "" } else { dir };
-    let mut cur = normalize(base, path);
-    for _ in 0..16 {
-        let (target, hard) = {
-            let g = fs().lock();
-            (g.symlinks.get(&cur).cloned(), g.links.get(&cur).cloned())
-        };
-        if let Some(t) = target {
-            if t.starts_with('/') {
-                cur = normalize("", &t);
-            } else {
-                let parent = parent_of(&cur);
-                cur = normalize(parent, &t);
-            }
-        } else if let Some(t) = hard {
-            cur = t;
-        } else {
-            break;
-        }
-    }
-    cur
+/// A resolved name paired with the filesystem that owns it.
+#[derive(Clone)]
+pub struct ResolvedPath {
+    pub name: String,
+    pub file_system: FileSystem,
 }
 
-/// Normalize without expanding a symlink/hardlink in the final component.
-pub fn resolve_no_follow(_cwd: &str, dir: &str, path: &str) -> String {
-    let base = if path.starts_with('/') { "" } else { dir };
-    let n = normalize(base, path);
-    if n == "/" {
-        return n;
+impl ResolvedPath {
+    pub fn at_root(name: &str) -> Self {
+        resolve_from("/", &FileSystem::default(), name, true)
     }
-    let parent = parent_of(&n);
-    let name = base_name(&n);
-    let resolved_parent = resolve("", "/", parent);
-    normalize(&resolved_parent, name)
+}
+
+impl core::ops::Deref for ResolvedPath {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+fn visible_filesystem(path: &str, covered: Option<&str>) -> FileSystem {
+    if covered.is_some_and(|point| under(path, point)) {
+        FileSystem::default()
+    } else {
+        filesystem(path)
+    }
+}
+
+fn follow_links(mut name: String, mut covered: Option<&str>) -> ResolvedPath {
+    for _ in 0..16 {
+        let file_system = visible_filesystem(&name, covered);
+        let (link, hard) = {
+            let overlay = file_system.overlay().lock();
+            (overlay.symlinks.get(&name).cloned(), overlay.links.get(&name).cloned())
+        };
+        if let Some(target) = link {
+            if target.starts_with('/') {
+                covered = None;
+                name = normalize("", &target);
+            } else {
+                name = normalize(parent_of(&name), &target);
+            }
+        } else if let Some(target) = hard {
+            name = target;
+        } else {
+            return ResolvedPath { name, file_system };
+        }
+    }
+    let file_system = visible_filesystem(&name, covered);
+    ResolvedPath { name, file_system }
+}
+
+pub fn resolve_from(
+    directory: &str,
+    base_fs: &FileSystem,
+    path: &str,
+    follow_final: bool,
+) -> ResolvedPath {
+    let absolute = path.starts_with('/');
+    let name = normalize(if absolute { "" } else { directory }, path);
+    // An open directory (or cwd) in the root filesystem remains usable if a
+    // new filesystem is mounted over its name.
+    let cover = if !absolute && base_fs.0.is_none() {
+        filesystem(directory).0
+    } else {
+        None
+    };
+    let covered = cover.as_deref().map(|mount| mount.path.as_str());
+    if follow_final || name == "/" {
+        return follow_links(name, covered);
+    }
+    let parent = follow_links(parent_of(&name).to_string(), covered);
+    let name = normalize(&parent, base_name(&name));
+    let file_system = visible_filesystem(&name, covered);
+    ResolvedPath { name, file_system }
 }
 
 fn parent_of(path: &str) -> &str {
@@ -162,356 +281,403 @@ fn read_ext4(path: &str) -> Option<Vec<u8>> {
     axstd::fs::read(path).ok()
 }
 
-fn symlink_target(path: &str) -> Option<String> {
-    let target = fs().lock().symlinks.get(path).cloned();
-    target.map(|t| {
-        if t.starts_with('/') {
-            resolve("", "/", &t)
-        } else {
-            resolve("", parent_of(path), &t)
-        }
-    })
+pub fn read_all(path: &str) -> Option<Vec<u8>> {
+    let resolved = ResolvedPath::at_root(path);
+    resolved.file_system.read_all(&resolved)
 }
 
-pub fn metadata(path: &str) -> Option<Meta> {
-    if let Some(target) = symlink_target(path) {
-        return metadata(&target);
+impl FileSystem {
+    pub fn same_as(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
     }
-    let hard = fs().lock().links.get(path).cloned();
-    if let Some(target) = hard {
-        return metadata(&target);
-    }
-    let g = fs().lock();
-    if g.removed.contains(path) {
-        return None;
-    }
-    let (uid, gid) = *g.owners.get(path).unwrap_or(&(0, 0));
-    if let Some(data) = g.files.get(path) {
-        let size = data.len() as u64;
-        let perm = *g.modes.get(path).unwrap_or(&0o644);
-        return Some(Meta {
-            size,
-            is_dir: false,
-            mode: 0o100000 | (perm & 0o7777),
-            ino: hash_path(path),
-            blocks: size.div_ceil(512),
-            uid,
-            gid,
-        });
-    }
-    if g.dirs.contains(path) {
-        let perm = *g.modes.get(path).unwrap_or(&0o755);
-        return Some(Meta {
-            size: 512,
-            is_dir: true,
-            mode: 0o040000 | (perm & 0o7777),
-            ino: hash_path(path),
-            blocks: 1,
-            uid,
-            gid,
-        });
-    }
-    drop(g);
 
-    match axstd::fs::metadata(path) {
-        Ok(m) => {
-            let is_dir = m.is_dir();
-            let size = if is_dir { 512 } else { m.len() };
-            let overrides = {
-                let g = fs().lock();
-                (
-                    g.modes.get(path).copied(),
-                    g.owners.get(path).copied().unwrap_or((0, 0)),
-                )
-            };
-            let perm = overrides
-                .0
-                .unwrap_or(if is_dir { 0o755 } else { 0o644 });
-            Some(Meta {
-                size,
-                is_dir,
-                mode: if is_dir {
-                    0o040000 | perm
+    fn overlay(&self) -> &Mutex<MemFs> {
+        match self.0.as_deref() {
+            Some(mount) => &mount.fs,
+            None => root_fs(),
+        }
+    }
+
+    fn read_base(&self, path: &str) -> Option<Vec<u8>> {
+        if self.0.is_some() {
+            None
+        } else {
+            read_ext4(path)
+        }
+    }
+
+    fn dereference(&self, path: &str) -> Option<String> {
+        let mut path = path.to_string();
+        for _ in 0..16 {
+            let g = self.overlay().lock();
+            if let Some(target) = g.symlinks.get(&path) {
+                path = if target.starts_with('/') {
+                    normalize("", target)
                 } else {
-                    0o100000 | perm
-                },
+                    normalize(parent_of(&path), target)
+                };
+            } else if let Some(target) = g.links.get(&path) {
+                path = target.clone();
+            } else {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    pub fn metadata(&self, path: &str) -> Option<Meta> {
+        let target = self.dereference(path)?;
+        let path = target.as_str();
+        let g = self.overlay().lock();
+        if g.removed.contains(path) {
+            return None;
+        }
+        let (uid, gid) = *g.owners.get(path).unwrap_or(&(0, 0));
+        if let Some(data) = g.files.get(path) {
+            let size = data.len() as u64;
+            let perm = *g.modes.get(path).unwrap_or(&0o644);
+            return Some(Meta {
+                size,
+                is_dir: false,
+                mode: 0o100000 | (perm & 0o7777),
                 ino: hash_path(path),
                 blocks: size.div_ceil(512),
-                uid: overrides.1 .0,
-                gid: overrides.1 .1,
-            })
+                uid,
+                gid,
+            });
         }
-        Err(_) => None,
-    }
-}
-
-pub fn set_mode(path: &str, mode: u32) {
-    fs().lock().modes.insert(path.to_string(), mode & 0o7777);
-}
-
-pub fn set_owner(path: &str, uid: u32, gid: u32) {
-    fs().lock().owners.insert(path.to_string(), (uid, gid));
-}
-
-pub fn exists(path: &str) -> bool {
-    metadata(path).is_some()
-}
-
-pub fn ino(path: &str) -> u64 {
-    metadata(path).map(|m| m.ino).unwrap_or_else(|| hash_path(path))
-}
-
-pub fn is_dir(path: &str) -> bool {
-    metadata(path).map(|m| m.is_dir).unwrap_or(false)
-}
-
-/// Read a file, preferring the RAM overlay.
-pub fn read_all(path: &str) -> Option<Vec<u8>> {
-    if let Some(target) = symlink_target(path) {
-        return read_all(&target);
-    }
-    let g = fs().lock();
-    if g.removed.contains(path) {
-        return None;
-    }
-    if let Some(data) = g.files.get(path) {
-        return Some(data.clone());
-    }
-    drop(g);
-    read_ext4(path)
-}
-
-
-/// Create an empty overlay file if it does not exist.
-pub fn create_file(path: &str) -> bool {
-    let mut g = fs().lock();
-    if g.files.contains_key(path) {
-        g.removed.remove(path);
-        return true;
-    }
-    let parent = parent_of(path);
-    let parent_ok = g.dirs.contains(parent);
-    let removed = g.removed.contains(path);
-    drop(g);
-
-    if !parent_ok && !is_dir(parent) {
-        return false;
-    }
-    if removed || read_ext4(path).is_none() {
-        let mut g = fs().lock();
-        g.files.insert(path.to_string(), Vec::new());
-        g.removed.remove(path);
-    } else if let Some(data) = read_ext4(path) {
-        // Preserve ext4 contents on first write.
-        let mut g = fs().lock();
-        g.files.insert(path.to_string(), data);
-        g.removed.remove(path);
-    }
-    true
-}
-
-pub fn create_dir(path: &str) -> bool {
-    if path == "/" {
-        return true;
-    }
-    if exists(path) {
-        return is_dir(path);
-    }
-    let mut g = fs().lock();
-    let mut cur = String::new();
-    for p in path.split('/') {
-        if p.is_empty() {
-            continue;
+        if g.dirs.contains(path) {
+            let perm = *g.modes.get(path).unwrap_or(&0o755);
+            return Some(Meta {
+                size: 512,
+                is_dir: true,
+                mode: 0o040000 | (perm & 0o7777),
+                ino: hash_path(path),
+                blocks: 1,
+                uid,
+                gid,
+            });
         }
-        cur.push('/');
-        cur.push_str(p);
-        g.dirs.insert(cur.clone());
-        g.removed.remove(&cur);
-    }
-    true
-}
+        drop(g);
 
-/// Create a symbolic link. Returns false if the link path already exists.
-pub fn create_symlink(target: &str, link: &str) -> bool {
-    if exists(link) {
-        return false;
+        if self.0.is_some() {
+            return None;
+        }
+        match axstd::fs::metadata(path) {
+            Ok(m) => {
+                let is_dir = m.is_dir();
+                let size = if is_dir { 512 } else { m.len() };
+                let overrides = {
+                    let g = self.overlay().lock();
+                    (
+                        g.modes.get(path).copied(),
+                        g.owners.get(path).copied().unwrap_or((0, 0)),
+                    )
+                };
+                let perm = overrides
+                    .0
+                    .unwrap_or(if is_dir { 0o755 } else { 0o644 });
+                Some(Meta {
+                    size,
+                    is_dir,
+                    mode: if is_dir {
+                        0o040000 | perm
+                    } else {
+                        0o100000 | perm
+                    },
+                    ino: hash_path(path),
+                    blocks: size.div_ceil(512),
+                    uid: overrides.1 .0,
+                    gid: overrides.1 .1,
+                })
+            }
+            Err(_) => None,
+        }
     }
-    let parent = parent_of(link);
-    if !is_dir(parent) {
-        return false;
-    }
-    let mut g = fs().lock();
-    g.symlinks.insert(link.to_string(), target.to_string());
-    g.removed.remove(link);
-    true
-}
 
-pub fn read_link(path: &str) -> Option<String> {
-    fs().lock().symlinks.get(path).cloned()
-}
+    pub fn set_mode(&self, path: &str, mode: u32) {
+        self.overlay().lock().modes.insert(path.to_string(), mode & 0o7777);
+    }
 
-/// Create a hard link (an alias of an existing path).
-pub fn link(old: &str, new: &str) -> bool {
-    if exists(new) {
-        return false;
+    pub fn set_owner(&self, path: &str, uid: u32, gid: u32) {
+        self.overlay().lock().owners.insert(path.to_string(), (uid, gid));
     }
-    if !exists(old) {
-        return false;
-    }
-    let parent = parent_of(new);
-    if !is_dir(parent) {
-        return false;
-    }
-    let mut g = fs().lock();
-    g.links.insert(new.to_string(), old.to_string());
-    g.removed.remove(new);
-    true
-}
 
-pub fn remove_file(path: &str) -> bool {
-    let mut g = fs().lock();
-    if g.symlinks.remove(path).is_some() || g.links.remove(path).is_some() {
-        return true;
+    pub fn exists(&self, path: &str) -> bool {
+        self.metadata(path).is_some()
     }
-    if g.files.remove(path).is_some() {
-        g.removed.remove(path);
-        return true;
+
+    pub fn ino(&self, path: &str) -> u64 {
+        self.metadata(path).map(|m| m.ino).unwrap_or_else(|| hash_path(path))
     }
-    if g.dirs.contains(path) {
-        return false;
+
+    pub fn is_dir(&self, path: &str) -> bool {
+        self.metadata(path).map(|m| m.is_dir).unwrap_or(false)
     }
-    drop(g);
-    if read_ext4(path).is_some() {
-        fs().lock().removed.insert(path.to_string());
+
+    /// Read a file, preferring the RAM overlay.
+    pub fn read_all(&self, path: &str) -> Option<Vec<u8>> {
+        let target = self.dereference(path)?;
+        let path = target.as_str();
+        let g = self.overlay().lock();
+        if g.removed.contains(path) {
+            return None;
+        }
+        if let Some(data) = g.files.get(path) {
+            return Some(data.clone());
+        }
+        drop(g);
+        self.read_base(path)
+    }
+
+
+    /// Create an empty overlay file if it does not exist.
+    pub fn create_file(&self, path: &str) -> bool {
+        let mut g = self.overlay().lock();
+        if g.files.contains_key(path) {
+            g.removed.remove(path);
+            return true;
+        }
+        let parent = parent_of(path);
+        let parent_ok = g.dirs.contains(parent);
+        let removed = g.removed.contains(path);
+        drop(g);
+
+        if !parent_ok && !self.is_dir(parent) {
+            return false;
+        }
+        if removed || self.read_base(path).is_none() {
+            let mut g = self.overlay().lock();
+            g.files.insert(path.to_string(), Vec::new());
+            g.removed.remove(path);
+        } else if let Some(data) = self.read_base(path) {
+            // Preserve ext4 contents on first write.
+            let mut g = self.overlay().lock();
+            g.files.insert(path.to_string(), data);
+            g.removed.remove(path);
+        }
         true
-    } else {
-        false
-    }
-}
-
-pub fn remove_dir(path: &str) -> bool {
-    let mut g = fs().lock();
-    if path == "/" || !g.dirs.contains(path) {
-        return false;
-    }
-    let prefix = alloc::format!("{}/", path);
-    if g.files.keys().any(|p| p.starts_with(&prefix))
-        || g.dirs.iter().any(|p| p.starts_with(&prefix))
-        || g.symlinks.keys().any(|p| p.starts_with(&prefix))
-        || g.links.keys().any(|p| p.starts_with(&prefix))
-    {
-        return false;
-    }
-    g.dirs.remove(path);
-    true
-}
-
-/// Write at `offset`, extending the file with zeroes when needed.
-pub fn write_at(path: &str, offset: usize, data: &[u8]) -> Option<usize> {
-    let cached = fs().lock().files.get(path).cloned();
-    let mut buf = match cached {
-        Some(b) => b,
-        None => read_ext4(path).unwrap_or_default(),
-    };
-    if buf.len() < offset {
-        buf.resize(offset, 0);
-    }
-    let end = offset.checked_add(data.len())?;
-    if buf.len() < end {
-        buf.resize(end, 0);
-    }
-    buf[offset..end].copy_from_slice(data);
-
-    let mut g = fs().lock();
-    g.removed.remove(path);
-    g.files.insert(path.to_string(), buf);
-    Some(data.len())
-}
-
-pub fn truncate(path: &str, len: usize) -> bool {
-    let cached = fs().lock().files.get(path).cloned();
-    let mut buf = match cached {
-        Some(b) => b,
-        None => read_ext4(path).unwrap_or_default(),
-    };
-    buf.resize(len, 0);
-    let mut g = fs().lock();
-    g.removed.remove(path);
-    g.files.insert(path.to_string(), buf);
-    true
-}
-
-pub fn rename(old: &str, new: &str) -> bool {
-    let data = match read_all(old) {
-        Some(d) => d,
-        None => return false,
-    };
-    let old_is_ext4 = read_ext4(old).is_some();
-    let mut g = fs().lock();
-    g.files.insert(new.to_string(), data);
-    g.removed.remove(new);
-    g.files.remove(old);
-    if old_is_ext4 {
-        g.removed.insert(old.to_string());
-    }
-    true
-}
-
-/// Return `(name, is_dir)` entries, excluding "." and "..".
-pub fn list_dir(path: &str) -> Option<Vec<(String, bool)>> {
-    let mut result: BTreeMap<String, bool> = BTreeMap::new();
-    let g = fs().lock();
-    if g.removed.contains(path) {
-        return None;
-    }
-    let overlay_dir = g.dirs.contains(path);
-    let overlay_children: Vec<(String, bool)> = g
-        .files
-        .keys()
-        .filter(|p| parent_of(p) == path)
-        .map(|p| (base_name(p).to_string(), false))
-        .chain(
-            g.dirs
-                .iter()
-                .filter(|p| *p != path && parent_of(p) == path)
-                .map(|p| (base_name(p).to_string(), true)),
-        )
-        .chain(
-            g.symlinks
-                .keys()
-                .filter(|p| parent_of(p) == path)
-                .map(|p| (base_name(p).to_string(), false)),
-        )
-        .chain(
-            g.links
-                .keys()
-                .filter(|p| parent_of(p) == path)
-                .map(|p| (base_name(p).to_string(), false)),
-        )
-        .collect();
-    let removed = g.removed.clone();
-    drop(g);
-
-    if !overlay_dir && !is_dir(path) {
-        return None;
-    }
-    for (name, dir) in overlay_children {
-        result.insert(name, dir);
     }
 
-    if let Ok(iter) = axstd::fs::read_dir(path) {
-        for e in iter.flatten() {
-            let name = e.file_name();
-            let full = if path == "/" {
-                alloc::format!("/{}", name)
-            } else {
-                alloc::format!("{}/{}", path, name)
-            };
-            if removed.contains(&full) {
+    pub fn create_dir(&self, path: &str) -> bool {
+        if path == "/" {
+            return true;
+        }
+        if self.exists(path) {
+            return self.is_dir(path);
+        }
+        if self.0.is_some() {
+            if !self.is_dir(parent_of(path)) {
+                return false;
+            }
+            self.overlay().lock().dirs.insert(path.to_string());
+            return true;
+        }
+        let mut g = self.overlay().lock();
+        let mut cur = String::new();
+        for p in path.split('/') {
+            if p.is_empty() {
                 continue;
             }
-            result.insert(name, e.file_type().is_dir());
+            cur.push('/');
+            cur.push_str(p);
+            g.dirs.insert(cur.clone());
+            g.removed.remove(&cur);
+        }
+        true
+    }
+
+    /// Create a symbolic link. Returns false if the link path already exists.
+    pub fn create_symlink(&self, target: &str, link: &str) -> bool {
+        if self.exists(link) {
+            return false;
+        }
+        let parent = parent_of(link);
+        if !self.is_dir(parent) {
+            return false;
+        }
+        let mut g = self.overlay().lock();
+        g.symlinks.insert(link.to_string(), target.to_string());
+        g.removed.remove(link);
+        true
+    }
+
+    pub fn read_link(&self, path: &str) -> Option<String> {
+        self.overlay().lock().symlinks.get(path).cloned()
+    }
+
+    /// Create a hard link (an alias of an existing path).
+    pub fn link(&self, old: &str, new: &str) -> bool {
+        if self.exists(new) {
+            return false;
+        }
+        if !self.exists(old) {
+            return false;
+        }
+        let parent = parent_of(new);
+        if !self.is_dir(parent) {
+            return false;
+        }
+        let mut g = self.overlay().lock();
+        g.links.insert(new.to_string(), old.to_string());
+        g.removed.remove(new);
+        true
+    }
+
+    pub fn remove_file(&self, path: &str) -> bool {
+        let mut g = self.overlay().lock();
+        if g.symlinks.remove(path).is_some() || g.links.remove(path).is_some() {
+            return true;
+        }
+        if g.files.remove(path).is_some() {
+            g.removed.remove(path);
+            return true;
+        }
+        if g.dirs.contains(path) {
+            return false;
+        }
+        drop(g);
+        if self.read_base(path).is_some() {
+            self.overlay().lock().removed.insert(path.to_string());
+            true
+        } else {
+            false
         }
     }
-    Some(result.into_iter().collect())
+
+    pub fn remove_dir(&self, path: &str) -> bool {
+        let mut g = self.overlay().lock();
+        if path == "/" || self.0.as_ref().is_some_and(|mount| mount.path == path) || !g.dirs.contains(path) {
+            return false;
+        }
+        let prefix = alloc::format!("{}/", path);
+        if g.files.keys().any(|p| p.starts_with(&prefix))
+            || g.dirs.iter().any(|p| p.starts_with(&prefix))
+            || g.symlinks.keys().any(|p| p.starts_with(&prefix))
+            || g.links.keys().any(|p| p.starts_with(&prefix))
+        {
+            return false;
+        }
+        g.dirs.remove(path);
+        true
+    }
+
+    /// Write at `offset`, extending the file with zeroes when needed.
+    pub fn write_at(&self, path: &str, offset: usize, data: &[u8]) -> Option<usize> {
+        let cached = self.overlay().lock().files.get(path).cloned();
+        let mut buf = match cached {
+            Some(b) => b,
+            None if self.0.is_some() => return None,
+            None => self.read_base(path).unwrap_or_default(),
+        };
+        if buf.len() < offset {
+            buf.resize(offset, 0);
+        }
+        let end = offset.checked_add(data.len())?;
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
+        buf[offset..end].copy_from_slice(data);
+
+        let mut g = self.overlay().lock();
+        g.removed.remove(path);
+        g.files.insert(path.to_string(), buf);
+        Some(data.len())
+    }
+
+    pub fn truncate(&self, path: &str, len: usize) -> bool {
+        let cached = self.overlay().lock().files.get(path).cloned();
+        let mut buf = match cached {
+            Some(b) => b,
+            None if self.0.is_some() => return false,
+            None => self.read_base(path).unwrap_or_default(),
+        };
+        buf.resize(len, 0);
+        let mut g = self.overlay().lock();
+        g.removed.remove(path);
+        g.files.insert(path.to_string(), buf);
+        true
+    }
+
+    pub fn rename(&self, old: &str, new: &str) -> bool {
+        let data = match self.read_all(old) {
+            Some(d) => d,
+            None => return false,
+        };
+        let old_is_ext4 = self.read_base(old).is_some();
+        let mut g = self.overlay().lock();
+        g.files.insert(new.to_string(), data);
+        g.removed.remove(new);
+        g.files.remove(old);
+        if old_is_ext4 {
+            g.removed.insert(old.to_string());
+        }
+        true
+    }
+
+    /// Return `(name, is_dir)` entries, excluding "." and "..".
+    pub fn list_dir(&self, path: &str) -> Option<Vec<(String, bool)>> {
+        let mut result: BTreeMap<String, bool> = BTreeMap::new();
+        let g = self.overlay().lock();
+        if g.removed.contains(path) {
+            return None;
+        }
+        let overlay_dir = g.dirs.contains(path);
+        let overlay_children: Vec<(String, bool)> = g
+            .files
+            .keys()
+            .filter(|p| parent_of(p) == path)
+            .map(|p| (base_name(p).to_string(), false))
+            .chain(
+                g.dirs
+                    .iter()
+                    .filter(|p| *p != path && parent_of(p) == path)
+                    .map(|p| (base_name(p).to_string(), true)),
+            )
+            .chain(
+                g.symlinks
+                    .keys()
+                    .filter(|p| parent_of(p) == path)
+                    .map(|p| (base_name(p).to_string(), false)),
+            )
+            .chain(
+                g.links
+                    .keys()
+                    .filter(|p| parent_of(p) == path)
+                    .map(|p| (base_name(p).to_string(), false)),
+            )
+            .collect();
+        let removed = g.removed.clone();
+        drop(g);
+
+        if !overlay_dir && !self.is_dir(path) {
+            return None;
+        }
+        for (name, dir) in overlay_children {
+            result.insert(name, dir);
+        }
+
+        if self.0.is_some() {
+            return Some(result.into_iter().collect());
+        }
+        if let Ok(iter) = axstd::fs::read_dir(path) {
+            for e in iter.flatten() {
+                let name = e.file_name();
+                let full = if path == "/" {
+                    alloc::format!("/{}", name)
+                } else {
+                    alloc::format!("{}/{}", path, name)
+                };
+                if removed.contains(&full) {
+                    continue;
+                }
+                result.insert(name, e.file_type().is_dir());
+            }
+        }
+        Some(result.into_iter().collect())
+    }
 }

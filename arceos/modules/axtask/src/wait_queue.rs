@@ -81,6 +81,30 @@ impl WaitQueue {
         self.cancel_events(crate::current(), false);
     }
 
+    /// Waits once, if the predicate still holds under the queue lock.
+    ///
+    /// The predicate must neither block nor acquire a task mutex.
+    /// Returns `None` if the predicate failed and `Some(true)` on timeout.
+    #[cfg(feature = "irq")]
+    pub fn wait_timeout_if<F: FnOnce() -> bool>(
+        &self,
+        duration: core::time::Duration,
+        condition: F,
+    ) -> Option<bool> {
+        let mut rq = current_run_queue::<NoPreemptIrqSave>();
+        let current = crate::current();
+        let wq = self.queue.lock();
+        if !condition() {
+            return None;
+        }
+        let deadline = axhal::time::wall_time() + duration;
+        crate::timers::set_alarm_wakeup(deadline, current.clone());
+        rq.blocked_resched(wq);
+        let timed_out = current.in_wait_queue();
+        self.cancel_events(current, true);
+        Some(timed_out)
+    }
+
     /// Blocks the current task and put it into the wait queue, until the given
     /// `condition` becomes true.
     ///

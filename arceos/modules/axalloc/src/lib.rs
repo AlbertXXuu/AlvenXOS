@@ -13,7 +13,9 @@ extern crate alloc;
 
 mod page;
 
-use axallocator::{AllocResult, BaseAllocator, BitmapPageAllocator, ByteAllocator, PageAllocator};
+use axallocator::{
+    AllocError, AllocResult, BaseAllocator, BitmapPageAllocator, ByteAllocator, PageAllocator,
+};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::NonNull;
 use kspin::SpinNoIrq;
@@ -196,12 +198,26 @@ impl GlobalAllocator {
             if let Ok(ptr) = balloc.alloc(layout) {
                 return Ok(ptr);
             } else {
-                let old_size = balloc.total_bytes();
-                let expand_size = old_size
-                    .max(layout.size())
-                    .next_power_of_two()
+                let request = layout.size().max(layout.align());
+                let mut expand_size = balloc
+                    .total_bytes()
+                    .max(request)
+                    .checked_next_power_of_two()
+                    .ok_or(AllocError::NoMemory)?
                     .max(PAGE_SIZE);
-                let heap_ptr = self.alloc_pages(expand_size / PAGE_SIZE, PAGE_SIZE)?;
+                // A fragmented page pool can have room for this allocation
+                // even when it cannot supply the preferred heap expansion.
+                // Keep room for alignment and byte-allocator metadata.
+                let min_expand_size = request.saturating_mul(2).max(PAGE_SIZE);
+                let heap_ptr = loop {
+                    match self.alloc_pages(expand_size / PAGE_SIZE, PAGE_SIZE) {
+                        Ok(ptr) => break ptr,
+                        Err(AllocError::NoMemory) if expand_size / 2 >= min_expand_size => {
+                            expand_size /= 2;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                };
                 debug!(
                     "expand heap memory: [{:#x}, {:#x})",
                     heap_ptr,

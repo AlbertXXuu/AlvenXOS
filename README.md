@@ -1,20 +1,47 @@
-# riscv syscalls测试用例
+# AlvenXOS
 
-### 配置
-先把riscv的交叉编译链的路径放到环境变量PATH中，例如`export PATH=$PATH:/path/to/kendryte-toolchain/bin`
-<br>
+AlvenXOS 是面向操作系统设计赛的内核。仓库内的 ArceOS 提供平台初始化、页表、调度与 VirtIO 支撑，`compat/oscomp-runner` 实现 Linux ABI 适配、用户 ELF、进程及 I/O。当前候选的共同目标为 QEMU `virt` 上的 RV64、1 hart、1 GiB。架构描述对应源码入口，运行结果随该次候选的证据记录。
 
-### 编译
-编译所有的syscalls测试用例：
-```
-cd user
-./build-oscomp.sh
-```
-之后也可以使用脚本`src/oscomp/build-single-testcase.sh`来编译单个测例
+## 从启动到用户态
 
-### 运行
-syscalls测试用例程序会生成到目录：
+QEMU `virt` 通过 OpenSBI 进入内核，ArceOS 初始化内存、设备和调度。runner 经 VirtIO 块设备读取 EXT4，再通过 ELF 装载器准备地址空间、用户栈与 trap 上下文。U 态的 `ecall` 由 trap 入口交给 Linux 系统调用分派，定时器、外部中断和缺页分别进入各自处理路径，待调度与信号处理后恢复用户态。
+
+| 路径 | 实现边界 |
+| --- | --- |
+| [ELF 装载](compat/oscomp-runner/src/elf_loader.rs)、[trap](compat/oscomp-runner/src/trap/)、[系统调用](compat/oscomp-runner/src/syscall.rs) | ELF 映射和初始栈，用户与内核现场的保存和恢复，RV64 调用号、用户地址拷贝及 errno。 |
+| [地址空间](arceos/modules/axmm/src/aspace.rs)、[进程](compat/oscomp-runner/src/process.rs)、[任务](compat/oscomp-runner/src/task.rs) | `fork/clone` 分别处理独立与共享地址空间，私有映射由缺页路径处理写时复制。任务退出进入 `on_process_exit` 发布等待状态。退出时交还 FD 表、共享表最后持有者释放和父进程先读到管道 EOF 再 `wait4` 属于候选验收条件。 |
+| [块盘入口](compat/oscomp-runner/src/myfs.rs)、[EXT4 VFS](compat/oscomp-runner/src/ext4_vfs.rs)、[内存文件](compat/oscomp-runner/src/memfs.rs) | 只读 EXT4 根盘与挂载点、可写内存文件、`/proc` 和设备节点。描述符读写经打开对象分派到文件、管道、设备或套接字。 |
+| [设备模块](compat/oscomp-runner/src/drivers/)、[IRQ](compat/oscomp-runner/src/irq.rs)、[PLIC](compat/oscomp-runner/src/plic.rs) | 跟随平台注册块设备和网卡。串口接收中断进入字符设备队列，控制台输出经 HAL。 |
+| [网络 ABI](compat/oscomp-runner/src/net.rs)、[axnet](arceos/modules/axnet/) | `axnet` 与 smoltcp 提供协议栈，runner 提供 IPv4 TCP/UDP socket、绑定、连接、监听、收发与就绪通知的 Linux 接口。 |
+
+队内接口分工：AlbertXXuu｜VFS、设备驱动与网络。
+
+## 仓库入口与构建
+
+| 路径 | 内容 |
+| --- | --- |
+| [Makefile](Makefile)、[平台配置](platconfig/)、[Rust 工具链](rust-toolchain.toml) | 根目录是源码和默认构建入口。平台配置固定 RV64 目标的内存、CPU 和设备布局。 |
+| [ArceOS](arceos/)、[EXT4 读取](compat/ext4_view/)、[VirtIO 支撑](compat/virtio-drivers/) | 仓库内的平台、调度、内存和驱动代码，以及 Cargo 使用的本地依赖。外部 Rust 依赖的版本记录在 `arceos/Cargo.lock` 与 `compat/oscomp-runner/Cargo.lock`。 |
+| [runner](compat/oscomp-runner/)、[工具](compat/tools/)、[C 探针](compat/tools/probes/) | 用户态装载和测例入口、构建与 QEMU 包装、内存和进程专项探针。 |
+
+在 Linux 或 WSL 中准备 GNU Make、Python 3、仓库固定的 Rust `nightly-2025-05-20`、`riscv64gc-unknown-none-elf` 及对应组件，并准备 `axconfig-gen`、`cargo-binutils` 和 Cargo 依赖。在根目录执行：
+
+```bash
+make kernel-rv
 ```
-user/build/riscv64
+
+默认产物为仓库根目录 `kernel-rv`。依赖已缓存时可设置 `CARGO_NET_OFFLINE=true`。用已有的独立 EXT4 镜像复现整机入口时，另需 `qemu-system-riscv64`。
+
+```bash
+FS_IMG=/path/to/sdcard-rv.img MEM=1G SMP=1 make run-system arch=riscv64
 ```
-把此文件夹放到待测OS的EXT4文件系统中即可；
+
+未设置 `FS_IMG` 时运行脚本使用仓库根目录 `sdcard-rv.img`。可选附加盘由 `AUX_IMG` 指定，缺省检查根目录 `disk.img`。专项 C 探针可独立编成静态 RV64 ELF，再放入测试镜像副本。现有 `compat/tools/run_probe_1g.sh` 会改写所指定镜像的 `/glibc/basic/brk`，只对专用副本使用。
+
+## 候选证据
+
+根目录作为源码和构建入口。Cargo 中间产物、内核、测试镜像及原始日志按构建或运行批次保存。工作区的 `contest/validation/` 收纳各候选的证据索引和记录。每次构建登记完整提交 SHA、分支、命令、退出值和 `kernel-rv` SHA-256。实际运行后再补镜像 SHA-256、QEMU 参数、串口、宿主退出值、来宾输出和用例判定。
+
+## 历史 syscall 测例说明
+
+下列路径来自旧版 syscall 测例工作树。使用那份工作树时，将 RISC-V 交叉工具链加入 `PATH`，例如 `export PATH=$PATH:/path/to/kendryte-toolchain/bin`。全部测例从 `user` 目录执行 `./build-oscomp.sh`，单个测例使用 `src/oscomp/build-single-testcase.sh`。产物位于 `user/build/riscv64`，供待测内核的 EXT4 文件系统使用。当前内核和探针从上面的仓库入口构建。

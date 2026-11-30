@@ -442,6 +442,26 @@ pub fn check_fatal_signals() -> Option<(usize, i32)> {
     None
 }
 
+fn signal_has_user_handler(handler: usize) -> bool {
+    !matches!(handler, SIG_DFL | SIG_IGN)
+}
+
+/// Whether an unmasked signal will be handled on return to user mode.
+pub fn has_interrupting_signal() -> bool {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let pending = guard.pending_signals.lock();
+    let mask = guard.signal_mask.lock();
+    let actions = guard.signal_actions.lock();
+    let deliverable = pending.difference(&mask);
+    actions.iter().enumerate().any(|(index, action)| {
+        let signum = index + 1;
+        deliverable.contains(signum as i32)
+            && (signal_has_user_handler(action.handler)
+                || (action.handler == SIG_DFL && signal_default_terminates(signum)))
+    })
+}
+
 /// Deliver a signal to the current process by modifying the trap context
 /// to jump to the signal handler.
 ///
@@ -488,34 +508,27 @@ pub fn deliver_signal(trap_cx: &mut TrapContext) -> bool {
             }
         }
 
-        // Find the lowest-numbered deliverable signal
-        let found = deliverable.first() as usize;
-        if found == 0 {
-            return false;
-        }
-
-        // Check if this signal has a user handler
         let actions = pcb_guard.signal_actions.lock();
-        let action = actions[found - 1];
 
-        if action.handler == SIG_DFL {
-            // No user handler - let default action handle it
-            // (handled by check_fatal_signals)
-            return false;
+        // The trap path handles default-fatal signals before entering here.
+        // Ignore default dispositions when selecting the next user handler.
+        let mut caught = None;
+        for (index, action) in actions.iter().enumerate() {
+            let signum = index + 1;
+            if !deliverable.contains(signum as i32) {
+                continue;
+            }
+            if signal_has_user_handler(action.handler) {
+                caught = Some(signum);
+                break;
+            }
+            if action.handler == SIG_IGN {
+                pending.remove(signum as i32);
+            }
         }
-
-        if action.handler == SIG_IGN {
-            // Ignore: just clear the pending bit
-            drop(actions);
-            drop(mask);
-            drop(pending);
-            drop(pcb_guard);
-            let pcb_guard2 = pcb.lock();
-            let mut pending2 = pcb_guard2.pending_signals.lock();
-            pending2.remove(found as i32);
+        let Some(found) = caught else {
             return false;
-        }
-
+        };
         found
     };
 
@@ -857,7 +870,7 @@ pub fn exit_current_and_run_next(exit_code: i32) -> ! {
 
     let pcb = current_pcb();
     clear_child_tid(&pcb);
-    process::on_process_exit(&pcb, exit_code, 0);
+    process::on_process_exit(pcb, exit_code, 0);
 
     // Exit the kernel task
     axtask::exit(exit_code);
@@ -890,7 +903,7 @@ pub fn exit_current_and_run_next_by_signal(signum: usize) -> ! {
 
     let pcb = current_pcb();
     clear_child_tid(&pcb);
-    process::on_process_exit(&pcb, exit_code, signum);
+    process::on_process_exit(pcb, exit_code, signum);
 
     axtask::exit(exit_code);
 }
@@ -951,7 +964,8 @@ pub fn signal_stops(signum: usize) -> bool {
 
 /// 唤醒 `ppid` 的 `wait4()` 等待队列（停机/继续/退出都要通知父进程）。
 fn wake_waiter(ppid: Pid) {
-    if let Some(wq) = process::process_manager().lock().group_wait_queue(ppid) {
+    let queue = process::process_manager().lock().group_wait_queue(ppid);
+    if let Some(wq) = queue {
         wq.notify_all(true);
     }
 }

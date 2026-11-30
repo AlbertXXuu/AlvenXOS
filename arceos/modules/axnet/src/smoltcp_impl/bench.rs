@@ -50,9 +50,6 @@ impl DeviceWrapper {
         let mut past_time = InterfaceWrapper::current_time();
         // Receive bytes
         while receive_bytes < MAX_RECEIVE_BYTES {
-            // `Device::receive` only hands out frames that `pump_rx` has already
-            // pulled out of the NIC, so the queue has to be refilled here.
-            self.pump_rx(|_| {});
             if let Some(rx_token) = self.receive(InterfaceWrapper::current_time()) {
                 AxNetRxToken::consume(rx_token.0, |rx_buf| {
                     receive_bytes += rx_buf.len();

@@ -45,7 +45,8 @@ pub fn set_verbose(on: bool) {
 macro_rules! trace_log {
     ($($arg:tt)*) => {
         if $crate::trace::verbose() {
-            println!("[TRACE] {}", format_args!($($arg)*));
+            // Trap and task-switch hooks cannot take the stdio task mutex.
+            let _ = axlog::print_fmt(format_args!("[TRACE] {}\n", format_args!($($arg)*)));
         }
     };
 }

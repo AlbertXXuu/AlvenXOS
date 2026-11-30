@@ -1,54 +1,7 @@
-//! Network syscalls: the BSD socket interface, and what it sits on.
+//! Runner socket syscalls and the shared IPv4 readiness path.
 //!
-//! # Layering
-//!
-//! ```text
-//!   network descriptors in `process::FdTable`
-//!     `Socket::{Tcp,Udp}`                     <- this module: the BSD state machine
-//!       axstd::net::{TcpListener,TcpStream,UdpSocket}
-//!         arceos_api::net                     <- errno-carrying wrappers
-//!           axnet / smoltcp 0.12              <- L2-L4
-//!             Ethernet + ARP                                (L2)
-//!             IPv4 + ICMP echo + fragment reassembly        (L3)
-//!             TCP (with a SYN queue) + UDP                  (L4)
-//!             axdriver NIC (virtio-net, ...)
-//! ```
-//!
-//! smoltcp provides the protocols; what it does not provide, and what is
-//! implemented here, is the *socket* layer on top: the order in which
-//! `socket()`/`bind()`/`listen()` are allowed, the listen backlog, the accept
-//! queue, `shutdown(SHUT_*)`, `SO_*`/`TCP_NODELAY` options, `iovec` handling for
-//! `sendmsg()`/`recvmsg()`, and `sockaddr` marshalling.
-//!
-//! # Descriptor model
-//!
-//! A socket is *not* an entry in the file table: it lives in `FdTable::sockets`,
-//! because it has descriptor flags (`CLOEXEC`, `NONBLOCK`) but no path and no
-//! file offset. [`Socket::from_fd`] refuses file descriptors, `read()`/`write()`
-//! fall back to `recv()`/`send()` for sockets, and `FdTable::close()`/`dup2()`
-//! know about both tables.
-//!
-//! `socket()` produces an *unbound* socket with no network object behind it.
-//! That object is created by the first call that needs one -- `bind()` for UDP,
-//! `listen()` or `connect()` for TCP -- which is what makes
-//! `bind(0.0.0.0:PORT)` mean "serve on *that* port" instead of "serve on
-//! whatever port `socket()` happened to pick".
-//!
-//! # Blocking
-//!
-//! A blocking `accept()`/`recv()` sleeps inside `axnet` (`axtask::yield_now()`
-//! until the stack has data), so **no PCB lock may be held across it**. The
-//! functions below take the PCB lock only to copy to or from user memory.
-//! `SOCK_NONBLOCK` and `fcntl(F_SETFL, O_NONBLOCK)` are pushed down into the
-//! socket, so those calls report `EAGAIN` instead of sleeping.
-//!
-//! # Errors
-//!
-//! Every failure is reported through [`crate::uaccess::linux_errcode`], i.e. as
-//! an exact Linux errno, never `AxError::code()` (the ArceOS numbering differs).
-//! The interesting ones here are `EAFNOSUPPORT`, `EPROTONOSUPPORT`,
-//! `ENOPROTOOPT`, `EADDRINUSE`, `EISCONN`, `ENOTCONN`, `EDESTADDRREQ`, `EAGAIN`
-//! (`O_NONBLOCK`) and `EPIPE` (a write after `shutdown(SHUT_WR)`).
+//! The descriptor APIs use a stable axnet handle. Sockaddr, message and option
+//! marshalling uses runner user-memory helpers before calling the network stack.
 
 extern crate alloc;
 
@@ -57,10 +10,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use axerrno::{AxError, AxResult, LinuxError};
-use axstd::net::{
-    Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket as AxUdpSocket,
-};
-use axstd::sync::Mutex;
+use axhal::paging::MappingFlags;
+use axstd::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use axstd::os::arceos::api::net::{self as api, AxTcpSocketHandle, AxUdpSocketHandle};
+use memory_addr::VirtAddr;
 
 use crate::process::{FdKind, MemPipe, O_RDWR};
 
@@ -144,6 +97,42 @@ pub enum Socket {
     Udp(UdpSocket),
 }
 
+pub(crate) struct SocketPoll {
+    readable: bool,
+    writable: bool,
+    error: bool,
+    hung_up: bool,
+}
+
+impl SocketPoll {
+    pub(crate) const READ: u32 = 0x0001 | 0x0040; // POLLIN | POLLRDNORM
+    pub(crate) const WRITE: u32 = 0x0004 | 0x0100; // POLLOUT | POLLWRNORM
+    pub(crate) const ERROR: u32 = 0x0008;
+    pub(crate) const HANG_UP: u32 = 0x0010;
+
+    /// ppoll and epoll use the same requestable bits and unconditional errors.
+    pub(crate) fn events(&self, requested: u32) -> u32 {
+        let mut events = 0;
+        if self.readable {
+            events |= requested & Self::READ;
+        }
+        if self.writable {
+            events |= requested & Self::WRITE;
+        }
+        if self.error {
+            events |= Self::ERROR;
+        }
+        if self.hung_up {
+            events |= Self::HANG_UP;
+        }
+        events
+    }
+}
+
+pub(crate) fn poll_interfaces() -> AxResult<()> {
+    api::ax_poll_interfaces().map_err(AxError::from)
+}
+
 impl Socket {
     /// Create an unbound TCP socket (`socket(AF_INET, SOCK_STREAM, ...)`).
     pub fn tcp(nonblock: bool) -> Self {
@@ -172,19 +161,48 @@ impl Socket {
 
     /// Look up a socket by descriptor.
     pub fn from_fd(fd: usize) -> AxResult<Arc<Socket>> {
-        socket_of(fd).ok_or(AxError::BadFileDescriptor)
+        let pcb = crate::task::current_pcb();
+        let guard = pcb.lock();
+        let table = guard.fd_table.lock();
+        if let Some(socket) = table.get_socket(fd) {
+            return Ok(Arc::clone(socket));
+        }
+        if table.get(fd).is_some() {
+            return Err(linux_err(LinuxError::ENOTSOCK));
+        }
+        Err(AxError::BadFileDescriptor)
     }
 
-    /// `(readable, writable)` in the `poll(2)` sense.
-    ///
-    /// Never blocks: if another thread is already sitting inside a blocking
-    /// `read()`/`write()` on this socket, its state cannot be inspected without
-    /// waiting for it, and the socket is reported as "not ready" (the waiter
-    /// simply looks again on its next iteration).
+    /// Legacy two-bit readiness for callers that use neither errors nor hangup.
     pub fn poll_state(&self) -> (bool, bool) {
+        self.poll().map_or((false, false), |state| (state.readable, state.writable))
+    }
+
+    pub(crate) fn poll(&self) -> AxResult<SocketPoll> {
         match self {
-            Socket::Tcp(s) => s.poll_state(),
-            Socket::Udp(s) => s.poll_state(),
+            Self::Tcp(socket) => socket.poll(),
+            Self::Udp(socket) => socket.poll(),
+        }
+    }
+
+    /// Pair readiness with the epochs that were current during the sample.
+    /// An unstable sample leaves the caller's edge history intact.
+    pub(crate) fn epoll_sample(&self, requested: u32) -> AxResult<Option<(u32, [u64; 3])>> {
+        for _ in 0..3 {
+            let before = self.readiness_epochs();
+            let readiness = self.poll();
+            let after = self.readiness_epochs();
+            if before == after {
+                return Ok(Some((readiness?.events(requested), after)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn readiness_epochs(&self) -> [u64; 3] {
+        match self {
+            Self::Tcp(socket) => api::ax_tcp_readiness_epochs(&socket.handle),
+            Self::Udp(socket) => api::ax_udp_readiness_epochs(&socket.handle),
         }
     }
 
@@ -254,419 +272,236 @@ fn linux_err(e: LinuxError) -> AxError {
 // TCP
 // ============================================================
 
-/// TCP side of a socket descriptor.
+/// A TCP descriptor uses one axnet handle from socket through bind and connect.
 pub struct TcpSocket {
-    state: Mutex<TcpState>,
-    /// `O_NONBLOCK`. Kept outside the state machine because it also has to be
-    /// remembered for the window between `socket()` and the creation of the
-    /// network object.
-    nonblock: AtomicBool,
-    /// Set by `shutdown(SHUT_RD)`: reads report EOF from now on. smoltcp has no
-    /// way to half-close the receive direction (it keeps ACKing and dropping),
-    /// so this flag is where that state is kept.
+    handle: AxTcpSocketHandle,
     read_shut: AtomicBool,
-}
-
-enum TcpState {
-    /// `socket()` returned this descriptor, but nothing has been bound,
-    /// connected or listened on yet. `bound` remembers `bind()` so that
-    /// `getsockname()` and `listen()` can honour the address the caller asked
-    /// for.
-    Idle { bound: Option<SocketAddr> },
-    Listener(Arc<TcpListener>),
-    Stream(Arc<Mutex<TcpStream>>),
-    /// `shutdown()` closed the connection while the descriptor stays open:
-    /// reads report EOF, writes fail with `EPIPE`.
-    Closed,
+    full_shut: AtomicBool,
 }
 
 impl TcpSocket {
-    fn new(nonblock: bool) -> Self {
-        Self {
-            state: Mutex::new(TcpState::Idle { bound: None }),
-            nonblock: AtomicBool::new(nonblock),
-            read_shut: AtomicBool::new(false),
-        }
+    fn new(nonblocking: bool) -> Self {
+        Self::from_accepted(api::ax_tcp_socket(), nonblocking)
     }
 
-    /// Wrap an already established connection (the result of `accept()`).
-    fn from_accepted(stream: TcpStream, nonblock: bool) -> Self {
-        if nonblock {
-            let _ = stream.set_nonblocking(true);
-        }
+    fn from_accepted(handle: AxTcpSocketHandle, nonblocking: bool) -> Self {
+        let _ = api::ax_tcp_set_nonblocking(&handle, nonblocking);
         Self {
-            state: Mutex::new(TcpState::Stream(Arc::new(Mutex::new(stream)))),
-            nonblock: AtomicBool::new(nonblock),
+            handle,
             read_shut: AtomicBool::new(false),
+            full_shut: AtomicBool::new(false),
         }
     }
 
     fn is_nonblocking(&self) -> bool {
-        self.nonblock.load(Ordering::Acquire)
+        api::ax_tcp_is_nonblocking(&self.handle)
     }
 
     fn set_nonblocking(&self, nonblocking: bool) -> AxResult<()> {
-        self.nonblock.store(nonblocking, Ordering::Release);
-        // Changing the mode takes the per-socket lock (a blocked `read()` holds
-        // it). The operation already in flight is not affected by a mode change
-        // anyway -- exactly like a blocking `read()` in Linux keeps blocking
-        // after another thread sets `O_NONBLOCK`.
-        match &*self.state.lock() {
-            TcpState::Listener(l) => l.set_nonblocking(nonblocking).map_err(AxError::from),
-            TcpState::Stream(s) => s.lock().set_nonblocking(nonblocking).map_err(AxError::from),
-            TcpState::Idle { .. } | TcpState::Closed => Ok(()),
-        }
+        api::ax_tcp_set_nonblocking(&self.handle, nonblocking).map_err(AxError::from)
     }
 
-
-    fn poll_state(&self) -> (bool, bool) {
-        let read_shut = self.read_shut.load(Ordering::Acquire);
-        let Some(state) = self.state.try_lock() else {
-            return (read_shut, false);
-        };
-        match &*state {
-            // Nothing to read yet, but a send/connect on a fresh socket does not
-            // wait for anything, so it reports writable -- which is what an event
-            // loop polling for `POLLOUT` before its first `connect()` expects.
-            TcpState::Idle { .. } => (read_shut, true),
-            // After a shutdown the socket reports EOF (readable) and refuses
-            // writes, which is what `poll` should tell an event loop.
-            TcpState::Closed => (true, false),
-            TcpState::Listener(l) => l.poll_state().unwrap_or((false, false)),
-            TcpState::Stream(s) => match s.try_lock() {
-                Some(stream) => stream.poll_state().unwrap_or((false, false)),
-                // Somebody is inside a blocking `read()`/`write()` on this
-                // socket; asking the stack would mean waiting for them.
-                None => (false, false),
-            },
+    fn poll(&self) -> AxResult<SocketPoll> {
+        if self.full_shut.load(Ordering::Acquire) {
+            return Ok(SocketPoll { readable: true, writable: false, error: false, hung_up: true });
         }
+        let (state, error, hung_up) = api::ax_tcp_poll_with_connect_status(&self.handle)?;
+        Ok(SocketPoll {
+            readable: state.readable || self.read_shut.load(Ordering::Acquire),
+            writable: state.writable,
+            error,
+            hung_up,
+        })
     }
 
-    /// `bind(2)`: remember the address. The network object is only created by
-    /// `listen()` (or `connect()`), because smoltcp binds a TCP port by
-    /// listening on it -- a port that is already taken is therefore reported by
-    /// `listen()` (`EADDRINUSE`) rather than here.
     fn bind(&self, addr: SocketAddr) -> AxResult<()> {
-        let mut state = self.state.lock();
-        match &mut *state {
-            TcpState::Idle { bound } => {
-                if bound.is_some() {
-                    // Linux reports EINVAL for a second bind on a TCP socket.
-                    return Err(linux_err(LinuxError::EINVAL));
-                }
-                *bound = Some(addr);
-                Ok(())
-            }
-            _ => Err(linux_err(LinuxError::EINVAL)),
+        if self.full_shut.load(Ordering::Acquire) {
+            return Err(AxError::InvalidInput);
         }
+        api::ax_tcp_bind(&self.handle, addr)
+            .map_err(AxError::from)
+            .map_err(bind_error)
     }
 
-    /// `listen(2)`: bind (with the address from `bind()`, or `0.0.0.0:0`) and
-    /// start accepting into the SYN queue.
-    ///
-    /// The backlog is accepted and ignored: `axnet` uses a fixed-size SYN queue
-    /// (`LISTEN_QUEUE_SIZE`, 512 entries) and offers no way to resize it.
-    fn listen(&self, _backlog: usize) -> AxResult<()> {
-        let mut state = self.state.lock();
-        match &*state {
-            TcpState::Idle { bound } => {
-                let addr = bound.unwrap_or(UNSPECIFIED_ADDR);
-                let listener = TcpListener::bind(addr).map_err(AxError::from)?;
-                if self.is_nonblocking() {
-                    listener.set_nonblocking(true).map_err(AxError::from)?;
-                }
-                *state = TcpState::Listener(Arc::new(listener));
-                Ok(())
-            }
-            // Listening twice is a no-op, like Linux.
-            TcpState::Listener(_) => Ok(()),
-            // EINVAL: the socket is connected or shut down, not a candidate.
-            TcpState::Stream(_) | TcpState::Closed => Err(linux_err(LinuxError::EINVAL)),
+    fn listen(&self, backlog: usize) -> AxResult<()> {
+        if self.full_shut.load(Ordering::Acquire) {
+            return Err(AxError::InvalidInput);
         }
+        api::ax_tcp_listen(&self.handle, backlog).map_err(AxError::from)
     }
 
-    /// `accept(2)`: block (unless the listener is non-blocking) until the stack
-    /// has established a connection.
-    fn accept(&self) -> AxResult<(TcpStream, SocketAddr)> {
-        // Clone the listener out and release the lock before blocking, so that
-        // `poll()`/`fcntl()` can still look at this socket meanwhile.
-        let listener = {
-            let state = self.state.lock();
-            match &*state {
-                TcpState::Listener(l) => l.clone(),
-                TcpState::Idle { .. } => return Err(linux_err(LinuxError::EINVAL)),
-                TcpState::Stream(_) | TcpState::Closed => {
-                    return Err(linux_err(LinuxError::EINVAL))
-                }
-            }
-        };
-        listener.accept().map_err(AxError::from)
+    fn accept(&self) -> AxResult<(AxTcpSocketHandle, SocketAddr)> {
+        api::ax_tcp_accept(&self.handle).map_err(AxError::from)
     }
 
-
-    /// `connect(2)`.
-    ///
-    /// A port recorded by `bind()` is *not* used: `axstd`'s
-    /// `TcpStream::connect` allocates an ephemeral local port and offers no way
-    /// to pin it, so a client that binds before connecting ends up with a
-    /// different source port. A client that never binds -- the usual case -- is
-    /// unaffected.
     fn connect(&self, addr: SocketAddr) -> AxResult<()> {
-        let mut state = self.state.lock();
-        match &*state {
-            TcpState::Idle { .. } => {
-                let stream = TcpStream::connect(addr).map_err(AxError::from)?;
-                if self.is_nonblocking() {
-                    stream.set_nonblocking(true).map_err(AxError::from)?;
+        if self.full_shut.load(Ordering::Acquire) {
+            return Err(AxError::InvalidInput);
+        }
+        api::ax_tcp_connect(&self.handle, addr)
+            .map_err(AxError::from)
+            .map_err(|error| {
+                if error == AxError::ResourceBusy {
+                    linux_err(LinuxError::EALREADY)
+                } else {
+                    error
                 }
-                *state = TcpState::Stream(Arc::new(Mutex::new(stream)));
-                Ok(())
-            }
-            TcpState::Stream(_) | TcpState::Listener(_) => {
-                Err(AxError::from(axerrno::AxErrorKind::AlreadyConnected))
-            }
-            TcpState::Closed => Err(linux_err(LinuxError::EINVAL)),
-        }
-    }
-
-    /// The connected stream, or the reason there is none.
-    fn stream(&self) -> AxResult<Arc<Mutex<TcpStream>>> {
-        let state = self.state.lock();
-        match &*state {
-            TcpState::Stream(s) => Ok(s.clone()),
-            TcpState::Closed => Err(AxError::from(axerrno::AxErrorKind::BrokenPipe)),
-            TcpState::Idle { .. } | TcpState::Listener(_) => {
-                Err(AxError::from(axerrno::AxErrorKind::NotConnected))
-            }
-        }
+            })
     }
 
     fn send(&self, buf: &[u8]) -> AxResult<usize> {
-        use axstd::io::Write;
-        let stream = self.stream()?;
-        let mut stream = stream.lock();
-        stream.write(buf).map_err(AxError::from)
+        if self.full_shut.load(Ordering::Acquire) {
+            return Err(AxError::BrokenPipe);
+        }
+        api::ax_tcp_send(&self.handle, buf).map_err(AxError::from)
     }
 
     fn recv(&self, buf: &mut [u8]) -> AxResult<usize> {
-        use axstd::io::Read;
-        if self.read_shut.load(Ordering::Acquire) {
+        if buf.is_empty() || self.read_shut.load(Ordering::Acquire) {
             return Ok(0);
         }
-        let stream = self.stream()?;
-        let mut stream = stream.lock();
-        stream.read(buf).map_err(AxError::from)
+        api::ax_tcp_recv(&self.handle, buf).map_err(AxError::from)
     }
 
-    /// `shutdown(2)`.
-    ///
-    /// `SHUT_WR` is implemented by closing the connection: smoltcp cannot close
-    /// only the sending direction while keeping the receive direction open, so
-    /// `SHUT_WR` behaves like `SHUT_RDWR` from this side. `SHUT_RD` is purely
-    /// local (see [`Self::read_shut`]).
     fn shutdown(&self, how: usize) -> AxResult<()> {
         match how {
-            SHUT_RD => {
-                self.read_shut.store(true, Ordering::Release);
-                Ok(())
-            }
+            SHUT_RD => self.read_shut.store(true, Ordering::Release),
             SHUT_WR | SHUT_RDWR => {
-                let mut state = self.state.lock();
-                if let TcpState::Stream(s) = &*state {
-                    let _ = s.lock().shutdown();
-                }
+                api::ax_tcp_shutdown(&self.handle)?;
                 self.read_shut.store(true, Ordering::Release);
-                *state = TcpState::Closed;
-                Ok(())
+                self.full_shut.store(true, Ordering::Release);
             }
-            _ => Err(linux_err(LinuxError::EINVAL)),
+            _ => return Err(AxError::InvalidInput),
         }
+        Ok(())
     }
 
     fn local_addr(&self) -> Option<SocketAddr> {
-        match &*self.state.try_lock()? {
-            // An unbound socket has no address yet; Linux reports 0.0.0.0:0.
-            TcpState::Idle { bound } => Some(bound.unwrap_or(UNSPECIFIED_ADDR)),
-            TcpState::Listener(l) => l.local_addr().ok(),
-            TcpState::Stream(s) => s.try_lock()?.local_addr().ok(),
-            TcpState::Closed => None,
-        }
+        api::ax_tcp_socket_addr(&self.handle).ok()
     }
 
     fn peer_addr(&self) -> Option<SocketAddr> {
-        match &*self.state.try_lock()? {
-            TcpState::Stream(s) => s.try_lock()?.peer_addr().ok(),
-            _ => None,
+        if self.full_shut.load(Ordering::Acquire) {
+            return None;
         }
+        api::ax_tcp_peer_addr(&self.handle).ok()
     }
 
     fn is_listener(&self) -> bool {
-        matches!(&*self.state.lock(), TcpState::Listener(_))
+        !self.full_shut.load(Ordering::Acquire) && api::ax_tcp_is_listening(&self.handle)
     }
 
-    /// Set `TCP_NODELAY` (`true` disables Nagle's algorithm).
     fn set_nodelay(&self, nodelay: bool) -> AxResult<()> {
-        let stream = self.stream()?;
-        let stream = stream.lock();
-        stream.set_nodelay(nodelay).map_err(AxError::from)
+        api::ax_tcp_set_nodelay(&self.handle, nodelay).map_err(AxError::from)
     }
 
-    /// Read `TCP_NODELAY`.
     fn nodelay(&self) -> AxResult<bool> {
-        let stream = self.stream()?;
-        let stream = stream.lock();
-        stream.nodelay().map_err(AxError::from)
+        api::ax_tcp_nodelay(&self.handle).map_err(AxError::from)
     }
 }
-
 
 // ============================================================
 // UDP
 // ============================================================
 
-/// UDP side of a socket descriptor.
+/// A UDP descriptor retains its axnet handle across peer changes.
 pub struct UdpSocket {
-    state: Mutex<UdpState>,
-    /// `O_NONBLOCK`, remembered across the lazy bind in [`UdpSocket::bound`].
-    nonblock: AtomicBool,
-}
-
-enum UdpState {
-    /// `socket()` returned this descriptor but `bind()` has not run yet.
-    Idle { bound: Option<SocketAddr> },
-    Bound(Arc<AxUdpSocket>),
+    handle: AxUdpSocketHandle,
 }
 
 impl UdpSocket {
-    fn new(nonblock: bool) -> Self {
-        Self {
-            state: Mutex::new(UdpState::Idle { bound: None }),
-            nonblock: AtomicBool::new(nonblock),
-        }
+    fn new(nonblocking: bool) -> Self {
+        let handle = api::ax_udp_socket();
+        let _ = api::ax_udp_set_nonblocking(&handle, nonblocking);
+        Self { handle }
     }
 
     fn is_nonblocking(&self) -> bool {
-        self.nonblock.load(Ordering::Acquire)
+        api::ax_udp_is_nonblocking(&self.handle)
     }
 
     fn set_nonblocking(&self, nonblocking: bool) -> AxResult<()> {
-        self.nonblock.store(nonblocking, Ordering::Release);
-        let state = self.state.lock();
-        if let UdpState::Bound(s) = &*state {
-            s.set_nonblocking(nonblocking).map_err(AxError::from)?;
+        api::ax_udp_set_nonblocking(&self.handle, nonblocking).map_err(AxError::from)
+    }
+
+    fn poll(&self) -> AxResult<SocketPoll> {
+        let state = api::ax_udp_poll(&self.handle)?;
+        Ok(SocketPoll {
+            readable: state.readable,
+            writable: state.writable,
+            error: false,
+            hung_up: false,
+        })
+    }
+
+    fn bind(&self, addr: SocketAddr) -> AxResult<()> {
+        api::ax_udp_bind(&self.handle, addr)
+            .map_err(AxError::from)
+            .map_err(bind_error)
+    }
+
+    fn autobind(&self) -> AxResult<()> {
+        if self.local_addr().is_none() {
+            if let Err(error) = self.bind(UNSPECIFIED_ADDR) {
+                // A descriptor alias may have bound the socket in the meantime.
+                if self.local_addr().is_none() {
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
 
-    fn poll_state(&self) -> (bool, bool) {
-        let Some(state) = self.state.try_lock() else {
-            return (false, false);
-        };
-        match &*state {
-            // An unbound datagram socket has nothing to read, but sending simply
-            // binds it on the fly, so it is reported as writable.
-            UdpState::Idle { .. } => (false, true),
-            UdpState::Bound(s) => s.poll_state().unwrap_or((false, false)),
-        }
-    }
-
-    /// `bind(2)`: create the UDP socket on the requested address right away.
-    ///
-    /// Unlike TCP there is no "listen later" step, so a duplicate port is
-    /// reported here, as `EADDRINUSE`, by smoltcp.
-    fn bind(&self, addr: SocketAddr) -> AxResult<()> {
-        let mut state = self.state.lock();
-        match &*state {
-            UdpState::Idle { bound: None } => {
-                let socket = AxUdpSocket::bind(addr).map_err(AxError::from)?;
-                if self.is_nonblocking() {
-                    socket.set_nonblocking(true).map_err(AxError::from)?;
-                }
-                *state = UdpState::Bound(Arc::new(socket));
-                Ok(())
-            }
-            // Already bound: Linux reports EINVAL for a second bind.
-            _ => Err(linux_err(LinuxError::EINVAL)),
-        }
-    }
-
-    /// The bound socket, binding it to `0.0.0.0:0` on first use.
-    ///
-    /// Linux implicitly binds an unbound UDP socket the first time it sends or
-    /// receives, picking an ephemeral port; that is what makes
-    /// `getsockname()` after the first `sendto()` report a real port.
-    fn bound(&self) -> AxResult<Arc<AxUdpSocket>> {
-        let mut state = self.state.lock();
-        match &*state {
-            UdpState::Bound(s) => Ok(s.clone()),
-            UdpState::Idle { bound } => {
-                let socket =
-                    AxUdpSocket::bind(bound.unwrap_or(UNSPECIFIED_ADDR)).map_err(AxError::from)?;
-                if self.is_nonblocking() {
-                    socket.set_nonblocking(true).map_err(AxError::from)?;
-                }
-                let socket = Arc::new(socket);
-                *state = UdpState::Bound(socket.clone());
-                Ok(socket)
-            }
-        }
-    }
-
     fn send_to(&self, buf: &[u8], addr: SocketAddr) -> AxResult<usize> {
-        let socket = self.bound()?;
-        socket.send_to(buf, addr).map_err(AxError::from)
+        self.autobind()?;
+        api::ax_udp_send_to(&self.handle, buf, addr).map_err(AxError::from)
     }
 
-    fn send(&self, buf: &[u8]) -> AxResult<usize> {
-        let socket = self.bound()?;
-        socket.send(buf).map_err(AxError::from)
+    pub(crate) fn send(&self, buf: &[u8]) -> AxResult<usize> {
+        api::ax_udp_send(&self.handle, buf).map_err(AxError::from)
     }
 
-    fn recv_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
-        let socket = self.bound()?;
-        socket.recv_from(buf).map_err(AxError::from)
+    pub(crate) fn recv_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
+        self.autobind()?;
+        api::ax_udp_recv_from(&self.handle, buf).map_err(AxError::from)
     }
 
     fn peek_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
-        let socket = self.bound()?;
-        socket.peek_from(buf).map_err(AxError::from)
+        self.autobind()?;
+        api::ax_udp_peek_from(&self.handle, buf).map_err(AxError::from)
     }
 
     fn recv(&self, buf: &mut [u8]) -> AxResult<usize> {
-        let socket = self.bound()?;
-        socket.recv(buf).map_err(AxError::from)
+        self.recv_from(buf).map(|(len, _)| len)
     }
 
     fn local_addr(&self) -> Option<SocketAddr> {
-        match &*self.state.try_lock()? {
-            UdpState::Idle { bound } => Some(bound.unwrap_or(UNSPECIFIED_ADDR)),
-            UdpState::Bound(s) => s.local_addr().ok(),
-        }
+        api::ax_udp_socket_addr(&self.handle).ok()
     }
 
     fn peer_addr(&self) -> Option<SocketAddr> {
-        match &*self.state.try_lock()? {
-            UdpState::Idle { .. } => None,
-            UdpState::Bound(s) => s.peer_addr().ok(),
-        }
+        api::ax_udp_peer_addr(&self.handle).ok()
     }
 
     fn connect(&self, addr: SocketAddr) -> AxResult<()> {
-        let socket = self.bound()?;
-        socket.connect(addr).map_err(AxError::from)
+        api::ax_udp_connect(&self.handle, addr).map_err(AxError::from)
     }
 
-    /// `shutdown(2)` on a datagram socket is a no-op in Linux: there is no
-    /// connection to tear down. Accept the call so that code that shuts every
-    /// socket down unconditionally keeps working.
     fn shutdown(&self, how: usize) -> AxResult<()> {
         if how > SHUT_RDWR {
-            return Err(linux_err(LinuxError::EINVAL));
+            return Err(AxError::InvalidInput);
         }
         Ok(())
     }
 }
 
+fn bind_error(error: AxError) -> AxError {
+    if error == AxError::NoSuchDevice {
+        linux_err(LinuxError::EADDRNOTAVAIL)
+    } else {
+        error
+    }
+}
 
 // ============================================================
 // User memory and sockaddr marshalling
@@ -951,6 +786,9 @@ pub fn sys_accept4(
     addrlen_ptr: usize,
     flags: usize,
 ) -> AxResult<isize> {
+    if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
+        return Err(AxError::InvalidInput);
+    }
     let (stream, peer) = match &*Socket::from_fd(fd)? {
         Socket::Tcp(s) => s.accept()?,
         Socket::Udp(_) => return Err(linux_err(LinuxError::EOPNOTSUPP)),
@@ -1131,6 +969,14 @@ pub fn sys_recvfrom(
     Ok(n as isize)
 }
 
+pub fn sys_send(fd: usize, buf_ptr: usize, len: usize, flags: usize) -> AxResult<isize> {
+    sys_sendto(fd, buf_ptr, len, flags, 0, 0)
+}
+
+pub fn sys_recv(fd: usize, buf_ptr: usize, len: usize, flags: usize) -> AxResult<isize> {
+    sys_recvfrom(fd, buf_ptr, len, flags, 0, 0)
+}
+
 /// `sendmsg(2)`: gather the `iovec` array and send it as one message.
 pub fn sys_sendmsg(fd: usize, msg_ptr: usize, flags: usize) -> AxResult<isize> {
     let hdr = read_msghdr(msg_ptr)?;
@@ -1305,9 +1151,7 @@ pub fn sys_getsockopt(
                 SO_TYPE => socket.sock_type() as u32,
                 SO_DOMAIN => AF_INET as u32,
                 SO_PROTOCOL => socket.protocol() as u32,
-                // No asynchronous errors are ever latched here: every failure is
-                // reported synchronously by the call that caused it.
-                SO_ERROR => 0,
+                SO_ERROR => return get_socket_error(&socket, optval_ptr, optlen_ptr),
                 SO_ACCEPTCONN => match &*socket {
                     Socket::Tcp(s) => s.is_listener() as u32,
                     Socket::Udp(_) => 0,
@@ -1344,6 +1188,82 @@ pub fn sys_getsockopt(
     }
 }
 
+
+// SOCKOPT fields here are at most four bytes, so validating both endpoints
+// checks every PTE they can touch. Use the logical area to allow writable COW.
+fn check_sockopt_span(
+    aspace: &axmm::AddrSpace,
+    ptr: usize,
+    len: usize,
+    access: MappingFlags,
+) -> AxResult<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let end = ptr.checked_add(len).ok_or(AxError::BadAddress)?;
+    let start = VirtAddr::from_usize(ptr);
+    if ptr == 0 || start < aspace.base() || VirtAddr::from_usize(end) > aspace.end()
+        || !aspace.can_access_range(start, len, MappingFlags::USER | access)
+    {
+        return Err(AxError::BadAddress);
+    }
+    let pte_access = MappingFlags::USER | (access & MappingFlags::READ);
+    for addr in [start, VirtAddr::from_usize(end - 1)] {
+        let (_, flags, _) = aspace.query(addr).map_err(|_| AxError::BadAddress)?;
+        if !flags.contains(pte_access) {
+            return Err(AxError::BadAddress);
+        }
+    }
+    Ok(())
+}
+
+fn get_socket_error(socket: &Socket, optval_ptr: usize, optlen_ptr: usize) -> AxResult<isize> {
+    let pcb = crate::task::current_pcb();
+    let mut raw_len = [0u8; core::mem::size_of::<i32>()];
+    {
+        let guard = pcb.lock();
+        let aspace = guard.aspace.lock();
+        check_sockopt_span(&aspace, optlen_ptr, raw_len.len(), MappingFlags::READ)?;
+        aspace.read(VirtAddr::from_usize(optlen_ptr), &mut raw_len)
+            .map_err(|_| AxError::BadAddress)?;
+    }
+    let len = i32::from_ne_bytes(raw_len);
+    if len < 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let copied_len = (len as usize).min(raw_len.len());
+
+    // Advance the connection before taking the address-space lock. The
+    // copy-out transaction below holds no interface or socket-set lock.
+    if let Socket::Tcp(tcp) = socket {
+        poll_interfaces()?;
+        api::ax_tcp_poll(&tcp.handle)?;
+    }
+
+    let guard = pcb.lock();
+    let mut aspace = guard.aspace.lock();
+    check_sockopt_span(&aspace, optval_ptr, copied_len, MappingFlags::WRITE)?;
+    check_sockopt_span(&aspace, optlen_ptr, raw_len.len(), MappingFlags::WRITE)?;
+    let mut copyout = |errno: i32| {
+        if copied_len != 0
+            && aspace.write(VirtAddr::from_usize(optval_ptr), &errno.to_ne_bytes()[..copied_len]).is_err()
+        {
+            return false;
+        }
+        aspace.write(VirtAddr::from_usize(optlen_ptr), &(copied_len as i32).to_ne_bytes()).is_ok()
+    };
+
+    let copied = match socket {
+        Socket::Tcp(tcp) => api::ax_tcp_copy_connect_error(&tcp.handle, &mut |error| {
+            copyout(error.map_or(0, |error| LinuxError::from(AxError::from(error)).code() as i32))
+        }),
+        Socket::Udp(_) => copyout(0),
+    };
+    if !copied {
+        return Err(AxError::BadAddress);
+    }
+    Ok(0)
+}
 
 // ============================================================
 // socketpair(2)
@@ -1426,4 +1346,3 @@ pub fn sys_socketpair(
     }
     Ok(0)
 }
-

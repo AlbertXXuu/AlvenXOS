@@ -122,8 +122,8 @@ pub enum FdKind {
     TimerFd(Arc<TimerFdObj>),
     /// 维度四：`signalfd(2)` —— 把信号变成可读的 fd。
     SignalFd(Arc<SignalFdObj>),
-    /// 维度四：`epoll(7)` 实例（兴趣列表 + 水平触发）。
-    Epoll(Arc<EpollObj>),
+    /// Epoll interest list shared by duplicated and inherited descriptors.
+    Epoll(Arc<crate::epoll::Epoll>),
 }
 
 /// `eventfd(2)` 的内核对象：`write` 加、`read` 取走并清零（或 `semaphore`
@@ -155,13 +155,6 @@ pub struct SignalFdObj {
     pub mask: AtomicU64,
 }
 
-/// `epoll` 实例：一条 `(fd, events, data)` 的兴趣列表。
-#[derive(Debug)]
-pub struct EpollObj {
-    pub entries: Mutex<Vec<(usize, u32, u64)>>,
-}
-
-
 /// File descriptor table for a process.
 pub struct FdTable {
     table: Vec<Option<FdEntry>>,
@@ -183,21 +176,11 @@ pub struct FdTable {
     pub limit: usize,
 }
 
-/// A socket file descriptor: the socket plus its descriptor flags.
-///
-/// Only `O_CLOEXEC` and `O_NONBLOCK` are meaningful here. An `Arc` is shared by
-/// every descriptor that refers to the same socket (a `dup()`ed socket, and the
-/// inheriting child of a `fork()`), so bytes written through one descriptor are
-/// visible through all of them -- exactly the "same open file description"
-/// semantics sockets have on Linux.
-///
-/// `O_CLOEXEC` is fully honoured (`execve()` closes such a socket). `O_NONBLOCK`
-/// is recorded so that `fcntl(F_GETFL)` reports what the program asked for, but
-/// the socket operations in [`crate::net`] are synchronous, so it does not change
-/// their behaviour.
+/// An FD keeps its own close-on-exec bit. Duplicates and inherited FDs share
+/// the underlying socket, including its nonblocking mode.
 pub struct SocketFd {
     pub socket: Arc<crate::net::Socket>,
-    /// Descriptor flags (`O_CLOEXEC`, `O_NONBLOCK`).
+    /// Flags stored in the descriptor rather than in the shared socket.
     pub flags: u32,
 }
 
@@ -209,6 +192,7 @@ pub struct FdEntry {
     pub path: String,
     pub offset: Arc<Mutex<u64>>,
     pub kind: FdKind,
+    pub file_system: crate::memfs::FileSystem,
 }
 
 // ---------------------------------------------------------------------------
@@ -289,6 +273,7 @@ impl FdEntry {
             path,
             offset: Arc::new(Mutex::new(0)),
             kind,
+            file_system: crate::memfs::FileSystem::default(),
         }
     }
 
@@ -313,6 +298,7 @@ impl FdEntry {
             path: self.path.clone(),
             offset: self.offset.clone(),
             kind: self.kind.clone(),
+            file_system: self.file_system.clone(),
         }
     }
 
@@ -444,12 +430,7 @@ pub struct ThreadGroup {
     /// leader of a brand-new process group in it. Sessions are the unit that a
     /// controlling terminal belongs to.
     pub sid: Pid,
-    /// TIDs of the threads that have **not** finished exiting yet, leader
-    /// first. `is_empty()` therefore means "the whole process is dead".
-    ///
-    /// [`Self::request_exit`] clears the list: once `exit_group()` ran the group
-    /// is doomed as a whole, so the leader becomes waitable immediately instead
-    /// of waiting for a thread that may be stuck in a blocking syscall.
+    /// TIDs of members that have yet to complete exit cleanup.
     pub threads: Vec<Pid>,
     /// Set by `exit_group()`: every thread must leave user mode for good.
     pub exit_group: bool,
@@ -505,18 +486,12 @@ impl ThreadGroup {
         self.threads.is_empty()
     }
 
-    /// Ask every thread of the group to exit with `exit_code`.
-    ///
-    /// The membership list is cleared right away: `exit_group()` dooms the whole
-    /// group, so "the process is dead" becomes true immediately. That keeps a
-    /// parent blocked in `wait4()` from hanging forever on a thread that is
-    /// stuck inside a blocking syscall and therefore never reaches the trap
-    /// handler. The doomed threads still clean up their own PCBs when they die
-    /// (see `on_process_exit`).
+    /// Record the first group exit request. Members leave after cleanup.
     pub fn request_exit(&mut self, exit_code: i32) {
-        self.exit_group = true;
-        self.group_exit_code = exit_code;
-        self.threads.clear();
+        if !self.exit_group {
+            self.exit_group = true;
+            self.group_exit_code = exit_code;
+        }
     }
 
     /// `Some(exit_code)` when `exit_group()` doomed the group.
@@ -575,7 +550,7 @@ pub struct ProcessControlBlock {
     /// [`crate::task::clear_child_tid`]).
     pub clear_child_tid: usize,
     pub fd_table: Arc<Mutex<FdTable>>,
-    pub cwd: Arc<Mutex<String>>,
+    pub cwd: Arc<Mutex<crate::memfs::ResolvedPath>>,
     /// Path of the currently executing program (`/proc/self/exe`).
     pub exe_path: Arc<Mutex<String>>,
     pub argv: Arc<Mutex<Vec<String>>>,
@@ -643,7 +618,14 @@ impl FdTable {
     /// Diagnostic hook: remembers this table so the syscall entry watchdog can
     /// notice if some other allocation starts writing into it.
     pub fn register_watchdog(&self) {
-        watch_table(self.table.as_ptr() as usize, self.table.len());
+        if !self.table.is_empty() {
+            watch_table(self.table.as_ptr() as usize, self.table.len());
+        }
+    }
+
+    /// Keeps the zombie's recorded limit without retaining any open descriptors.
+    fn detached(limit: usize) -> Self {
+        Self { table: Vec::new(), sockets: BTreeMap::new(), limit }
     }
 
     /// The lowest free descriptor number, at or above `min_fd`.
@@ -652,7 +634,7 @@ impl FdTable {
     /// duplicating: if the caller allocated a placeholder first, a failed
     /// duplication would leave that placeholder behind as a bogus descriptor.
     pub fn free_fd_at_least(&self, min_fd: usize) -> Option<usize> {
-        (min_fd..MAX_FD).find(|&i| self.table[i].is_none() && !self.sockets.contains_key(&i))
+        (min_fd..self.table.len()).find(|&i| self.table[i].is_none() && !self.sockets.contains_key(&i))
     }
 
     /// Allocate a file descriptor for a network socket.
@@ -660,10 +642,12 @@ impl FdTable {
         self.free_fd_at_least(0)
     }
 
-    /// Install `socket` at `fd` with the given descriptor flags
-    /// (`O_CLOEXEC` for `SOCK_CLOEXEC`, `O_NONBLOCK` for `SOCK_NONBLOCK`).
+    /// Install the shared socket and retain the descriptor's own flags.
     pub fn set_socket(&mut self, fd: usize, socket: Arc<crate::net::Socket>, flags: u32) {
-        self.sockets.insert(fd, SocketFd { socket, flags });
+        self.sockets.insert(fd, SocketFd {
+            socket,
+            flags: flags & !O_NONBLOCK,
+        });
     }
 
     /// Get a socket for the given fd.
@@ -684,6 +668,19 @@ impl FdTable {
         Some(fd)
     }
 
+    /// Allocate a descriptor pinned to the filesystem selected by path resolution.
+    pub fn alloc_fs_entry(
+        &mut self,
+        flags: u32,
+        path: String,
+        kind: FdKind,
+        file_system: crate::memfs::FileSystem,
+    ) -> Option<usize> {
+        let fd = self.alloc_entry(flags, path, kind)?;
+        self.get_mut(fd)?.file_system = file_system;
+        Some(fd)
+    }
+
     /// Create a pipe and return `(read_fd, write_fd)`.
     pub fn create_pipe(&mut self) -> Option<(usize, usize)> {
         let pipe = Arc::new(MemPipe::new());
@@ -697,15 +694,15 @@ impl FdTable {
     }
 
     pub fn get(&self, fd: usize) -> Option<&FdEntry> {
-        if fd < MAX_FD { self.table[fd].as_ref() } else { None }
+        if fd < self.table.len() { self.table[fd].as_ref() } else { None }
     }
 
     pub fn get_mut(&mut self, fd: usize) -> Option<&mut FdEntry> {
-        if fd < MAX_FD { self.table[fd].as_mut() } else { None }
+        if fd < self.table.len() { self.table[fd].as_mut() } else { None }
     }
 
     pub fn close(&mut self, fd: usize) -> AxResult {
-        if fd < MAX_FD {
+        if fd < self.table.len() {
             if let Some(entry) = self.table[fd].take() {
                 entry.release_handle();
                 Ok(())
@@ -732,7 +729,7 @@ impl FdTable {
     /// * sockets can be duplicated like files: both descriptors share one
     ///   `Arc<Socket>`, so they read and write the same connection.
     pub fn dup2(&mut self, old_fd: usize, new_fd: usize, cloexec: bool) -> AxResult<usize> {
-        if old_fd >= MAX_FD || new_fd >= MAX_FD {
+        if old_fd >= self.table.len() || new_fd >= self.table.len() {
             return Err(AxError::BadFileDescriptor);
         }
         // Refuse a bogus source before anything at `new_fd` is touched.
@@ -771,16 +768,15 @@ impl FdTable {
 
     /// Raw descriptor flags of `fd` (file or socket), for `fcntl()`.
     pub fn fd_flags(&self, fd: usize) -> AxResult<u32> {
-        if fd >= MAX_FD {
+        if fd >= self.table.len() {
             return Err(AxError::BadFileDescriptor);
         }
         if let Some(entry) = self.table[fd].as_ref() {
             return Ok(entry.flags);
         }
         if let Some(sock) = self.sockets.get(&fd) {
-            // A socket is always open for reading and writing, so report
-            // `O_RDWR` on top of the descriptor flags it was created with.
-            return Ok(O_RDWR | sock.flags);
+            let status = if sock.socket.is_nonblocking() { O_NONBLOCK } else { 0 };
+            return Ok(O_RDWR | sock.flags | status);
         }
         Err(AxError::BadFileDescriptor)
     }
@@ -788,7 +784,7 @@ impl FdTable {
     /// Set or clear `FD_CLOEXEC` on `fd` (`fcntl(F_SETFD, ...)`), whatever kind
     /// of descriptor it is.
     pub fn set_cloexec(&mut self, fd: usize, on: bool) -> AxResult<()> {
-        if fd >= MAX_FD {
+        if fd >= self.table.len() {
             return Err(AxError::BadFileDescriptor);
         }
         let flags = if let Some(entry) = self.table[fd].as_mut() {
@@ -810,16 +806,24 @@ impl FdTable {
     /// change after the descriptor was created, the access mode and `O_CLOEXEC`
     /// stay as they are (same as Linux).
     pub fn set_status_flags(&mut self, fd: usize, flags: u32) -> AxResult<()> {
+        if fd >= self.table.len() {
+            return Err(AxError::BadFileDescriptor);
+        }
         const CHANGEABLE: u32 = O_APPEND | O_NONBLOCK;
-        let current = if let Some(entry) = self.table[fd].as_mut() {
-            &mut entry.flags
+        if let Some(entry) = self.table[fd].as_mut() {
+            entry.flags = (entry.flags & !CHANGEABLE) | (flags & CHANGEABLE);
         } else if let Some(sock) = self.sockets.get_mut(&fd) {
-            &mut sock.flags
+            sock.socket.set_nonblocking(flags & O_NONBLOCK != 0)?;
+            sock.flags = (sock.flags & !O_APPEND) | (flags & O_APPEND);
         } else {
             return Err(AxError::BadFileDescriptor);
-        };
-        *current = (*current & !CHANGEABLE) | (flags & CHANGEABLE);
+        }
         Ok(())
+    }
+
+    pub fn set_nonblocking(&mut self, fd: usize, enabled: bool) -> AxResult<()> {
+        let flags = self.fd_flags(fd)? & !O_NONBLOCK;
+        self.set_status_flags(fd, flags | if enabled { O_NONBLOCK } else { 0 })
     }
 
     /// Close every descriptor that carries `O_CLOEXEC`, returning how many were
@@ -830,7 +834,7 @@ impl FdTable {
     /// and sockets are all covered, because they share this table.
     pub fn close_on_exec(&mut self) -> usize {
         let mut closed = 0;
-        for fd in 0..MAX_FD {
+        for fd in 0..self.table.len() {
             let cloexec = self.table[fd]
                 .as_ref()
                 .is_some_and(|entry| entry.flags & O_CLOEXEC != 0)
@@ -899,6 +903,23 @@ impl FdTable {
     }
 }
 
+impl Drop for FdTable {
+    fn drop(&mut self) {
+        if !self.table.is_empty() {
+            let ptr = self.table.as_ptr() as usize;
+            // Stop the watchdog from sampling the slots after this allocation is freed.
+            for watched in WATCHED_TABLES.lock().iter_mut() {
+                if watched.0 == ptr {
+                    *watched = (0, 0);
+                }
+            }
+        }
+        for entry in self.table.iter().flatten() {
+            entry.release_handle();
+        }
+    }
+}
+
 impl Default for FdTable {
     fn default() -> Self { Self::new() }
 }
@@ -906,6 +927,23 @@ impl Default for FdTable {
 // ============================================================
 // Global Process Manager
 // ============================================================
+
+impl ProcessControlBlock {
+    /// Final status of a leader whose members have finished exit cleanup.
+    pub(crate) fn wait_status(&self) -> Option<(i32, usize)> {
+        if self.pid != self.tgid || self.state != ProcessState::Exited {
+            return None;
+        }
+        let group = self.thread_group.lock();
+        if !group.is_empty() {
+            return None;
+        }
+        Some(match group.exit_requested() {
+            Some(code) => (code, 0),
+            None => (self.exit_code, self.exit_signal),
+        })
+    }
+}
 
 pub struct ProcessManager {
     processes: BTreeMap<Pid, Arc<Mutex<ProcessControlBlock>>>,
@@ -1202,13 +1240,10 @@ impl ProcessManager {
     ) -> Option<(Pid, i32, usize)> {
         for (_, pcb) in &self.processes {
             let p = pcb.lock();
-            if p.ppid == ppid
-                && p.tgid == p.pid
-                && p.state == ProcessState::Exited
-                && p.thread_group.lock().is_empty()
-                && p.thread_group.lock().pgid == pgid
-            {
-                return Some((p.pid, p.exit_code, p.exit_signal));
+            if p.ppid == ppid && p.thread_group.lock().pgid == pgid {
+                if let Some((code, signal)) = p.wait_status() {
+                    return Some((p.pid, code, signal));
+                }
             }
         }
         None
@@ -1216,21 +1251,14 @@ impl ProcessManager {
 
     /// Find an exited (zombie) child of `ppid`, if any.
     ///
-    /// Only a **thread-group leader** is a waitable child, and only once every
-    /// thread of its group has exited -- like Linux, `wait()` does not return
-    /// while the child still has runnable threads (`exit_group()` marks the
-    /// leader [`ProcessState::Exited`] right away, the report waits for the
-    /// group to empty). Threads themselves are never reported here; their PCBs
-    /// are freed by [`on_process_exit`].
+    /// Only the group leader is waitable, once every thread has cleaned up.
     pub fn find_zombie_child(&self, ppid: Pid) -> Option<(Pid, i32, usize)> {
         for (_, pcb) in &self.processes {
             let p = pcb.lock();
-            if p.ppid == ppid
-                && p.tgid == p.pid
-                && p.state == ProcessState::Exited
-                && p.thread_group.lock().is_empty()
-            {
-                return Some((p.pid, p.exit_code, p.exit_signal));
+            if p.ppid == ppid {
+                if let Some((code, signal)) = p.wait_status() {
+                    return Some((p.pid, code, signal));
+                }
             }
         }
         None
@@ -1243,15 +1271,10 @@ impl ProcessManager {
     pub fn find_zombie_child_of(&self, ppid: Pid, pid: Pid) -> Option<(Pid, i32, usize)> {
         let pcb = self.processes.get(&pid)?;
         let p = pcb.lock();
-        if p.ppid == ppid
-            && p.tgid == p.pid
-            && p.state == ProcessState::Exited
-            && p.thread_group.lock().is_empty()
-        {
-            Some((p.pid, p.exit_code, p.exit_signal))
-        } else {
-            None
+        if p.ppid != ppid {
+            return None;
         }
+        p.wait_status().map(|(code, signal)| (p.pid, code, signal))
     }
 
     /// Remove `pid` from the process table and detach it from its parent.
@@ -1300,7 +1323,7 @@ impl ProcessManager {
             let is_zombie = self
                 .processes
                 .get(&pid)
-                .map(|p| p.lock().state == ProcessState::Exited)
+                .map(|p| p.lock().wait_status().is_some())
                 .unwrap_or(false);
             if is_zombie {
                 reaped += self.reap(pid);
@@ -1330,7 +1353,7 @@ impl ProcessManager {
                     return false;
                 }
                 let guard = pcb.lock();
-                guard.tgid == tgid && guard.state == ProcessState::Exited
+                guard.tgid == tgid && guard.pid != tgid && guard.state == ProcessState::Exited
             })
             .map(|(pid, _)| *pid)
             .collect();
@@ -1380,7 +1403,7 @@ impl ProcessManager {
                 let guard = pcb.lock();
                 // Only a leader is a child process; an exited *thread* carries
                 // the group's `ppid` as well and must not be collected here.
-                guard.ppid == ppid && guard.tgid == guard.pid && guard.state == ProcessState::Exited
+                guard.ppid == ppid && guard.wait_status().is_some()
             })
             .map(|(pid, _)| *pid)
             .collect()
@@ -1413,7 +1436,7 @@ impl ProcessManager {
             .iter()
             .filter(|(pid, pcb)| {
                 let guard = pcb.lock();
-                guard.state == ProcessState::Exited
+                guard.wait_status().is_some()
                     && **pid != guard.ppid
                     && !alive.contains(&guard.ppid)
             })
@@ -1471,8 +1494,6 @@ impl Default for ProcessManager {
 pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signal: usize) {
     let (pid, ppid, own_wait_queue) = {
         let mut guard = pcb.lock();
-        // 阶段 5：`exit_group()` 会先替 leader 记一次状态，leader 自己的退出路径
-        // 随后还会再走到这里；第一次记录的状态优先，后者不得覆盖。
         if guard.state == ProcessState::Exited {
             return;
         }
@@ -1579,8 +1600,6 @@ pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_s
 ///    只报告"组已清空"的 leader（见 [`ProcessManager::find_zombie_child`]），
 ///    所以必须**先**让组变空、**再**发布退出状态，否则最后一个线程的唤醒会
 ///    丢失：等待者被唤醒后看到组还没空，重新睡下，而之后就没有人再通知它了。
-///    （`exit_group()` 已经清空过列表时这里返回 `false` 且 `remaining == 0`，
-///    那条路径本来就该当作"组已死"处理。）
 /// 2. [`mark_exited`] 记录状态、过继孤儿并唤醒父进程（对线程来说 `ppid` 就是
 ///    父进程的 TGID，所以线程退出同样能唤醒真正在 `wait4()` 的父进程）；
 /// 3. 线程（`pid != tgid`）不可被 `wait4()`，所以立刻回收自己的 PCB；
@@ -1589,17 +1608,26 @@ pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_s
 /// 4. 整个组都死光后跑回收器：init 名下的僵尸（除了正在退出的这个）立即回收。
 ///
 /// 调用点：`task::exit_current_and_run_next*()`，即 `sys_exit`、
-/// `sys_exit_group`（通过 [`request_group_exit`] 标记 leader 后再走到这里）和
+/// `sys_exit_group`（先记录组退出请求）和
 /// 致命信号路径。
 ///
 /// Locking: `mark_exited` releases every lock before it notifies, and the
 /// reaping below only touches the process table plus PCB locks of *zombies*
 /// (nothing can be waiting on those).
-pub fn on_process_exit(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signal: usize) {
-    let (pid, tgid, group) = {
-        let guard = pcb.lock();
-        (guard.pid, guard.tgid, guard.thread_group.clone())
+/// Consume the exiting task's PCB reference while its kernel stack is active.
+pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signal: usize) {
+    let (pid, tgid, group, fd_table) = {
+        let mut guard = pcb.lock();
+        let limit = guard.fd_table.lock().limit;
+        let fd_table = core::mem::replace(
+            &mut guard.fd_table,
+            Arc::new(Mutex::new(FdTable::detached(limit))),
+        );
+        (guard.pid, guard.tgid, guard.thread_group.clone(), fd_table)
     };
+    // Release this task's ownership before reporting exit. CLONE_FILES peers
+    // retain the table until the last owning task releases its reference.
+    drop(fd_table);
 
     // Step 1: leave the thread group *before* publishing the exit status.
     let (was_member, remaining, group_tgid) = {
@@ -1618,7 +1646,7 @@ pub fn on_process_exit(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, ex
     );
 
     // Step 2: record the status, adopt orphans, wake the parent.
-    mark_exited(pcb, exit_code, exit_signal);
+    mark_exited(&pcb, exit_code, exit_signal);
 
     if pid == INIT_PID {
         // Init never exits; if it ever did there would be nobody to adopt its
@@ -1723,22 +1751,8 @@ pub fn register_child_of_leader(tgid: Pid, child_pid: Pid) {
     }
 }
 
-/// Ask every thread of the thread group `tgid` to leave user mode for good.
-///
-/// This is what `sys_exit_group()` (libc's `exit()`) calls. It
-/// 1. marks the group ([`ThreadGroup::request_exit`]); every thread of the group
-///    then exits as soon as it goes through the trap handler again (see
-///    `task::pending_group_exit_code()`);
-/// 2. marks the **leader** exited with `exit_code`. Because step 1 also empties
-///    the membership list, the group counts as dead right away, so a parent
-///    blocked in `wait4()` gets the status even if some thread is stuck in a
-///    blocking syscall and never returns to the trap handler (that thread then
-///    dies -- and frees its own PCB -- whenever it does come back).
-///
-/// `mark_exited` is idempotent, so the leader may record its own status again
-/// when its exit path reaches [`on_process_exit`].
-///
-/// Returns the number of threads that still have to die (for logging).
+/// Request group termination. Each member stays registered through cleanup.
+/// Returns the number of threads that still have to finish exiting.
 pub fn request_group_exit(tgid: Pid, exit_code: i32) -> usize {
     let Some(leader) = process_manager().lock().get(tgid) else {
         return 0;
@@ -1750,8 +1764,6 @@ pub fn request_group_exit(tgid: Pid, exit_code: i32) -> usize {
         tg.request_exit(exit_code);
         alive
     };
-
-    mark_exited(&leader, exit_code, 0);
 
     crate::trace_log!(
         "exit_group: tgid{} requested exit code={}, {} thread(s) to stop",
@@ -1798,7 +1810,7 @@ pub fn is_stop_status(status: u32) -> bool {
 // ============================================================
 
 pub mod layout {
-    use memory_addr::VirtAddr;
+    use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 
     pub fn user_space_base() -> VirtAddr { VirtAddr::from_usize(0x0) }
     pub fn user_space_top() -> VirtAddr { VirtAddr::from_usize(0x40_0000_0000) }
@@ -1819,6 +1831,38 @@ pub mod layout {
     pub fn user_mmap_top() -> VirtAddr { user_stack_top() - USER_STACK_SIZE }
     pub fn trap_context_base() -> VirtAddr { VirtAddr::from_usize(0x3FFF_E000) }
     pub fn sigtrampoline() -> VirtAddr { VirtAddr::from_usize(0x3FFF_D000) }
+
+    const THREAD_TRAP_CONTEXT_TOP: usize = 0x3F80_0000;
+    const THREAD_TRAP_CONTEXT_SLOTS: usize = 0x800;
+
+    pub fn thread_trap_context(pid: usize) -> VirtAddr {
+        VirtAddr::from_usize(
+            THREAD_TRAP_CONTEXT_TOP - (pid % THREAD_TRAP_CONTEXT_SLOTS) * PAGE_SIZE_4K,
+        )
+    }
+
+    /// Reserved virtual ranges, in ascending address order.
+    pub fn reserved_memory() -> [VirtAddrRange; 3] {
+        [
+            VirtAddrRange {
+                start: thread_trap_context(THREAD_TRAP_CONTEXT_SLOTS - 1),
+                end: thread_trap_context(0) + PAGE_SIZE_4K,
+            },
+            VirtAddrRange {
+                start: sigtrampoline(),
+                end: trap_context_base() + PAGE_SIZE_4K,
+            },
+            VirtAddrRange {
+                start: VirtAddr::from_usize(crate::config::TRAMPOLINE),
+                end: user_space_top(),
+            },
+        ]
+    }
+
+    pub fn overlaps_reserved_memory(start: VirtAddr, end: VirtAddr) -> bool {
+        let range = VirtAddrRange { start, end };
+        reserved_memory().iter().any(|reserved| reserved.overlaps(range))
+    }
 }
 
 // ============================================================
@@ -1960,7 +2004,7 @@ pub fn create_init_process(
         // 阶段 6：init has no user program, so it never has a tid word to clear.
         clear_child_tid: 0,
         fd_table: Arc::new(Mutex::new(FdTable::new())),
-        cwd: Arc::new(Mutex::new(String::from("/"))),
+        cwd: Arc::new(Mutex::new(crate::memfs::ResolvedPath::at_root("/"))),
         exe_path: Arc::new(Mutex::new(String::from("/init"))),
         argv: Arc::new(Mutex::new(Vec::new())),
         children: Arc::new(Mutex::new(Vec::new())),

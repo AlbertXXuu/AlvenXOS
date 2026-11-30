@@ -52,6 +52,7 @@ mod syscall;
 mod uaccess;
 mod task;
 mod net;
+mod epoll;
 mod memfs;
 // 阶段 8：设备层 —— 设备注册表、字符/块设备节点、中断注册与 `/proc` 视图。
 mod drivers;

@@ -160,7 +160,7 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
         // `set_tid_address()`/`clone(CLONE_CHILD_CLEARTID)`.
         clear_child_tid: 0,
         fd_table: Arc::new(Mutex::new(process::FdTable::new())),
-        cwd: Arc::new(Mutex::new(alloc::string::String::from(cwd))),
+        cwd: Arc::new(Mutex::new(crate::memfs::ResolvedPath::at_root(cwd))),
         exe_path: Arc::new(Mutex::new(alloc::format!("/{}", test_name))),
         argv: Arc::new(Mutex::new(argv.clone())),
         children: Arc::new(Mutex::new(alloc::vec::Vec::new())),
@@ -195,24 +195,23 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
     // The timeout is only a safety net for a hanging test (e.g. an endless
     // loop); it relies on the timer interrupt to wake this task up.
     let timeout = core::time::Duration::from_secs(30);
+    let started = axhal::time::monotonic_time();
     let wait_queue = pcb.lock().wait_queue.clone();
-    let timed_out = wait_queue.wait_timeout_until(timeout, || {
-        // 阶段 5：测试进程可能开了线程。只有 leader 退出**且**线程组已清空，
-        // 这个测试才算真正跑完（`exit_group()` 会立刻清空列表，所以 libc 的
-        // `exit()` 不会因此多等）。
-        let guard = pcb.lock();
-        guard.state == ProcessState::Exited && guard.thread_group.lock().is_empty()
-    });
-
-    let exit_code = if timed_out {
-        let pcb_guard = pcb.lock();
-        axlog::error!(
-            "Test {} timed out after {:?} (state={:?}, exit_code={})",
-            test_name, timeout, pcb_guard.state, pcb_guard.exit_code
-        );
-        -1 // timeout
-    } else {
-        pcb.lock().exit_code
+    let tick = core::time::Duration::from_nanos(crate::timer::TICK_INTERVAL_NANOS);
+    // Inspect the PCB outside the scheduler's wait-queue guard.
+    let exit_code = loop {
+        let status = pcb.lock().wait_status();
+        if let Some((code, _)) = status {
+            break code;
+        }
+        let elapsed = axhal::time::monotonic_time().saturating_sub(started);
+        let remaining = timeout.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            let state = pcb.lock().state;
+            axlog::error!("Test {} timed out after {:?} (state={:?})", test_name, timeout, state);
+            break -1;
+        }
+        wait_queue.wait_timeout(tick.min(remaining));
     };
 
     // Output captured stdout/stderr
