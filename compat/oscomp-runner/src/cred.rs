@@ -621,6 +621,8 @@ pub struct ProcModel {
     pub rlimits: Rlimits,
     /// 所属会话（含**控制终端**与前台进程组）。同一会话的进程共享这个 `Arc`。
     pub session: Arc<Mutex<Session>>,
+    /// Suite runner that started this process tree, including detached daemons.
+    pub suite_root: Option<usize>,
     /// `prctl(PR_SET_CHILD_SUBREAPER)`：本进程是否愿意收养孤儿。
     pub subreaper: bool,
     /// `nice` 值（-20..=19）。只做记账与上报，不改变 axtask 的调度。
@@ -661,6 +663,7 @@ impl Default for ProcModel {
             stop_reported: false,
             rlimits: Rlimits::new(),
             session: Arc::new(Mutex::new(Session::new(0, 0))),
+            suite_root: None,
             subreaper: false,
             nice: 0,
             dumpable: true,
@@ -697,6 +700,7 @@ impl ProcModel {
             stop_reported: false,
             rlimits: self.rlimits,
             session: self.session.clone(),
+            suite_root: self.suite_root,
             subreaper: self.subreaper,
             nice: self.nice,
             dumpable: self.dumpable,
@@ -720,6 +724,7 @@ impl ProcModel {
             stop_reported: false,
             rlimits: self.rlimits,
             session: self.session.clone(),
+            suite_root: self.suite_root,
             subreaper: self.subreaper,
             nice: self.nice,
             dumpable: self.dumpable,

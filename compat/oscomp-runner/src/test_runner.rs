@@ -120,10 +120,6 @@ fn run_lua_suite_real() {
     run_single_binary_suite("lua", "lua");
 }
 
-fn run_iozone_suite_real() {
-    run_single_binary_suite("iozone", "iozone");
-}
-
 fn run_libcbench_suite_real() {
     run_single_binary_suite("libcbench", "libc-bench");
 }
@@ -149,12 +145,6 @@ fn run_unixbench_suite_real() {
     println!("#### OS COMP TEST GROUP END unixbench-glibc ####");
 }
 
-fn run_iperf_suite_real() {
-    println!("#### OS COMP TEST GROUP START iperf-glibc ####");
-    run_elf_test_from_vfs("/glibc/iperf", "iperf3");
-    println!("#### OS COMP TEST GROUP END iperf-glibc ####");
-}
-
 fn run_lmbench_suite_real() {
     println!("#### OS COMP TEST GROUP START lmbench-glibc ####");
     println!("[SKIP] lmbench (requires special setup)");
@@ -172,7 +162,7 @@ fn run_ltp_suite_real() {
     println!("#### OS COMP TEST GROUP END ltp-glibc ####");
 }
 
-fn run_suite_script(group: &str, script: &str) -> bool {
+fn run_suite_script(group: &str, script: &str, measure_file_io: bool) -> bool {
     if !axstd::fs::metadata(script).is_ok_and(|meta| meta.is_file() && meta.len() != 0) {
         println!("[SKIP] {}: missing or empty suite script {}", group, script);
         return true;
@@ -187,14 +177,34 @@ fn run_suite_script(group: &str, script: &str) -> bool {
     println!("[test_runner] {}: executing {}", group, script);
     // The bare contest image has BusyBox but no /bin/sleep. Expose the applet
     // to the scripts without editing their commands or scheduling delays.
-    let command = r#"sleep() { ./busybox sleep "$@"; }; . "$1""#;
+    let command = if measure_file_io {
+        // iozone reports measurements but its final echo hides child exit codes.
+        r#"set -e; . "$1""#
+    } else {
+        r#"sleep() { ./busybox sleep "$@"; }; . "$1""#
+    };
+    // Keep syscall and switch tracing from dominating disk benchmark timings.
+    let verbose = crate::trace::verbose();
+    if measure_file_io {
+        crate::trace::set_verbose(false);
+    }
     let (status, clean) = crate::test_elf_runner::run_elf_suite_script(
         &busybox,
         group,
         &["sh", "-c", command, "oscomp-suite", script],
         "/glibc",
     );
+    if measure_file_io {
+        crate::trace::set_verbose(verbose);
+    }
     println!("[test_runner] {}: shell exit {}", group, status);
+    if measure_file_io {
+        if status == 0 {
+            println!("  [PASS] {} script exited with code 0", group);
+        } else {
+            println!("  [FAIL] {} script exited with code {}", group, status);
+        }
+    }
     if !clean {
         println!(
             "[test_runner] {}: session cleanup incomplete; stopping remaining groups",
@@ -202,6 +212,19 @@ fn run_suite_script(group: &str, script: &str) -> bool {
         );
     }
     clean
+}
+
+fn run_extended_io_suite(group: &str, script: &str, measure_file_io: bool) -> bool {
+    if option_env!("ALVENX_TEST_IO") == Some("1") {
+        return run_suite_script(group, script, measure_file_io);
+    }
+    println!("#### OS COMP TEST GROUP START {} ####", group);
+    println!(
+        "  [SKIP] {}: enable with ALVENX_TEST_IO=1 at build time",
+        group
+    );
+    println!("#### OS COMP TEST GROUP END {} ####", group);
+    true
 }
 
 pub fn run_all_tests() {
@@ -214,19 +237,27 @@ pub fn run_all_tests() {
             "busybox" => run_busybox_suite_real(),
             "lua" => run_lua_suite_real(),
             "libctest" => run_libctest_suite_real(),
-            "iozone" => run_iozone_suite_real(),
+            "iozone" => {
+                if !run_extended_io_suite("iozone-glibc", "/glibc/iozone_testcode.sh", true) {
+                    return;
+                }
+            }
             "unixbench" => run_unixbench_suite_real(),
-            "iperf" => run_iperf_suite_real(),
+            "iperf" => {
+                if !run_extended_io_suite("iperf-glibc", "/glibc/iperf_testcode.sh", false) {
+                    return;
+                }
+            }
             "libcbench" => run_libcbench_suite_real(),
             "lmbench" => run_lmbench_suite_real(),
             "cyclictest" => {
-                if !run_suite_script("cyclictest-glibc", "/glibc/cyclictest_testcode.sh") {
+                if !run_suite_script("cyclictest-glibc", "/glibc/cyclictest_testcode.sh", false) {
                     return;
                 }
             }
             "ltp" => run_ltp_suite_real(),
             "netperf" => {
-                if !run_suite_script("netperf-glibc", "/glibc/netperf_testcode.sh") {
+                if !run_suite_script("netperf-glibc", "/glibc/netperf_testcode.sh", false) {
                     return;
                 }
             }

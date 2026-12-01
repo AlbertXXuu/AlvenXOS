@@ -8,6 +8,12 @@
 
 可写 VFAT 还需验证建文件、读回、卸载后重挂和冷启动仍能读取同一内容。整盘回执记录各组的来宾结果和真实退出，核对 cyclictest、netperf 的原脚本标记与进程清场。完整运行的验收以串口中所有接入组的结果和收尾状态为依据。
 
+当前团队候选及运行证据从[团队集成分支](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/tree/integration/team-20261130)的发布记录追溯。下节登记 11 月 29 日个人分支上的固定运行。
+
+### I/O 扩展组
+
+构建时设置 `ALVENX_TEST_IO=1 make kernel-rv`，再使用上述整机入口。扩展组从原镜像的 `/glibc/iozone_testcode.sh` 和 `/glibc/iperf_testcode.sh` 运行，保留原脚本与用例字节。iozone 按原命令失败时停止，读串口中的实际退出状态。iperf3 按原脚本的单项结果判定，并核对其守护进程也已回收。默认构建显式跳过这两个扩展组。
+
 ## 2026-11-29 · IPv4 UDP epoll
 
 在 WSL Ubuntu 的 QEMU 8.2.2 上运行 `make run-system arch=riscv64`。使用 RV64 `virt`、1 hart、1 GiB、OpenSBI、VirtIO 块盘和网卡。宿主从 `127.0.0.1` 经 QEMU 用户态网络向来宾 UDP 端口 39024 依次发送一个字节 `A`、`B`。独立 12 MiB EXT4 镜像在 runner 的 `/glibc/basic/pipe` 槽位放入 epoll 专项 ELF。

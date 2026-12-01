@@ -20,7 +20,7 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
     run_elf_test_inner(elf_data, test_name, extra_args, cwd, None)
 }
 
-/// Run a suite script and report whether its session was completely reaped.
+/// Run a suite script and report whether its process tree was completely reaped.
 pub fn run_elf_suite_script(
     elf_data: &[u8],
     group: &str,
@@ -60,6 +60,8 @@ fn run_elf_test_inner(
 
     // Allocate a new PID
     let pid = process::process_manager().lock().alloc_pid();
+    let mut model = crate::cred::ProcModel::fresh(pid, pid, 0);
+    model.suite_root = suite.as_ref().map(|_| pid);
     axlog::info!("[run_elf_test] pid={}, test={}", pid, test_name);
 
     // Create a new user address space
@@ -202,7 +204,7 @@ fn run_elf_test_inner(
         wait_queue: Arc::new(axtask::WaitQueue::new()),
         capture_output: false,
         output_buf: Arc::new(Mutex::new(alloc::vec::Vec::new())),
-        model: crate::cred::ProcModel::fresh(pid, pid, 0),
+        model,
     }));
 
     process::process_manager().lock().add(pcb.clone());
@@ -255,11 +257,10 @@ fn run_elf_test_inner(
         }
     }
 
-    // Each suite starts in its own session (SID = pid). Stop residual
-    // descendants before reaping or starting another group.
+    // Stop inherited suite processes, including daemons in new sessions.
     let cleanup = suite
         .as_ref()
-        .map(|(name, _)| stop_suite_session(pid, name, tick));
+        .map(|(name, _)| stop_suite_processes(pid, name, tick));
 
     // Reap the finished test together with its zombie descendants: without
     // this every test would leave a PCB (plus its address space and fd table)
@@ -298,7 +299,7 @@ fn run_elf_test_inner(
 
 #[cfg(target_arch = "riscv64")]
 fn suite_pcbs(
-    sid: usize,
+    suite_root: usize,
     live_only: bool,
 ) -> alloc::vec::Vec<alloc::sync::Arc<axstd::sync::Mutex<crate::process::ProcessControlBlock>>> {
     use crate::process::{ProcessState, process_manager};
@@ -307,33 +308,32 @@ fn suite_pcbs(
     snapshot
         .into_iter()
         .filter(|pcb| {
-            let group = {
-                let process = pcb.lock();
-                if live_only && process.state == ProcessState::Exited {
-                    return false;
-                }
-                process.thread_group.clone()
-            };
-            group.lock().sid == sid
+            let process = pcb.lock();
+            process.model.suite_root == Some(suite_root)
+                && (!live_only || process.state != ProcessState::Exited)
         })
         .collect()
 }
 
 #[cfg(target_arch = "riscv64")]
-fn stop_suite_session(sid: usize, name: &str, tick: core::time::Duration) -> (usize, usize) {
+fn stop_suite_processes(
+    suite_root: usize,
+    name: &str,
+    tick: core::time::Duration,
+) -> (usize, usize) {
     use crate::process::ProcessState;
     use crate::task::SIGKILL;
     use alloc::collections::BTreeSet;
     use alloc::vec::Vec;
     use core::time::Duration;
 
-    let mut live = suite_pcbs(sid, true);
+    let mut live = suite_pcbs(suite_root, true);
     let leftovers = live.len();
     if leftovers != 0 {
         let tids: Vec<_> = live.iter().map(|pcb| pcb.lock().pid).collect();
         println!(
-            "[test_runner] {}: script left {} live task(s) in session {}: {:?}",
-            name, leftovers, sid, tids,
+            "[test_runner] {}: script left {} live task(s) from suite {}: {:?}",
+            name, leftovers, suite_root, tids,
         );
     }
 
@@ -355,7 +355,7 @@ fn stop_suite_session(sid: usize, name: &str, tick: core::time::Duration) -> (us
             break;
         }
         axtask::sleep(tick.min(remaining));
-        live = suite_pcbs(sid, true);
+        live = suite_pcbs(suite_root, true);
     }
 
     (leftovers, signalled.len())
