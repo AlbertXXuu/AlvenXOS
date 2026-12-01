@@ -12,7 +12,8 @@ use smoltcp::socket::tcp::{self, ConnectError, RecvError, State};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 
 use super::addr::{
-    UNSPECIFIED_ENDPOINT, endpoint_to_sockaddr, loopback_source, sockaddr_to_endpoint,
+    IPV4_LOOPBACK, UNSPECIFIED_ENDPOINT, endpoint_to_sockaddr, loopback_source,
+    sockaddr_to_endpoint,
 };
 use super::listen_table::ListenKey;
 use super::{ETH0, LISTEN_TABLE, SOCKET_SET, SocketSetWrapper};
@@ -624,7 +625,11 @@ impl TcpSocket {
 
         let result = (|| {
             let mut endpoint = self.bound_endpoint()?;
-            endpoint.addr = loopback_source(endpoint.addr, sockaddr_to_endpoint(remote_addr).addr)?;
+            let remote_ip = sockaddr_to_endpoint(remote_addr).addr;
+            endpoint.addr = loopback_source(endpoint.addr, remote_ip)?;
+            if remote_ip == IPV4_LOOPBACK {
+                ETH0.prime_loopback_neighbor(&SOCKET_SET.0);
+            }
             let handle = *self.handle.lock().get_or_insert_with(|| {
                 SOCKET_SET.add(SocketSetWrapper::new_tcp_socket())
             });

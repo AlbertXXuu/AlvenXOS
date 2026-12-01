@@ -11,6 +11,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::net::Ipv4Addr;
 use core::ops::DerefMut;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -200,6 +201,20 @@ impl InterfaceWrapper {
             IpAddress::Ipv4(v4) => iface.routes_mut().add_default_ipv4_route(v4).unwrap(),
             IpAddress::Ipv6(v6) => iface.routes_mut().add_default_ipv6_route(v6).unwrap(),
         };
+    }
+
+    fn prime_loopback_neighbor(&self, sockets: &Mutex<SocketSet>) {
+        let mut dev = self.dev.lock();
+        let mut iface = self.iface.lock();
+        let mut sockets = sockets.lock();
+
+        // The local address needs no discovery. Teach smoltcp the mapping via
+        // local ingress so a recent Ethernet ARP miss cannot delay the SYN.
+        dev.loopback
+            .get_mut()
+            .push_front(loopback::arp_reply(self.ether_addr, Ipv4Addr::LOCALHOST));
+        dev.prefer_loopback = true;
+        iface.poll_ingress_single(Self::current_time(), dev.deref_mut(), &mut sockets);
     }
 
     pub fn poll(&self, sockets: &Mutex<SocketSet>) {

@@ -2556,40 +2556,11 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             Ok(n as isize)
         }
         FdKind::File => {
-            if entry.file_system.is_vfat() {
-                if entry.flags & O_WRONLY != 0 {
-                    return Err(AxError::BadFileDescriptor);
-                }
-                let pcb = current_pcb();
-                let guard = pcb.lock();
-                let mut offset = entry.offset.lock();
-                let data = entry
-                    .file_system
-                    .read_vfat_at(&entry.path, *offset, count)?;
-                if !data.is_empty() {
-                    write_user_bytes(&guard, buf_ptr, &data)?;
-                    *offset += data.len() as u64;
-                }
-                return Ok(data.len() as isize);
-            }
-            // 阶段 8: `/proc/self/...` is generated from the PCB on every read;
-            // everything else comes from the memory/ext4 filesystem.
             let pcb = current_pcb();
-            let data = {
-                let guard = pcb.lock();
-                match crate::procfs::content(&guard, &entry.path) {
-                    Some(data) => data,
-                    None => entry.file_system.read_all(&entry.path).ok_or(AxError::NotFound)?,
-                }
-            };
-            let off = *entry.offset.lock() as usize;
-            if off >= data.len() {
-                return Ok(0);
-            }
-            let n = count.min(data.len() - off);
             let guard = pcb.lock();
-            write_user_bytes(&guard, buf_ptr, &data[off..off + n])?;
-            *entry.offset.lock() = (off + n) as u64;
+            let mut offset = entry.offset.lock();
+            let n = read_file_into_user(&entry, &guard, buf_ptr, count, *offset)?;
+            *offset += n as u64;
             Ok(n as isize)
         }
         // 维度四：eventfd —— 读走计数（`EFD_SEMAPHORE` 时每次 1）。
@@ -2672,6 +2643,31 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
     }
 }
 
+fn read_file_into_user(
+    entry: &process::FdEntry,
+    pcb: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
+    buf_ptr: usize,
+    count: usize,
+    offset: u64,
+) -> AxResult<usize> {
+    if entry.flags & O_WRONLY != 0 {
+        return Err(AxError::BadFileDescriptor);
+    }
+    let generated;
+    let stored;
+    let data = if let Some(content) = crate::procfs::content(pcb, &entry.path) {
+        generated = content;
+        memfs::read_range(&generated, offset, count)
+    } else {
+        stored = entry.file_system.read_at(&entry.path, offset, count)?;
+        &stored
+    };
+    if !data.is_empty() {
+        write_user_bytes(pcb, buf_ptr, data)?;
+    }
+    Ok(data.len())
+}
+
 /// sys_pread64: Read without changing the file offset.
 fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult<isize> {
     if offset < 0 {
@@ -2681,35 +2677,9 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
     let entry = fd_entry_of(fd)?;
     match entry.kind {
         FdKind::File => {
-            if entry.file_system.is_vfat() {
-                if entry.flags & O_WRONLY != 0 {
-                    return Err(AxError::BadFileDescriptor);
-                }
-                let data = entry
-                    .file_system
-                    .read_vfat_at(&entry.path, offset as u64, count)?;
-                if !data.is_empty() {
-                    let pcb = current_pcb();
-                    write_user_bytes(&pcb.lock(), buf_ptr, &data)?;
-                }
-                return Ok(data.len() as isize);
-            }
-            // 阶段 8: `/proc/self/...` is generated from the PCB, like `read()`.
             let pcb = current_pcb();
-            let data = {
-                let guard = pcb.lock();
-                match crate::procfs::content(&guard, &entry.path) {
-                    Some(data) => data,
-                    None => entry.file_system.read_all(&entry.path).ok_or(AxError::NotFound)?,
-                }
-            };
-            let off = offset as usize;
-            if off >= data.len() {
-                return Ok(0);
-            }
-            let n = count.min(data.len() - off);
             let guard = pcb.lock();
-            write_user_bytes(&guard, buf_ptr, &data[off..off + n])?;
+            let n = read_file_into_user(&entry, &guard, buf_ptr, count, offset as u64)?;
             Ok(n as isize)
         }
         // 阶段 8：块设备上的 `pread` 用参数里的偏移，而不是 fd 的游标
@@ -2925,7 +2895,7 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
         _ => return Err(AxError::BadFileDescriptor),
     }
     entry.file_system.require_writable()?;
-    if entry.file_system.is_vfat() && entry.flags & (O_WRONLY | O_RDWR) == 0 {
+    if entry.flags & (O_WRONLY | O_RDWR) == 0 {
         return Err(AxError::BadFileDescriptor);
     }
     let pcb = current_pcb();

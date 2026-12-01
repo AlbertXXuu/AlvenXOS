@@ -285,6 +285,14 @@ fn base_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+pub fn read_range(data: &[u8], offset: u64, count: usize) -> &[u8] {
+    let start = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(data.len());
+    let length = count.min(data.len() - start);
+    &data[start..start + length]
+}
+
 fn read_ext4(path: &str) -> Option<Vec<u8>> {
     let meta = axstd::fs::metadata(path).ok()?;
     if meta.is_dir() {
@@ -652,57 +660,91 @@ impl FileSystem {
         true
     }
 
-    /// Write at `offset`, extending the file with zeroes when needed.
-    pub fn read_vfat_at(&self, path: &str, offset: u64, count: usize) -> AxResult<Vec<u8>> {
-        let (volume, relative) = self.vfat_path(path).ok_or(AxError::NotFound)?;
-        volume.read_at(relative, offset, count)
+    pub fn read_at(&self, path: &str, offset: u64, count: usize) -> AxResult<Vec<u8>> {
+        if let Some((volume, relative)) = self.vfat_path(path) {
+            return volume.read_at(relative, offset, count);
+        }
+        let target = self.dereference(path).ok_or(AxError::NotFound)?;
+        let overlay = self.overlay().lock();
+        if overlay.removed.contains(&target) {
+            return Err(AxError::NotFound);
+        }
+        if let Some(data) = overlay.files.get(&target) {
+            return Ok(read_range(data, offset, count).to_vec());
+        }
+        drop(overlay);
+        let data = self.read_base(&target).ok_or(AxError::NotFound)?;
+        Ok(read_range(&data, offset, count).to_vec())
+    }
+
+    // An inherited EXT4 file is copied up once. Update existing RAM data
+    // under the same lock so independent opens cannot overwrite each other.
+    fn update_overlay_file<T>(
+        &self,
+        path: &str,
+        update: impl FnOnce(&mut Vec<u8>) -> AxResult<T>,
+    ) -> AxResult<T> {
+        let mut overlay = self.overlay().lock();
+        if let Some(file) = overlay.files.get_mut(path) {
+            return update(file);
+        }
+        if self.0.is_some() {
+            return Err(AxError::Io);
+        }
+        drop(overlay);
+
+        let base = self.read_base(path);
+        let mut overlay = self.overlay().lock();
+        if let Some(file) = overlay.files.get_mut(path) {
+            return update(file);
+        }
+        let mut file = if overlay.removed.contains(path) {
+            Vec::new()
+        } else {
+            base.unwrap_or_default()
+        };
+        let result = update(&mut file)?;
+        overlay.files.insert(path.to_string(), file);
+        overlay.removed.remove(path);
+        Ok(result)
     }
 
     pub fn write_at(&self, path: &str, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
         if let Some((volume, relative)) = self.vfat_path(path) {
             return volume.write_at(relative, offset, data);
         }
-        let cached = self.overlay().lock().files.get(path).cloned();
-        let mut buf = match cached {
-            Some(b) => b,
-            None if self.0.is_some() => return Err(AxError::Io),
-            None => self.read_base(path).unwrap_or_default(),
-        };
-        let offset = offset.map_or(Ok(buf.len()), |position| {
-            usize::try_from(position).map_err(|_| AxError::InvalidInput)
-        })?;
-        let end = offset
-            .checked_add(data.len())
-            .ok_or(AxError::InvalidInput)?;
-        if buf.len() < offset {
-            buf.resize(offset, 0);
-        }
-        if buf.len() < end {
-            buf.resize(end, 0);
-        }
-        buf[offset..end].copy_from_slice(data);
-
-        let mut g = self.overlay().lock();
-        g.removed.remove(path);
-        g.files.insert(path.to_string(), buf);
-        Ok((data.len(), end as u64))
+        self.update_overlay_file(path, |file| {
+            let offset = offset.map_or(Ok(file.len()), |position| {
+                usize::try_from(position).map_err(|_| AxError::InvalidInput)
+            })?;
+            if data.is_empty() {
+                return Ok((0, offset as u64));
+            }
+            let end = offset
+                .checked_add(data.len())
+                .ok_or(AxError::InvalidInput)?;
+            if end > file.len() {
+                file.try_reserve(end - file.len())
+                    .map_err(|_| AxError::NoMemory)?;
+                file.resize(end, 0);
+            }
+            file[offset..end].copy_from_slice(data);
+            Ok((data.len(), end as u64))
+        })
     }
 
     pub fn truncate(&self, path: &str, len: usize) -> AxResult {
         if let Some((volume, relative)) = self.vfat_path(path) {
             return volume.truncate(relative, len as u64);
         }
-        let cached = self.overlay().lock().files.get(path).cloned();
-        let mut buf = match cached {
-            Some(b) => b,
-            None if self.0.is_some() => return Err(AxError::Io),
-            None => self.read_base(path).unwrap_or_default(),
-        };
-        buf.resize(len, 0);
-        let mut g = self.overlay().lock();
-        g.removed.remove(path);
-        g.files.insert(path.to_string(), buf);
-        Ok(())
+        self.update_overlay_file(path, |file| {
+            if len > file.len() {
+                file.try_reserve(len - file.len())
+                    .map_err(|_| AxError::NoMemory)?;
+            }
+            file.resize(len, 0);
+            Ok(())
+        })
     }
 
     pub fn rename(&self, old: &str, new: &str) -> bool {
