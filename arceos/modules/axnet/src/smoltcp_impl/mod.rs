@@ -220,6 +220,8 @@ impl InterfaceWrapper {
     pub fn poll(&self, sockets: &Mutex<SocketSet>) {
         let mut dev = self.dev.lock();
         let mut iface = self.iface.lock();
+        // Socket operations acquire the UDP registry before the socket set.
+        let mut udp_ports = udp::UDP_PORTS.lock();
         let mut sockets = sockets.lock();
         let timestamp = Self::current_time();
         LISTEN_TABLE.maintain(&mut sockets);
@@ -228,12 +230,19 @@ impl InterfaceWrapper {
                 PollIngressSingleResult::None => break,
                 PollIngressSingleResult::PacketProcessed => {}
                 PollIngressSingleResult::SocketStateChanged => {
+                    // Route each received datagram before a following frame
+                    // can exhaust its native port queue. smoltcp handles
+                    // frame parsing and reassembly before this result.
+                    for port in udp_ports.values_mut() {
+                        port.receive_pending(&mut sockets, iface.ip_addrs());
+                    }
                     // A passive socket may have consumed a SYN. Replenish it
                     // before processing further frames for the same endpoint.
                     LISTEN_TABLE.maintain(&mut sockets);
                 }
             }
         }
+        drop(udp_ports);
         iface.poll_egress(timestamp, dev.deref_mut(), &mut sockets);
         LISTEN_TABLE.maintain(&mut sockets);
     }

@@ -8,15 +8,15 @@ use axio::PollState;
 use axsync::Mutex;
 use spin::RwLock;
 
-use smoltcp::iface::SocketHandle;
+use smoltcp::iface::{SocketHandle, SocketSet};
 use smoltcp::socket::udp::{self, BindError, SendError, UdpMetadata};
-use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
+use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
 
 use super::addr::{IPV4_LOOPBACK, endpoint_to_sockaddr, loopback_source, sockaddr_to_endpoint};
 use super::{ETH0, SOCKET_SET, SocketSetWrapper, UDP_RX_BUF_LEN};
 
 const UDP_RX_PACKETS: usize = 8;
-static UDP_PORTS: Mutex<BTreeMap<u16, UdpPort>> = Mutex::new(BTreeMap::new());
+pub(super) static UDP_PORTS: Mutex<BTreeMap<u16, UdpPort>> = Mutex::new(BTreeMap::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 struct Datagram {
@@ -99,7 +99,7 @@ impl Binding {
 /// smoltcp delivers a datagram to the first matching native socket, before a
 /// logical socket can check its peer. Use one native socket per port and choose
 /// the binding before putting the datagram in a caller's receive queue.
-struct UdpPort {
+pub(super) struct UdpPort {
     handle: SocketHandle,
     bindings: Vec<Binding>,
     write_epoch: u64,
@@ -146,32 +146,44 @@ impl UdpPort {
                 return Err(AxError::AddrInUse);
             }
         }
-        // Preserve the destination of packets queued before a new binding.
-        self.receive_pending();
         self.bindings.push(Binding::new(id, address, reuse_addr));
         Ok(())
     }
 
-    fn receive_pending(&mut self) {
-        SOCKET_SET.with_socket_mut::<udp::Socket, _, _>(self.handle, |socket| {
-            while let Ok((data, meta)) = socket.recv() {
-                let Some(local) = meta.local_address else {
-                    continue;
-                };
-                if let Some(binding) = self.recipient(local, meta.endpoint) {
-                    binding.enqueue(data, meta.endpoint);
-                }
+    pub(super) fn receive_pending(&mut self, sockets: &mut SocketSet<'_>, local_ips: &[IpCidr]) {
+        let socket = sockets.get_mut::<udp::Socket<'_>>(self.handle);
+        while let Ok((data, meta)) = socket.recv() {
+            let Some(local) = meta.local_address else {
+                continue;
+            };
+            if let Some(binding) = self.recipient(local, meta.endpoint, local_ips) {
+                binding.enqueue(data, meta.endpoint);
             }
-        });
+        }
     }
 
-    fn recipient(&mut self, local: IpAddress, source: IpEndpoint) -> Option<&mut Binding> {
-        let is_unicast = local.is_unicast();
+    fn recipient(
+        &mut self,
+        local: IpAddress,
+        source: IpEndpoint,
+        local_ips: &[IpCidr],
+    ) -> Option<&mut Binding> {
+        // Keep the native UDP acceptance rules for broadcasts, including a
+        // subnet-local IPv4 broadcast that would otherwise look unicast.
+        let broadcast =
+            match local {
+                IpAddress::Ipv4(ip) => ip.is_broadcast()
+                    || local_ips.iter().any(
+                        |cidr| matches!(cidr, IpCidr::Ipv4(ipv4) if ipv4.broadcast() == Some(ip)),
+                    ),
+                IpAddress::Ipv6(_) => false,
+            };
+        let any_local = broadcast || local.is_multicast();
         self.bindings
             .iter_mut()
             .filter(|entry| {
                 same_family(entry.local, local)
-                    && (!is_unicast || entry.local == local || entry.local.is_unspecified())
+                    && (any_local || entry.local == local || entry.local.is_unspecified())
                     && entry.peer.is_none_or(|peer| peer == source)
             })
             // Connected sockets take precedence over wildcard peers. An exact
@@ -352,7 +364,6 @@ impl UdpSocket {
         )?;
         let mut ports = UDP_PORTS.lock();
         let port = ports.get_mut(&local.port).ok_or(AxError::NotConnected)?;
-        port.receive_pending();
         port.binding_mut(self.id)?.set_peer(peer);
         Ok(())
     }
@@ -374,9 +385,6 @@ impl UdpSocket {
         if let Some(local) = bound.take() {
             let mut ports = UDP_PORTS.lock();
             if let Some(port) = ports.get_mut(&local.port) {
-                // Dispatch buffered packets using current bindings before
-                // removing one of them.
-                port.receive_pending();
                 port.bindings.retain(|existing| existing.id != self.id);
                 if port.bindings.is_empty() {
                     SOCKET_SET.remove(port.handle);
@@ -412,7 +420,6 @@ impl UdpSocket {
         };
         let mut ports = UDP_PORTS.lock();
         let port = ports.get_mut(&local.port).ok_or(AxError::NotConnected)?;
-        port.receive_pending();
         let readable = !port.binding(self.id)?.received.is_empty();
         let writable =
             SOCKET_SET.with_socket::<udp::Socket, _, _>(port.handle, |socket| socket.can_send());
@@ -457,7 +464,6 @@ impl UdpSocket {
         self.block_on(try_once, || {
             let mut ports = UDP_PORTS.lock();
             let port = ports.get_mut(&local.port).ok_or(AxError::NotConnected)?;
-            port.receive_pending();
             port.binding_mut(self.id)?.receive(buf, peek)
         })
     }
