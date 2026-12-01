@@ -38,6 +38,8 @@ FS_IMG=/path/to/sdcard-rv.img MEM=1G SMP=1 make run-system arch=riscv64
 
 未设置 `FS_IMG` 时运行脚本使用仓库根目录 `sdcard-rv.img`。可选附加盘由 `AUX_IMG` 指定，缺省检查根目录 `disk.img`。专项 C 探针可独立编成静态 RV64 ELF，再放入测试镜像副本。现有 `compat/tools/run_probe_1g.sh` 会改写所指定镜像的 `/glibc/basic/brk`，只对专用副本使用。
 
+整机验收使用上面的 `run-system` 入口，并读取串口中的来宾结果。`make suite` 和 `make suite-all` 通过宿主机的用户态 QEMU 运行外部测例。固定测试盘保存在仓库外，`FS_IMG` 指向本次运行副本。`make clean` 会清理仓库根目录中的默认镜像。
+
 ## 候选证据
 
 根目录作为源码和构建入口。Cargo 中间产物、内核、测试镜像及原始日志按构建或运行批次保存。工作区的 `contest/validation/` 收纳各候选的证据索引和记录。每次构建登记完整提交 SHA、分支、命令、退出值和 `kernel-rv` SHA-256。实际运行后再补镜像 SHA-256、QEMU 参数、串口、宿主退出值、来宾输出和用例判定。
