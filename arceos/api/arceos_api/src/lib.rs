@@ -352,6 +352,10 @@ pub mod net {
 
         /// Binds the UDP socket to the given address and port.
         pub fn ax_udp_bind(socket: &AxUdpSocketHandle, addr: SocketAddr) -> AxResult;
+
+        pub fn ax_udp_reuse_addr(socket: &AxUdpSocketHandle) -> bool;
+
+        pub fn ax_udp_set_reuse_addr(socket: &AxUdpSocketHandle, enabled: bool) -> AxResult;
         /// Receives a single datagram message on the UDP socket.
         pub fn ax_udp_recv_from(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)>;
         /// Receives a single datagram message on the UDP socket, without

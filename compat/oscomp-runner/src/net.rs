@@ -1121,8 +1121,7 @@ pub fn sys_getpeername(fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> AxResu
 /// Only the options that change behaviour are implemented for real
 /// (`TCP_NODELAY`); the rest are accepted and remembered as advisory, because
 /// `axnet` sizes its buffers when the socket is created and has no keepalive or
-/// timeout machinery. Accepting them matters: a program that sets
-/// `SO_REUSEADDR` on every socket must not fail.
+/// timeout machinery. UDP `SO_REUSEADDR` controls overlapping IPv4 binds.
 pub fn sys_setsockopt(
     fd: usize,
     level: usize,
@@ -1133,8 +1132,15 @@ pub fn sys_setsockopt(
     let socket = Socket::from_fd(fd)?;
     match level {
         SOL_SOCKET => match optname {
-            SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE | SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVBUF
-            | SO_SNDBUF | SO_LINGER => Ok(0),
+            SO_REUSEADDR => {
+                let enabled = read_optval_int(optval_ptr, optlen)? != 0;
+                if let Socket::Udp(socket) = &*socket {
+                    api::ax_udp_set_reuse_addr(&socket.handle, enabled)?;
+                }
+                Ok(0)
+            }
+            SO_REUSEPORT | SO_KEEPALIVE | SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVBUF | SO_SNDBUF
+            | SO_LINGER => Ok(0),
             _ => Err(linux_err(LinuxError::ENOPROTOOPT)),
         },
         IPPROTO_TCP => match optname {
@@ -1181,7 +1187,11 @@ pub fn sys_getsockopt(
                     Socket::Udp(_) => 0,
                 },
                 SO_SNDBUF | SO_RCVBUF => SOCKET_BUFFER_CAPACITY as u32,
-                SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE => 0,
+                SO_REUSEADDR => match &*socket {
+                    Socket::Tcp(_) => 0,
+                    Socket::Udp(socket) => api::ax_udp_reuse_addr(&socket.handle) as u32,
+                },
+                SO_REUSEPORT | SO_KEEPALIVE => 0,
                 // `struct timeval` (16 bytes) / `struct linger` (8 bytes), both
                 // zero: "no timeout", "no lingering".
                 SO_RCVTIMEO | SO_SNDTIMEO => {

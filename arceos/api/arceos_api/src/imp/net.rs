@@ -134,6 +134,14 @@ pub fn ax_udp_is_nonblocking(socket: &AxUdpSocketHandle) -> bool {
     socket.0.is_nonblocking()
 }
 
+pub fn ax_udp_reuse_addr(socket: &AxUdpSocketHandle) -> bool {
+    socket.0.reuse_addr()
+}
+
+pub fn ax_udp_set_reuse_addr(socket: &AxUdpSocketHandle, enabled: bool) -> AxResult {
+    socket.0.set_reuse_addr(enabled)
+}
+
 pub fn ax_udp_bind(socket: &AxUdpSocketHandle, addr: SocketAddr) -> AxResult {
     socket.0.bind(addr)
 }
