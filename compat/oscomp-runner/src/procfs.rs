@@ -12,6 +12,7 @@
 //! | `/proc/self/comm` | the program name, one line |
 //! | `/proc/self/stat` | the 52 fields of `proc(5)`, mostly zeros |
 //! | `/proc/self/status` | the `key:<tab>value` lines programs usually grep |
+//! | `/proc/mounts`, `/proc/self/mounts` | live filesystem mount table |
 //! | `/proc/meminfo` | system-wide memory figures (from the allocator) |
 //! | `/proc/devices` | 阶段 8：字符/块/网络设备注册表（见 [`crate::drivers`]） |
 //! | `/proc/interrupts` | 阶段 8：中断源与触发次数（[`crate::drivers::irqstat`]） |
@@ -129,7 +130,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
     }
     // 阶段 8：设备表与中断表。两者都是系统级的（不属于任何进程），大小按
     // 伪文件惯例报 0 —— 真正的内容在 `read` 时才生成。
-    if path == "/proc/devices" || path == "/proc/interrupts" {
+    if matches!(path, "/proc/devices" | "/proc/interrupts" | "/proc/mounts") {
         return Some(ProcEntry {
             is_dir: false,
             size: 0,
@@ -163,7 +164,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         // 也是 0。这里返回 0 而不是真的去生成一份内容来数字节 —— 生成过程会
         // 去读 fd 表、信号掩码等（`FDSize`/`SigBlk`），在 `open` 的调用栈上
         // 持有 PCB 锁时调用很容易变成重入。真正的内容由 `read` 生成。
-        "cmdline" | "comm" | "stat" | "status" => Some(ProcEntry {
+        "cmdline" | "comm" | "mounts" | "stat" | "status" => Some(ProcEntry {
             is_dir: false,
             size: 0,
         }),
@@ -200,6 +201,7 @@ pub fn entries(
         names.push((guard.tgid.to_string(), true));
         // System-wide files live next to the PID entries.
         names.push((String::from("meminfo"), false));
+        names.push((String::from("mounts"), false));
         // 阶段 8：设备表（`/proc/devices`）与中断表（`/proc/interrupts`）。
         names.push((String::from("devices"), false));
         names.push((String::from("interrupts"), false));
@@ -237,6 +239,7 @@ pub fn entries(
         (String::from("comm"), false),
         // `exe` is a magic symlink; `readlink()` resolves it to the program path.
         (String::from("exe"), false),
+        (String::from("mounts"), false),
         (String::from("stat"), false),
         (String::from("status"), false),
     ])
@@ -247,6 +250,9 @@ pub fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Optio
     // System-wide file, not tied to a process (see `lookup()`).
     if path == "/proc/meminfo" {
         return Some(meminfo());
+    }
+    if path == "/proc/mounts" || matches!(split(guard, path), Some(("mounts", _))) {
+        return Some(crate::memfs::mount_table().into_bytes());
     }
     // 阶段 8：设备注册表与中断计数。两者都不需要 PCB，直接由各自的模块
     // 渲染成文本（`/proc/devices`、`/proc/interrupts`）。

@@ -134,7 +134,7 @@ pub struct Volume {
     fs: Mutex<fatfs::FileSystem<Storage>>,
     writable: bool,
     // Keep the claim until the filesystem and its buffered metadata have been dropped.
-    _claim: MountClaim,
+    claim: MountClaim,
 }
 
 impl Volume {
@@ -172,8 +172,12 @@ impl Volume {
         Ok(Self {
             fs: Mutex::new(fs),
             writable,
-            _claim: claim,
+            claim,
         })
+    }
+
+    pub fn source(&self) -> &'static str {
+        self.claim.0.path()
     }
 
     pub fn writable(&self) -> bool {

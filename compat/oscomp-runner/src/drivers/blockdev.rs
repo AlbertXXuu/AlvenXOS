@@ -11,6 +11,7 @@ const SECTOR_SIZE: usize = 512;
 
 /// An addressable region of a disk, in bytes.
 pub struct DiskRegion {
+    path: &'static str,
     disk: Arc<Mutex<AxDisk>>,
     start: u64,
     len: u64,
@@ -19,6 +20,10 @@ pub struct DiskRegion {
 }
 
 impl DiskRegion {
+    pub fn path(&self) -> &'static str {
+        self.path
+    }
+
     pub fn size_bytes(&self) -> u64 {
         self.len
     }
@@ -194,6 +199,7 @@ pub fn register_root(disk: Arc<Mutex<AxDisk>>) -> Arc<DiskRegion> {
         )
     };
     let root = Arc::new(DiskRegion {
+        path: NODES[0].path,
         disk: disk.clone(),
         start: 0,
         len,
@@ -206,6 +212,7 @@ pub fn register_root(disk: Arc<Mutex<AxDisk>>) -> Arc<DiskRegion> {
         for (index, range) in primary_partitions(&sector, len).into_iter().enumerate() {
             devices[index + 1] = range.map(|(start, len, fat_writable)| {
                 Arc::new(DiskRegion {
+                    path: NODES[index + 1].path,
                     disk: disk.clone(),
                     start,
                     len,

@@ -11,6 +11,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use axerrno::{AxError, AxResult, LinuxError};
 use alloc::vec::Vec;
+use core::fmt::Write;
 use axstd::sync::Mutex;
 use lazyinit::LazyInit;
 
@@ -134,6 +135,41 @@ pub fn unmount(target: &str) -> AxResult {
     }
     mounts.remove(target);
     Ok(())
+}
+
+fn append_mount_field(out: &mut String, field: &str) {
+    for ch in field.chars() {
+        match ch {
+            ' ' => out.push_str("\\040"),
+            '\t' => out.push_str("\\011"),
+            '\n' => out.push_str("\\012"),
+            '\\' => out.push_str("\\134"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn append_mount(out: &mut String, source: &str, target: &str, kind: &str, options: &str) {
+    append_mount_field(out, source);
+    out.push(' ');
+    append_mount_field(out, target);
+    writeln!(out, " {kind} {options} 0 0").unwrap();
+}
+
+/// Render the root backing filesystem and live VFS mounts in mtab format.
+pub fn mount_table() -> String {
+    let (source, kind, options) = crate::myfs::root_mount();
+    let mut out = String::new();
+    append_mount(&mut out, source, "/", kind, options);
+    for mount in MOUNTS.lock().values() {
+        let (source, kind, options) = match &mount.vfat {
+            Some(volume) => (volume.source(), "vfat", if volume.writable() { "rw" } else { "ro" }),
+            // Both memory mount names use the same in-RAM filesystem backend.
+            None => ("none", "ramfs", "rw"),
+        };
+        append_mount(&mut out, source, &mount.path, kind, options);
+    }
+    out
 }
 
 pub fn mount_covers_path(path: &str) -> bool {

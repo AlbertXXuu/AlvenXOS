@@ -98,6 +98,15 @@ impl ext4_view::Ext4Read for DiskReader {
     }
 }
 
+static EXT4_ROOT_DEVICE: Mutex<Option<&'static str>> = Mutex::new(None);
+
+pub fn root_mount() -> (&'static str, &'static str, &'static str) {
+    match *EXT4_ROOT_DEVICE.lock() {
+        Some(source) => (source, "ext4", "ro"),
+        None => ("none", "ramfs", "rw"),
+    }
+}
+
 struct CompatFs;
 
 #[crate_interface::impl_interface]
@@ -105,19 +114,24 @@ impl MyFileSystemIf for CompatFs {
     fn new_myfs(disk: AxDisk) -> Arc<dyn VfsOps> {
         println!("[myfs] mounting ext4 (read-only) via ext4_view...");
         let whole_disk = blockdev::register_root(Arc::new(Mutex::new(disk)));
-        let root = Ext4FileSystem::new(DiskReader::new(whole_disk));
+        let mount_ext4 = |region: Arc<DiskRegion>| {
+            let source = region.path();
+            Ext4FileSystem::new(DiskReader::new(region)).map(|fs| (source, fs))
+        };
+        let root = mount_ext4(whole_disk);
         let root = root.or_else(|error| {
             match blockdev::lookup("/dev/vda1").and_then(|node| node.device()) {
                 Some(partition) => {
                     println!("[myfs] trying EXT4 root on /dev/vda1");
-                    Ext4FileSystem::new(DiskReader::new(partition))
+                    mount_ext4(partition)
                 }
                 None => Err(error),
             }
         });
 
         match root {
-            Ok(fs) => {
+            Ok((source, fs)) => {
+                *EXT4_ROOT_DEVICE.lock() = Some(source);
                 println!("[myfs] ext4 mounted successfully");
                 Arc::new(fs)
             }
