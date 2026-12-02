@@ -183,11 +183,13 @@ pub fn trap_handler() -> ! {
         }
     }
 
+    let mut restart_wait = None;
     if !is_interrupt {
         let mut writeback_needed = false;
         match code {
             EXC_USER_ECALL => {
                 let mut cx = current_trap_cx();
+                let syscall_pc = cx.sepc;
                 cx.sepc += 4;
                 enable_supervisor_interrupt();
                 let sys_num = cx.x[17];
@@ -199,6 +201,11 @@ pub fn trap_handler() -> ! {
                     || sys_num == crate::syscall::SYS_RT_SIGRETURN;
 
                 let result = syscall_dispatch(sys_num, args);
+                if sys_num == crate::syscall::SYS_WAITPID
+                    && result == -(axerrno::LinuxError::EINTR.code() as isize)
+                {
+                    restart_wait = Some((syscall_pc, args[0]));
+                }
 
                 if is_sigreturn {
                     // For sigreturn, do_sigreturn_syscall() wrote the restored
@@ -346,7 +353,7 @@ pub fn trap_handler() -> ! {
     // Try to deliver any pending signals with user handlers
     {
         let mut cx = current_trap_cx();
-        if deliver_signal(&mut cx) {
+        if deliver_signal(&mut cx, restart_wait) {
             crate::task::write_current_trap_cx();
         }
     }

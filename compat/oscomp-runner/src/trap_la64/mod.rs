@@ -280,7 +280,7 @@ pub fn trap_handler() -> ! {
 
     {
         let mut cx = current_trap_cx();
-        if deliver_signal(&mut cx) {
+        if deliver_signal(&mut cx, None) {
             crate::task::write_current_trap_cx();
         }
     }

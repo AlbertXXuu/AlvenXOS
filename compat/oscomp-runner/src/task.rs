@@ -470,7 +470,8 @@ pub fn has_interrupting_signal() -> bool {
 /// signal handler.
 ///
 /// Returns `true` if a signal was delivered, `false` otherwise.
-pub fn deliver_signal(trap_cx: &mut TrapContext) -> bool {
+pub fn deliver_signal(trap_cx: &mut TrapContext, restart_wait: Option<(usize, usize)>) -> bool {
+    const SA_RESTART: u32 = 0x10000000;
     let pcb = current_pcb();
     let signum = {
         let pcb_guard = pcb.lock();
@@ -612,14 +613,18 @@ pub fn deliver_signal(trap_cx: &mut TrapContext) -> bool {
     let mut aspace = pcb_guard.aspace.lock();
     let sigframe_vaddr = VirtAddr::from_usize(sigframe_top);
 
-    // Write original trap context
-    let trap_cx_bytes = unsafe {
-        core::slice::from_raw_parts(
-            trap_cx as *const TrapContext as *const u8,
-            core::mem::size_of::<TrapContext>(),
-        )
-    };
-    if aspace.write(sigframe_vaddr, trap_cx_bytes).is_err() {
+    // Only the saved user frame restarts a wait interrupted by a handler
+    // with SA_RESTART. Preserve the current context if writing the frame fails.
+    let (resume_pc, resume_a0) = (trap_cx.sepc, trap_cx.x[10]);
+    let restart_wait = restart_wait.filter(|_| action.flags & SA_RESTART != 0);
+    if let Some((syscall_pc, original_a0)) = restart_wait {
+        trap_cx.sepc = syscall_pc;
+        trap_cx.x[10] = original_a0;
+    }
+    let saved = aspace.write(sigframe_vaddr, trap_cx_as_bytes(trap_cx));
+    trap_cx.sepc = resume_pc;
+    trap_cx.x[10] = resume_a0;
+    if saved.is_err() {
         axlog::warn!("Failed to write signal frame to user stack");
         return false;
     }
@@ -655,6 +660,10 @@ pub fn deliver_signal(trap_cx: &mut TrapContext) -> bool {
     trap_cx.x[11] = 0;           // a1 = siginfo (null for now)
     trap_cx.x[12] = 0;           // a2 = ucontext (null for now)
     trap_cx.sepc = action.handler; // pc = signal handler
+
+    if restart_wait.is_some() {
+        crate::trace_log!("wait4: restart after caught signal {}", signum);
+    }
 
     // Set ra to the restorer or sigreturn trampoline
     trap_cx.x[1] = if action.restorer != 0 {
