@@ -650,11 +650,10 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
     // 线程 fork 出来的孩子，父进程仍然是整个线程组）。资源仍然从调用者自己的
     // PCB 上读：同一线程组的 PCB 共享同一批 `Arc`。
     let parent_pid = current_tgid();
+    // wait4 takes the process table before inspecting child PCBs.
+    let child_pid = process::process_manager().lock().alloc_pid();
     let parent_pcb = current_pcb();
     let parent = parent_pcb.lock();
-
-    // Allocate a new PID
-    let child_pid = process::process_manager().lock().alloc_pid();
 
     // 阶段 8: a forked child stays in the parent's process group and session.
     let (parent_pgid, parent_sid) = {
@@ -876,9 +875,10 @@ fn sys_clone(
     }
 
     // Thread-like clone: share the address space, fd table and cwd.
+    // Reserve the PID before locking the PCB, as in fork.
+    let child_pid = process::process_manager().lock().alloc_pid();
     let parent_pcb = current_pcb();
     let parent = parent_pcb.lock();
-    let child_pid = process::process_manager().lock().alloc_pid();
 
     // 阶段 5：线程加入调用者的线程组；`CLONE_VM` 但没带 `CLONE_THREAD` 的进程
     // 虽然共享地址空间，仍然自己当 leader。
@@ -997,9 +997,9 @@ fn sys_clone(
         output_buf: parent.output_buf.clone(),
         model: parent.model.fork_copy(),
     }));
-    process::process_manager().lock().add(child_pcb);
     let parent_tgid = parent.tgid;
     drop(parent);
+    process::process_manager().lock().add(child_pcb);
     if is_thread {
         // 登记进线程组：`wait4()` 要等它退出才报告 leader 的退出状态，
         // `exit_group()` 也要能找到它。
