@@ -23,7 +23,7 @@ use lazyinit::LazyInit;
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{self, AnySocket};
-use smoltcp::time::Instant;
+use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
 
 use self::addr::IPV4_LOOPBACK;
@@ -72,6 +72,12 @@ static ETH0: LazyInit<InterfaceWrapper> = LazyInit::new();
 static NIC_READY: AtomicBool = AtomicBool::new(false);
 
 struct SocketSetWrapper<'a>(Mutex<SocketSet<'a>>);
+
+// A closed user descriptor no longer owns its stream, but TCP must continue
+// sending the accepted bytes and complete its FIN handshake.
+const MAX_CLOSING_TCP_SOCKETS: usize = 128;
+const TCP_CLOSE_LIMIT: Duration = Duration::from_secs(30);
+static CLOSING_TCP: Mutex<VecDeque<(SocketHandle, Instant)>> = Mutex::new(VecDeque::new());
 
 struct DeviceWrapper {
     inner: RefCell<AxNetDevice>, // use `RefCell` is enough since it's wrapped in `Mutex` in `InterfaceWrapper`.
@@ -140,6 +146,29 @@ impl<'a> SocketSetWrapper<'a> {
 
     pub fn poll_interfaces(&self) {
         ETH0.poll(&self.0);
+    }
+
+    fn release_tcp_stream(&self, handle: SocketHandle) {
+        use socket::tcp::State;
+        let mut sockets = self.0.lock();
+        let socket = sockets.get_mut::<socket::tcp::Socket>(handle);
+        socket.close();
+        let state = socket.state();
+        if matches!(
+            state,
+            State::Closed | State::Listen | State::SynSent | State::SynReceived
+        ) {
+            sockets.remove(handle);
+            return;
+        }
+
+        let mut closing = CLOSING_TCP.lock();
+        if closing.len() == MAX_CLOSING_TCP_SOCKETS {
+            if let Some((oldest, _)) = closing.pop_front() {
+                sockets.remove(oldest);
+            }
+        }
+        closing.push_back((handle, InterfaceWrapper::current_time() + TCP_CLOSE_LIMIT));
     }
 
     pub fn remove(&self, handle: SocketHandle) {
@@ -245,6 +274,16 @@ impl InterfaceWrapper {
         drop(udp_ports);
         iface.poll_egress(timestamp, dev.deref_mut(), &mut sockets);
         LISTEN_TABLE.maintain(&mut sockets);
+        CLOSING_TCP.lock().retain(|&(handle, expires)| {
+            if timestamp >= expires
+                || sockets.get::<socket::tcp::Socket>(handle).state() == socket::tcp::State::Closed
+            {
+                sockets.remove(handle);
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 

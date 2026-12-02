@@ -790,7 +790,7 @@ impl Drop for TcpSocket {
     fn drop(&mut self) {
         self.shutdown().ok();
         if let Some(handle) = self.handle.lock().take() {
-            SOCKET_SET.remove(handle);
+            SOCKET_SET.release_tcp_stream(handle);
         }
         if let Some(binding) = self.binding.lock().take() {
             BOUND_PORTS.lock().remove(&binding.port);
