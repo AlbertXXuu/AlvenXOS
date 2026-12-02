@@ -77,7 +77,13 @@ struct SocketSetWrapper<'a>(Mutex<SocketSet<'a>>);
 // sending the accepted bytes and complete its FIN handshake.
 const MAX_CLOSING_TCP_SOCKETS: usize = 128;
 const TCP_CLOSE_LIMIT: Duration = Duration::from_secs(30);
-static CLOSING_TCP: Mutex<VecDeque<(SocketHandle, Instant)>> = Mutex::new(VecDeque::new());
+struct ClosingTcpStream {
+    handle: SocketHandle,
+    expires: Instant,
+    bound_port: Option<u16>,
+}
+
+static CLOSING_TCP: Mutex<VecDeque<ClosingTcpStream>> = Mutex::new(VecDeque::new());
 
 struct DeviceWrapper {
     inner: RefCell<AxNetDevice>, // use `RefCell` is enough since it's wrapped in `Mutex` in `InterfaceWrapper`.
@@ -145,30 +151,43 @@ impl<'a> SocketSetWrapper<'a> {
     }
 
     pub fn poll_interfaces(&self) {
-        ETH0.poll(&self.0);
+        for port in ETH0.poll(&self.0) {
+            tcp::release_bound_port(port);
+        }
     }
 
-    fn release_tcp_stream(&self, handle: SocketHandle) {
+    fn release_tcp_stream(&self, handle: SocketHandle, bound_port: Option<u16>) {
         use socket::tcp::State;
-        let mut sockets = self.0.lock();
-        let socket = sockets.get_mut::<socket::tcp::Socket>(handle);
-        socket.close();
-        let state = socket.state();
-        if matches!(
-            state,
-            State::Closed | State::Listen | State::SynSent | State::SynReceived
-        ) {
-            sockets.remove(handle);
-            return;
-        }
-
-        let mut closing = CLOSING_TCP.lock();
-        if closing.len() == MAX_CLOSING_TCP_SOCKETS {
-            if let Some((oldest, _)) = closing.pop_front() {
-                sockets.remove(oldest);
+        let released_port = {
+            let mut sockets = self.0.lock();
+            let socket = sockets.get_mut::<socket::tcp::Socket>(handle);
+            socket.close();
+            if matches!(
+                socket.state(),
+                State::Closed | State::Listen | State::SynSent | State::SynReceived
+            ) {
+                sockets.remove(handle);
+                bound_port
+            } else {
+                let mut closing = CLOSING_TCP.lock();
+                let retired_port = if closing.len() == MAX_CLOSING_TCP_SOCKETS {
+                    let oldest = closing.pop_front().unwrap();
+                    sockets.remove(oldest.handle);
+                    oldest.bound_port
+                } else {
+                    None
+                };
+                closing.push_back(ClosingTcpStream {
+                    handle,
+                    expires: InterfaceWrapper::current_time() + TCP_CLOSE_LIMIT,
+                    bound_port,
+                });
+                retired_port
             }
+        };
+        if let Some(port) = released_port {
+            tcp::release_bound_port(port);
         }
-        closing.push_back((handle, InterfaceWrapper::current_time() + TCP_CLOSE_LIMIT));
     }
 
     pub fn remove(&self, handle: SocketHandle) {
@@ -246,7 +265,7 @@ impl InterfaceWrapper {
         iface.poll_ingress_single(Self::current_time(), dev.deref_mut(), &mut sockets);
     }
 
-    pub fn poll(&self, sockets: &Mutex<SocketSet>) {
+    pub fn poll(&self, sockets: &Mutex<SocketSet>) -> Vec<u16> {
         let mut dev = self.dev.lock();
         let mut iface = self.iface.lock();
         // Socket operations acquire the UDP registry before the socket set.
@@ -274,16 +293,20 @@ impl InterfaceWrapper {
         drop(udp_ports);
         iface.poll_egress(timestamp, dev.deref_mut(), &mut sockets);
         LISTEN_TABLE.maintain(&mut sockets);
-        CLOSING_TCP.lock().retain(|&(handle, expires)| {
-            if timestamp >= expires
-                || sockets.get::<socket::tcp::Socket>(handle).state() == socket::tcp::State::Closed
+        let mut retired_ports = Vec::new();
+        CLOSING_TCP.lock().retain(|closing| {
+            if timestamp >= closing.expires
+                || sockets.get::<socket::tcp::Socket>(closing.handle).state()
+                    == socket::tcp::State::Closed
             {
-                sockets.remove(handle);
+                sockets.remove(closing.handle);
+                retired_ports.extend(closing.bound_port);
                 false
             } else {
                 true
             }
         });
+        retired_ports
     }
 }
 

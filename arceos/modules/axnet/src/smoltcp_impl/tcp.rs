@@ -789,13 +789,17 @@ impl TcpSocket {
 impl Drop for TcpSocket {
     fn drop(&mut self) {
         self.shutdown().ok();
-        if let Some(handle) = self.handle.lock().take() {
-            SOCKET_SET.release_tcp_stream(handle);
-        }
-        if let Some(binding) = self.binding.lock().take() {
-            BOUND_PORTS.lock().remove(&binding.port);
+        let bound_port = self.binding.get_mut().take().map(|endpoint| endpoint.port);
+        if let Some(handle) = self.handle.get_mut().take() {
+            SOCKET_SET.release_tcp_stream(handle, bound_port);
+        } else if let Some(port) = bound_port {
+            release_bound_port(port);
         }
     }
+}
+
+pub(super) fn release_bound_port(port: u16) {
+    BOUND_PORTS.lock().remove(&port);
 }
 
 fn get_ephemeral_port(ports: &BTreeSet<u16>) -> AxResult<u16> {
