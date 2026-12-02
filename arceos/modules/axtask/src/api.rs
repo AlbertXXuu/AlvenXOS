@@ -63,8 +63,8 @@ cfg_if::cfg_if! {
         pub(crate) type AxTask = axsched::RRTask<TaskInner, MAX_TIME_SLICE>;
         pub(crate) type Scheduler = axsched::RRScheduler<TaskInner, MAX_TIME_SLICE>;
     } else if #[cfg(feature = "sched-cfs")] {
-        pub(crate) type AxTask = axsched::CFSTask<TaskInner>;
-        pub(crate) type Scheduler = axsched::CFScheduler<TaskInner>;
+        pub(crate) type AxTask = crate::cfs::CFSTask<TaskInner>;
+        pub(crate) type Scheduler = crate::cfs::CFScheduler<TaskInner>;
     } else {
         // If no scheduler features are set, use FIFO as the default.
         pub(crate) type AxTask = axsched::FifoTask<TaskInner>;

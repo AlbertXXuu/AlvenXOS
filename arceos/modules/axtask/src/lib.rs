@@ -47,6 +47,9 @@ cfg_if::cfg_if! {
         mod api;
         mod wait_queue;
 
+        #[cfg(feature = "sched-cfs")]
+        mod cfs;
+
         #[cfg(feature = "irq")]
         mod timers;
 
