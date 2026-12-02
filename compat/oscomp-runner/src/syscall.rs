@@ -72,6 +72,8 @@ pub const SYS_READV:      usize = 65;
 pub const SYS_WRITEV:     usize = 66;
 pub const SYS_PREAD64:    usize = 67;
 pub const SYS_PWRITE64:   usize = 68;
+pub const SYS_PREADV:     usize = 69;
+pub const SYS_PWRITEV:    usize = 70;
 pub const SYS_OPENAT:     usize = 56;
 pub const SYS_CLOSE:      usize = 57;
 pub const SYS_FSTAT:      usize = 80;
@@ -378,6 +380,8 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_WRITEV     => sys_writev(args[0], args[1], args[2]),
         SYS_PREAD64    => sys_pread64(args[0], args[1], args[2], args[3] as i64),
         SYS_PWRITE64   => sys_pwrite64(args[0], args[1], args[2], args[3] as i64),
+        SYS_PREADV     => sys_preadv(args[0], args[1], args[2], args[3] as i64),
+        SYS_PWRITEV    => sys_pwritev(args[0], args[1], args[2], args[3] as i64),
         SYS_OPENAT     => sys_openat(args[0], args[1], args[2], args[3]),
         SYS_CLOSE      => sys_close(args[0]),
         SYS_DUP        => sys_dup(args[0]),
@@ -2738,10 +2742,6 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
 }
 
 fn read_iovecs(iov_ptr: usize, iovcnt: usize) -> AxResult<Vec<(usize, usize)>> {
-    const IOV_MAX: usize = 1024;
-    if iovcnt > IOV_MAX {
-        return Err(AxError::InvalidInput);
-    }
     if iovcnt > crate::uaccess::IOV_MAX {
         return Err(AxError::InvalidInput);
     }
@@ -2758,6 +2758,158 @@ fn read_iovecs(iov_ptr: usize, iovcnt: usize) -> AxResult<Vec<(usize, usize)>> {
             (base, len)
         })
         .collect())
+}
+
+fn positioned_fd_entry(fd: usize) -> AxResult<process::FdEntry> {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let table = guard.fd_table.lock();
+    if table.get_socket(fd).is_some() {
+        return Err(linux_err(LinuxError::ESPIPE));
+    }
+    table.get(fd).cloned().ok_or(AxError::BadFileDescriptor)
+}
+
+/// Import the vectors once and cap the whole transfer, not each individual
+/// buffer. Native RV64 and LA64 pass the complete signed position in a3.
+fn positioned_iovecs(
+    iov_ptr: usize,
+    iovcnt: usize,
+    offset: i64,
+) -> AxResult<(Vec<(usize, usize)>, usize)> {
+    let mut iovecs = read_iovecs(iov_ptr, iovcnt)?;
+    let mut total = 0;
+    for (_, len) in &mut iovecs {
+        if *len > isize::MAX as usize {
+            return Err(AxError::InvalidInput);
+        }
+        *len = (*len).min(crate::uaccess::MAX_RW_COUNT - total);
+        total += *len;
+    }
+    offset
+        .checked_add(total as i64)
+        .ok_or(AxError::InvalidInput)?;
+    Ok((iovecs, total))
+}
+
+/// Copying through page boundaries preserves bytes already transferred if a
+/// later portion of a vector points to an inaccessible page.
+fn copy_positioned_iovecs(
+    iovecs: &[(usize, usize)],
+    limit: usize,
+    mut copy: impl FnMut(usize, core::ops::Range<usize>) -> AxResult<()>,
+) -> AxResult<usize> {
+    let mut done = 0;
+    for &(mut address, len) in iovecs {
+        let mut remaining = len.min(limit - done);
+        while remaining != 0 {
+            let count = remaining.min(PAGE_SIZE_4K - address % PAGE_SIZE_4K);
+            if let Err(error) = copy(address, done..done + count) {
+                return if done == 0 { Err(error) } else { Ok(done) };
+            }
+            address += count;
+            done += count;
+            remaining -= count;
+        }
+        if done == limit {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+fn sys_preadv(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64) -> AxResult<isize> {
+    if offset < 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let entry = positioned_fd_entry(fd)?;
+    match entry.kind {
+        FdKind::File | FdKind::Block(_) if entry.flags & O_WRONLY != 0 => {
+            return Err(AxError::BadFileDescriptor);
+        }
+        FdKind::File | FdKind::Block(_) => {}
+        FdKind::Dir => return Err(AxError::IsADirectory),
+        _ => return Err(linux_err(LinuxError::ESPIPE)),
+    }
+    let (iovecs, count) = positioned_iovecs(iov_ptr, iovcnt, offset)?;
+    if count == 0 {
+        return Ok(0);
+    }
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let data = match entry.kind {
+        FdKind::Block(node) => {
+            let mut data = Vec::new();
+            data.try_reserve_exact(count)
+                .map_err(|_| AxError::NoMemory)?;
+            data.resize(count, 0);
+            let n = node.read_at(offset as u64, &mut data)?;
+            data.truncate(n);
+            data
+        }
+        _ => match crate::procfs::content(&guard, &entry.path) {
+            Some(contents) => memfs::read_range(&contents, offset as u64, count).to_vec(),
+            None => entry
+                .file_system
+                .read_at(&entry.path, offset as u64, count)?,
+        },
+    };
+    let mut aspace = guard.aspace.lock();
+    let read = copy_positioned_iovecs(&iovecs, data.len(), |address, bytes| {
+        crate::uaccess::check_user_range(address, bytes.len())?;
+        prepare_user_buffer(
+            &mut aspace,
+            VirtAddr::from_usize(address),
+            bytes.len(),
+            MappingFlags::WRITE,
+        )?;
+        crate::uaccess::copy_to_user(&mut aspace, address, &data[bytes])
+    })?;
+    Ok(read as isize)
+}
+
+fn sys_pwritev(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64) -> AxResult<isize> {
+    if offset < 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let entry = positioned_fd_entry(fd)?;
+    match entry.kind {
+        FdKind::File | FdKind::Block(_) if entry.flags & (O_WRONLY | O_RDWR) == 0 => {
+            return Err(AxError::BadFileDescriptor);
+        }
+        FdKind::File => {}
+        FdKind::Block(_) => return Err(AxError::ReadOnlyFilesystem),
+        FdKind::Dir => return Err(AxError::BadFileDescriptor),
+        _ => return Err(linux_err(LinuxError::ESPIPE)),
+    }
+    entry.file_system.require_writable()?;
+    let (iovecs, count) = positioned_iovecs(iov_ptr, iovcnt, offset)?;
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(count)
+        .map_err(|_| AxError::NoMemory)?;
+    data.resize(count, 0);
+    let copied = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let mut aspace = guard.aspace.lock();
+        copy_positioned_iovecs(&iovecs, count, |address, bytes| {
+            crate::uaccess::check_user_range(address, bytes.len())?;
+            let start = VirtAddr::from_usize(address);
+            prepare_user_buffer(&mut aspace, start, bytes.len(), MappingFlags::READ)?;
+            aspace
+                .read(start, &mut data[bytes])
+                .map_err(|_| AxError::BadAddress)
+        })?
+    };
+    // Linux applies O_APPEND to pwritev, without changing the open cursor.
+    let position = (entry.flags & O_APPEND == 0).then_some(offset as u64);
+    let (written, _) = entry
+        .file_system
+        .write_at(&entry.path, position, &data[..copied])?;
+    Ok(written as isize)
 }
 
 fn scatter_iovecs(iovecs: &[(usize, usize)], data: &[u8]) -> AxResult<usize> {
