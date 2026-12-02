@@ -96,18 +96,26 @@ def ltp_cases(image, prefix, selection):
             source.startswith("testcases/kernel/syscalls/")
             and family in LTP_FAMILIES and numbered_source is not None
         )
+        needs = {key: value for key, value in test.items() if key.startswith("needs_")}
+        device = {
+            key: test[key]
+            for key in ("needs_device", "mount_device", "format_device", "all_filesystems")
+            if test.get(key) == "1"
+        }
+        case["requirements"] = needs | device
         if name in exclusions or re.match(r"cve[-_]", name, re.I):
             case.update(decision="not_run", reason="vulnerability regression")
+        elif ordinary and device:
+            case.update(decision="not_run", reason="requires a dedicated LTP test block device")
         elif name in LTP_BASELINE or (selection == "functional" and ordinary):
             default = int(metadata["defaults"]["timeout"])
             timeout = test.get("timeout", default)
             runtime = test.get("max_runtime", 0)
             timeout = int(timeout) if str(timeout).isdigit() else default
             runtime = int(runtime) if str(runtime).isdigit() else 0
-            needs = {key: value for key, value in test.items() if key.startswith("needs_")}
             case.update(
                 decision="run", timeout_seconds=max(60, timeout + runtime + 15),
-                requirements=needs, upstream_source=source,
+                upstream_source=source,
             )
         else:
             case.update(decision="not_run", reason="outside the selected ordinary syscall cases")

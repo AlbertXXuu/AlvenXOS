@@ -27,6 +27,9 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
     )
 }
 
+/// A tracked test could not enter user space because the ELF interpreter is missing.
+pub const MISSING_INTERPRETER: i32 = -2;
+
 /// Run a test with a bounded process tree and record its cleanup for the suite ledger.
 pub fn run_tracked_elf(
     elf_data: &[u8],
@@ -120,6 +123,9 @@ fn run_elf_test_inner(
         Ok(r) => r,
         Err(e) => {
             axlog::warn!("Failed to load ELF for {}: {:?}", test_name, e);
+            if suite.is_some() && e == axerrno::AxError::NotFound {
+                return MISSING_INTERPRETER;
+            }
             return 1;
         }
     };

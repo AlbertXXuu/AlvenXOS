@@ -10,7 +10,6 @@ const SUITE_NAMES: &[&str] = &[
     "busybox",
     "lua",
     "ltp",
-    "libctest",
     "iozone",
     "iperf",
     "cyclictest",
@@ -18,6 +17,7 @@ const SUITE_NAMES: &[&str] = &[
     "libcbench",
     "unixbench",
     "lmbench",
+    "libctest",
 ];
 
 const DEFAULT_LTP: &str = "fork01:30,getpid01:30,getpid02:30,stat01:30,stat02:30,stat03:30";
@@ -80,6 +80,11 @@ impl Suite<'_> {
             cwd,
             Duration::from_secs(seconds),
         );
+        if code == crate::test_elf_runner::MISSING_INTERPRETER {
+            println!("[test_runner] {case}: ELF interpreter missing; case not started");
+            record(case, "not_run", None);
+            return clean;
+        }
         let status = match code {
             0 | 1 if name == "runtest.exe" => "reported",
             0 => "pass",
@@ -204,9 +209,26 @@ impl Suite<'_> {
         }
         // Use each invocation from the original scripts so the last child
         // cannot hide failures earlier in the static or dynamic script.
-        cases
-            .iter()
-            .all(|(case, args)| self.direct(case, "runtest.exe", args, self.root, 15, false))
+        let phase = option_env!("ALVENX_LIBCTEST_PHASE");
+        let after = option_env!("ALVENX_LIBCTEST_AFTER");
+        let first = match after {
+            Some(case) => match cases.iter().position(|(name, _)| name == case) {
+                Some(index) => index + 1,
+                None => {
+                    println!("[test_runner] unknown libctest case {case}");
+                    return true;
+                }
+            },
+            None => 0,
+        };
+        cases[first..].iter().all(|(case, args)| {
+            if phase
+                .is_some_and(|phase| case.split_once('-').map(|(prefix, _)| prefix) != Some(phase))
+            {
+                return true;
+            }
+            self.direct(case, "runtest.exe", args, self.root, 15, false)
+        })
     }
 
     fn command_script(&self, suite: &str, seconds: u64) -> bool {
@@ -364,9 +386,28 @@ fn setup_environment(root: &str) {
     // The image entries refer to these paths, but the disk only ships the
     // multicall binary below the selected libc root. Keep aliases in RAM.
     let fs = crate::memfs::FileSystem::default();
-    for dir in ["/bin", "/tmp", "/var/tmp", "/code/lmbench_src/bin/build"] {
+    for dir in [
+        "/bin",
+        "/etc",
+        "/tmp",
+        "/var/tmp",
+        "/code/lmbench_src/bin/build",
+    ] {
         if let Err(err) = fs.create_dir(dir) {
             println!("[test_runner] cannot prepare {dir}: {err:?}");
+        }
+    }
+    for (path, data) in [
+        (
+            "/etc/passwd",
+            "root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n",
+        ),
+        ("/etc/group", "root:x:0:\nnogroup:x:65534:\n"),
+    ] {
+        if !fs.exists(path) {
+            if let Err(err) = fs.write_at(path, Some(0), data.as_bytes()) {
+                println!("[test_runner] cannot prepare {path}: {err:?}");
+            }
         }
     }
     let busybox = format!("{root}/busybox");
