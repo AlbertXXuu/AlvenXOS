@@ -249,7 +249,7 @@ impl Socket {
     /// `write(2)` on a socket is `send(2)` without flags.
     pub fn send(&self, buf: &[u8]) -> AxResult<usize> {
         match self {
-            Socket::Tcp(s) => s.send(buf),
+            Socket::Tcp(s) => s.send(buf, false),
             Socket::Udp(s) => s.send(buf),
         }
     }
@@ -272,14 +272,16 @@ fn linux_err(e: LinuxError) -> AxError {
 // TCP
 // ============================================================
 
+fn socket_interrupted() -> bool {
+    crate::task::pending_group_exit_code().is_some() || crate::task::has_interrupting_signal()
+}
+
 fn wait_for_socket<T>(nonblocking: bool, mut attempt: impl FnMut() -> AxResult<T>) -> AxResult<T> {
     loop {
         match attempt() {
             Err(AxError::WouldBlock) if !nonblocking => {
-                // The single network attempt has released its guards before we check signals.
-                if crate::task::pending_group_exit_code().is_some()
-                    || crate::task::has_interrupting_signal()
-                {
+                // The network attempt releases its guards before checking signals.
+                if socket_interrupted() {
                     return Err(linux_err(LinuxError::EINTR));
                 }
                 axtask::yield_now();
@@ -357,7 +359,7 @@ impl TcpSocket {
         if self.full_shut.load(Ordering::Acquire) {
             return Err(AxError::InvalidInput);
         }
-        api::ax_tcp_connect(&self.handle, addr)
+        api::ax_tcp_connect_interruptible(&self.handle, addr, &mut socket_interrupted)
             .map_err(AxError::from)
             .map_err(|error| {
                 if error == AxError::ResourceBusy {
@@ -368,18 +370,20 @@ impl TcpSocket {
             })
     }
 
-    fn send(&self, buf: &[u8]) -> AxResult<usize> {
-        if self.full_shut.load(Ordering::Acquire) {
-            return Err(AxError::BrokenPipe);
-        }
-        api::ax_tcp_send(&self.handle, buf).map_err(AxError::from)
+    fn send(&self, buf: &[u8], force_nonblocking: bool) -> AxResult<usize> {
+        wait_for_socket(force_nonblocking || self.is_nonblocking(), || {
+            if self.full_shut.load(Ordering::Acquire) {
+                return Err(AxError::BrokenPipe);
+            }
+            api::ax_tcp_try_send(&self.handle, buf).map_err(AxError::from)
+        })
     }
 
     fn recv(&self, buf: &mut [u8], force_nonblocking: bool) -> AxResult<usize> {
-        if buf.is_empty() || self.read_shut.load(Ordering::Acquire) {
-            return Ok(0);
-        }
         wait_for_socket(force_nonblocking || self.is_nonblocking(), || {
+            if buf.is_empty() || self.read_shut.load(Ordering::Acquire) {
+                return Ok(0);
+            }
             api::ax_tcp_try_recv(&self.handle, buf).map_err(AxError::from)
         })
     }
@@ -474,13 +478,23 @@ impl UdpSocket {
         Ok(())
     }
 
-    fn send_to(&self, buf: &[u8], addr: SocketAddr) -> AxResult<usize> {
-        self.autobind()?;
-        api::ax_udp_send_to(&self.handle, buf, addr).map_err(AxError::from)
+    fn send_datagram(
+        &self,
+        buf: &[u8],
+        peer: Option<SocketAddr>,
+        force_nonblocking: bool,
+    ) -> AxResult<usize> {
+        if peer.is_some() {
+            self.autobind()?;
+        }
+        wait_for_socket(force_nonblocking || self.is_nonblocking(), || match peer {
+            Some(addr) => api::ax_udp_try_send_to(&self.handle, buf, addr).map_err(AxError::from),
+            None => api::ax_udp_try_send(&self.handle, buf).map_err(AxError::from),
+        })
     }
 
     pub(crate) fn send(&self, buf: &[u8]) -> AxResult<usize> {
-        api::ax_udp_send(&self.handle, buf).map_err(AxError::from)
+        self.send_datagram(buf, None, false)
     }
 
     pub(crate) fn recv_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
@@ -861,23 +875,6 @@ pub fn sys_connect(fd: usize, addr_ptr: usize, addrlen: usize) -> AxResult<isize
 // send / recv families
 // ============================================================
 
-/// Run `f` with the socket temporarily non-blocking when `MSG_DONTWAIT` is set.
-///
-/// The flag has to affect this one call only, so the previous mode is restored
-/// afterwards, even when `f` fails.
-fn with_dontwait<T>(socket: &Socket, flags: usize, f: impl FnOnce() -> AxResult<T>) -> AxResult<T> {
-    if flags & MSG_DONTWAIT == 0 {
-        return f();
-    }
-    let was_blocking = !socket.is_nonblocking();
-    socket.set_nonblocking(true)?;
-    let result = f();
-    if was_blocking {
-        let _ = socket.set_nonblocking(false);
-    }
-    result
-}
-
 /// Common tail of `send(2)`, `sendto(2)` and `sendmsg(2)`.
 fn send_bytes(
     fd: usize,
@@ -892,26 +889,28 @@ fn send_bytes(
         return Err(linux_err(LinuxError::EOPNOTSUPP));
     }
     let socket = Socket::from_fd(fd)?;
-    with_dontwait(&socket, flags, || match &*socket {
+    let nonblocking = flags & MSG_DONTWAIT != 0;
+    let sent = match &*socket {
         Socket::Tcp(s) => {
             if addr_ptr != 0 {
                 // `sendto` on an established connection must not name a peer.
                 return Err(AxError::from(axerrno::AxErrorKind::AlreadyConnected));
             }
-            Ok(s.send(buf)? as isize)
+            s.send(buf, nonblocking)?
         }
         Socket::Udp(s) => {
-            if addr_ptr != 0 {
-                let addr = read_sockaddr(addr_ptr, addrlen)?;
-                Ok(s.send_to(buf, addr)? as isize)
-            } else if s.peer_addr().is_none() {
-                // `send` without a peer: Linux asks for a destination address.
-                Err(linux_err(LinuxError::EDESTADDRREQ))
+            let peer = if addr_ptr != 0 {
+                Some(read_sockaddr(addr_ptr, addrlen)?)
             } else {
-                Ok(s.send(buf)? as isize)
-            }
+                if s.peer_addr().is_none() {
+                    return Err(linux_err(LinuxError::EDESTADDRREQ));
+                }
+                None
+            };
+            s.send_datagram(buf, peer, nonblocking)?
         }
-    })
+    };
+    Ok(sent as isize)
 }
 
 /// Common front half of `recv(2)`, `recvfrom(2)` and `recvmsg(2)`.
@@ -961,8 +960,8 @@ pub fn sys_sendto(
 ) -> AxResult<isize> {
     let len = crate::uaccess::clamp_rw_count(len);
     if len == 0 {
-        // A zero-length send never looks at the buffer, so a `NULL` is fine.
-        return Ok(0);
+        // An empty UDP payload is a datagram and the buffer may be null.
+        return send_bytes(fd, &[], flags, addr_ptr, addrlen);
     }
     let buf = read_user(buf_ptr, len)?;
     send_bytes(fd, &buf, flags, addr_ptr, addrlen)
@@ -978,12 +977,10 @@ pub fn sys_recvfrom(
     addrlen_ptr: usize,
 ) -> AxResult<isize> {
     let len = crate::uaccess::clamp_rw_count(len);
-    if len == 0 {
-        // `recv(fd, buf, 0, ...)` is a successful no-op, not an error.
-        return Ok(0);
+    // Reject an unwritable buffer before blocking and consuming a datagram.
+    if len != 0 {
+        crate::uaccess::check_user_range(buf_ptr, len)?;
     }
-    // Reject an unwritable buffer *before* blocking and consuming a datagram.
-    crate::uaccess::check_user_range(buf_ptr, len)?;
 
     let (data, n, peer) = recv_message(fd, len, flags)?;
     if n > 0 {
@@ -1019,9 +1016,6 @@ pub fn sys_sendmsg(fd: usize, msg_ptr: usize, flags: usize) -> AxResult<isize> {
         }
         buf.extend_from_slice(&read_user(base, len)?);
     }
-    if buf.is_empty() {
-        return Ok(0);
-    }
     send_bytes(fd, &buf, flags, hdr.name, hdr.namelen)
 }
 
@@ -1030,12 +1024,11 @@ pub fn sys_recvmsg(fd: usize, msg_ptr: usize, flags: usize) -> AxResult<isize> {
     let hdr = read_msghdr(msg_ptr)?;
     let iovs = read_iovecs(hdr.iov, hdr.iovlen)?;
     let total: usize = iovs.iter().map(|(_, len)| *len).sum();
-    if total == 0 {
-        return Ok(0);
-    }
-    // Every destination has to be writable before a datagram is consumed.
+    // Every nonempty destination has to be writable before consuming a datagram.
     for (base, len) in &iovs {
-        crate::uaccess::check_user_range(*base, *len)?;
+        if *len != 0 {
+            crate::uaccess::check_user_range(*base, *len)?;
+        }
     }
 
     let (data, n, peer) = recv_message(fd, total, flags)?;

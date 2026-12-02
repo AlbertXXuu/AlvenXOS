@@ -302,6 +302,12 @@ pub mod net {
 
         /// Connects the TCP socket to the given address and port.
         pub fn ax_tcp_connect(handle: &AxTcpSocketHandle, addr: SocketAddr) -> AxResult;
+        /// Runs a TCP connect with interruption checks between blocking retries.
+        pub fn ax_tcp_connect_interruptible(
+            handle: &AxTcpSocketHandle,
+            addr: SocketAddr,
+            interrupted: &mut dyn FnMut() -> bool,
+        ) -> AxResult;
         /// Binds the TCP socket to the given address and port.
         pub fn ax_tcp_bind(socket: &AxTcpSocketHandle, addr: SocketAddr) -> AxResult;
         /// Starts listening on the bound address and port.
@@ -316,6 +322,8 @@ pub mod net {
 
         /// Transmits data in the given buffer on the TCP socket.
         pub fn ax_tcp_send(socket: &AxTcpSocketHandle, buf: &[u8]) -> AxResult<usize>;
+        /// Attempts one TCP send without waiting or changing the blocking mode.
+        pub fn ax_tcp_try_send(socket: &AxTcpSocketHandle, buf: &[u8]) -> AxResult<usize>;
         /// Receives data on the TCP socket, and stores it in the given buffer.
         /// On success, returns the number of bytes read.
         pub fn ax_tcp_recv(socket: &AxTcpSocketHandle, buf: &mut [u8]) -> AxResult<usize>;
@@ -370,6 +378,12 @@ pub mod net {
         /// Sends data on the UDP socket to the given address. On success,
         /// returns the number of bytes written.
         pub fn ax_udp_send_to(socket: &AxUdpSocketHandle, buf: &[u8], addr: SocketAddr) -> AxResult<usize>;
+        /// Attempts one addressed datagram send without changing the blocking mode.
+        pub fn ax_udp_try_send_to(
+            socket: &AxUdpSocketHandle,
+            buf: &[u8],
+            addr: SocketAddr,
+        ) -> AxResult<usize>;
 
         /// Connects this UDP socket to a remote address, allowing the `send` and
         /// `recv` to be used to send data and also applies filters to only receive
@@ -378,6 +392,8 @@ pub mod net {
         /// Sends data on the UDP socket to the remote address to which it is
         /// connected.
         pub fn ax_udp_send(socket: &AxUdpSocketHandle, buf: &[u8]) -> AxResult<usize>;
+        /// Attempts one connected datagram send without changing the blocking mode.
+        pub fn ax_udp_try_send(socket: &AxUdpSocketHandle, buf: &[u8]) -> AxResult<usize>;
         /// Receives a single datagram message on the UDP socket from the remote
         /// address to which it is connected. On success, returns the number of
         /// bytes read.

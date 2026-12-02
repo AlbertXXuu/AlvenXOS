@@ -50,6 +50,14 @@ pub fn ax_tcp_connect(socket: &AxTcpSocketHandle, addr: SocketAddr) -> AxResult 
     socket.0.connect(addr)
 }
 
+pub fn ax_tcp_connect_interruptible(
+    socket: &AxTcpSocketHandle,
+    addr: SocketAddr,
+    interrupted: &mut dyn FnMut() -> bool,
+) -> AxResult {
+    socket.0.connect_interruptible(addr, interrupted)
+}
+
 pub fn ax_tcp_bind(socket: &AxTcpSocketHandle, addr: SocketAddr) -> AxResult {
     socket.0.bind(addr)
 }
@@ -72,6 +80,10 @@ pub fn ax_tcp_try_accept(socket: &AxTcpSocketHandle) -> AxResult<(AxTcpSocketHan
 
 pub fn ax_tcp_send(socket: &AxTcpSocketHandle, buf: &[u8]) -> AxResult<usize> {
     socket.0.send(buf)
+}
+
+pub fn ax_tcp_try_send(socket: &AxTcpSocketHandle, buf: &[u8]) -> AxResult<usize> {
+    socket.0.try_send(buf)
 }
 
 pub fn ax_tcp_recv(socket: &AxTcpSocketHandle, buf: &mut [u8]) -> AxResult<usize> {
@@ -166,12 +178,24 @@ pub fn ax_udp_send_to(socket: &AxUdpSocketHandle, buf: &[u8], addr: SocketAddr) 
     socket.0.send_to(buf, addr)
 }
 
+pub fn ax_udp_try_send_to(
+    socket: &AxUdpSocketHandle,
+    buf: &[u8],
+    addr: SocketAddr,
+) -> AxResult<usize> {
+    socket.0.try_send_to(buf, addr)
+}
+
 pub fn ax_udp_connect(socket: &AxUdpSocketHandle, addr: SocketAddr) -> AxResult {
     socket.0.connect(addr)
 }
 
 pub fn ax_udp_send(socket: &AxUdpSocketHandle, buf: &[u8]) -> AxResult<usize> {
     socket.0.send(buf)
+}
+
+pub fn ax_udp_try_send(socket: &AxUdpSocketHandle, buf: &[u8]) -> AxResult<usize> {
+    socket.0.try_send(buf)
 }
 
 pub fn ax_udp_recv(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> AxResult<usize> {

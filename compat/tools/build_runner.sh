@@ -35,9 +35,11 @@ CARGO_BIN="$(find_cargo)" || {
 
 case "$ARCH" in
     riscv64)
+        BUS=mmio
         PLAT_CONFIG_FILE="$ROOT/platconfig/riscv64-qemu-virt.toml"
         ;;
     loongarch64)
+        BUS=pci
         PLAT_CONFIG_FILE="$ROOT/platconfig/loongarch64-qemu-virt.toml"
         ;;
     *)
@@ -56,7 +58,7 @@ PLAT_CONFIG="$PLAT_CONFIG_FILE"
 make -C "$ARCEOS_DIR" \
     A="$APP_DIR" \
     ARCH="$ARCH" \
-    BUS=mmio \
+    BUS="$BUS" \
     LOG="${LOG:-warn}" \
     OUT_CONFIG="$OUT_CONFIG" \
     PLAT_CONFIG="$PLAT_CONFIG" \

@@ -20,29 +20,37 @@ QEMU `virt` 通过 OpenSBI 进入内核，ArceOS 初始化内存、设备和调�
 
 | 路径 | 内容 |
 | --- | --- |
-| [Makefile](Makefile)、[平台配置](platconfig/)、[Rust 工具链](rust-toolchain.toml) | 根目录是源码和默认构建入口。平台配置固定 RV64 目标的内存、CPU 和设备布局。 |
-| [ArceOS](arceos/)、[EXT4 读取](compat/ext4_view/)、[VirtIO 支撑](compat/virtio-drivers/) | 仓库内的平台、调度、内存和驱动代码，以及 Cargo 使用的本地依赖。外部 Rust 依赖的版本记录在 `arceos/Cargo.lock` 与 `compat/oscomp-runner/Cargo.lock`。 |
+| [Makefile](Makefile)、[平台配置](platconfig/)、[Rust 工具链](rust-toolchain.toml) | 根目录是构建入口。平台配置定义 RV64 和 LoongArch64 的内存、CPU 和设备布局。 |
+| [ArceOS](arceos/)、[EXT4 读取](compat/ext4_view/)、[VirtIO 支撑](compat/virtio-drivers/)、[FAT 文件系统](compat/vendor/fatfs/) | 仓库内的平台、调度、内存和驱动代码，以及 Cargo 使用的本地依赖。外部 Rust 依赖的版本记录在 `arceos/Cargo.lock` 与 `compat/oscomp-runner/Cargo.lock`。 |
 | [runner](compat/oscomp-runner/)、[工具](compat/tools/)、[C 探针](compat/tools/probes/) | 用户态装载和测例入口、构建与 QEMU 包装、内存和进程专项探针。 |
 
-在 Linux 或 WSL 中准备 GNU Make、Python 3、仓库固定的 Rust `nightly-2025-05-20`、`riscv64gc-unknown-none-elf` 及对应组件，并准备 `axconfig-gen`、`cargo-binutils` 和 Cargo 依赖。在根目录执行：
+Linux 或 WSL 需要 GNU Make、Python 3、Rustup 和 Bash。根 Makefile 使用固定的 Rust `nightly-2025-05-20`，并关闭 Rustup 自动安装。第一次构建时，从仓库根目录联网准备工具链和锁定的依赖。
 
 ```bash
-make kernel-rv
+rustup toolchain install nightly-2025-05-20 --profile minimal
+rustup component add --toolchain nightly-2025-05-20 rust-src llvm-tools rustfmt clippy
+rustup target add --toolchain nightly-2025-05-20 riscv64gc-unknown-none-elf loongarch64-unknown-none-softfloat
+cargo +nightly-2025-05-20 install --locked --version 0.2.4 cargo-axplat
+cargo +nightly-2025-05-20 install --locked --version 0.2.1 axconfig-gen
+cargo +nightly-2025-05-20 install --locked --version 0.4.0 cargo-binutils
+cargo +nightly-2025-05-20 fetch --locked --manifest-path compat/oscomp-runner/Cargo.toml
+make all
 ```
 
-默认产物为仓库根目录 `kernel-rv`。依赖已缓存时可设置 `CARGO_NET_OFFLINE=true`。用已有的独立 EXT4 镜像复现整机入口时，另需 `qemu-system-riscv64`。
+`make` 和 `make all` 都在根目录生成 `kernel-rv` 和 `kernel-la`。单架构构建使用 `make kernel-rv` 或 `make kernel-la`。依赖缓存齐全后可以设置 `CARGO_NET_OFFLINE=true`。整机启动依赖相应架构的 QEMU 和测试盘。
 
 ```bash
 FS_IMG=/path/to/sdcard-rv.img MEM=1G SMP=1 make run-system arch=riscv64
+FS_IMG=/path/to/sdcard-la.img MEM=1G SMP=1 make run-system arch=loongarch64
 ```
 
-未设置 `FS_IMG` 时运行脚本使用仓库根目录 `sdcard-rv.img`。可选附加盘由 `AUX_IMG` 指定，缺省检查根目录 `disk.img`。专项 C 探针可独立编成静态 RV64 ELF，再放入测试镜像副本。现有 `compat/tools/run_probe_1g.sh` 会改写所指定镜像的 `/glibc/basic/brk`，只对专用副本使用。
+未设置 `FS_IMG` 时使用根目录对应架构的 `sdcard-rv.img` 或 `sdcard-la.img`。`AUX_IMG` 指定可选附加盘，缺省分别检查 `disk.img` 和 `disk-la-extra.img`。RV64 使用 VirtIO MMIO，LoongArch64 使用 VirtIO PCI。专项 C 探针可独立编成静态 RV64 ELF，再放入测试镜像副本。现有 `compat/tools/run_probe_1g.sh` 会改写所指定镜像的 `/glibc/basic/brk`，只对专用副本使用。
 
-整机验收使用上面的 `run-system` 入口，并读取串口中的来宾结果。`make suite` 和 `make suite-all` 通过宿主机的用户态 QEMU 运行外部测例。固定测试盘保存在仓库外，`FS_IMG` 指向本次运行副本。`make clean` 会清理仓库根目录中的默认镜像。
+整机验收使用上面的 `run-system` 入口，并读取串口中的来宾结果。`make suite` 和 `make suite-all` 通过宿主机的用户态 QEMU 运行外部测例。它们以及本地测例盘的构建需要另备根目录下的 `testsuits-for-oskernel/` 源码树。固定测试盘保存在仓库外，`FS_IMG` 指向本次运行副本。`make clean` 会清理仓库根目录中的默认镜像。
 
 ## 候选证据
 
-根目录作为源码和构建入口。Cargo 中间产物、内核、测试镜像及原始日志按构建或运行批次保存。工作区的 `contest/validation/` 收纳各候选的证据索引和记录。每次构建登记完整提交 SHA、分支、命令、退出值和 `kernel-rv` SHA-256。实际运行后再补镜像 SHA-256、QEMU 参数、串口、宿主退出值、来宾输出和用例判定。
+根目录作为源码和构建入口。Cargo 中间产物、内核、测试镜像及原始日志按构建或运行批次保存。工作区的 `contest/validation/` 收纳各候选的证据索引和记录。每次构建登记完整提交 SHA、分支、命令、退出值和各内核产物的 SHA-256。实际运行后再补镜像 SHA-256、QEMU 参数、串口、宿主退出值、来宾输出和用例判定。默认与扩展 RV64 的复跑口径见 [运行验收](docs/ACCEPTANCE.md)。
 
 ## 历史 syscall 测例说明
 

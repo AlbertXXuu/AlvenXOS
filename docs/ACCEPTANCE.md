@@ -8,13 +8,15 @@
 
 可写 VFAT 还需验证建文件、读回、卸载后重挂和冷启动仍能读取同一内容。整盘回执记录各组的来宾结果和真实退出，核对 cyclictest、netperf 的原脚本标记与进程清场。完整运行的验收以串口中所有接入组的结果和收尾状态为依据。
 
-当前团队候选及运行证据从[团队集成分支](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/tree/integration/team-20261130)的发布记录追溯。下节登记 11 月 29 日个人分支上的固定运行。
+[团队集成分支](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/tree/integration/team-20261130)保留早期集成发布记录。每次交付须用实际候选的完整源码 SHA、构建配置、内核和盘的 SHA-256 绑定串口及结果。LoongArch64 和线上正式评测各自登记构建或运行回执。
 
-### I/O 扩展组
+### 默认与扩展 RV64
 
-构建时设置 `ALVENX_TEST_IO=1 make kernel-rv`，再使用上述整机入口。扩展组从原镜像的 `/glibc/iozone_testcode.sh` 和 `/glibc/iperf_testcode.sh` 运行，保留原脚本与用例字节。iozone 按原命令失败时停止，读串口中的实际退出状态。iperf3 按原脚本的单项结果判定，并核对其守护进程也已回收。默认构建显式跳过这两个扩展组。
+在同一候选上分别构建，并为两次运行保留各自的 `kernel-rv` 和镜像副本。默认使用 `make kernel-rv`，会显式跳过 iozone 和 iperf3。扩展使用 `ALVENX_TEST_IO=1 make kernel-rv`，会运行原镜像的 `/glibc/iozone_testcode.sh` 和 `/glibc/iperf_testcode.sh`。其余组在两次运行中各自核对。逐条保留跳过原因，检查组内结果、组进程清场、整盘结束标记以及最终只剩 init。
 
-## 2026-11-29 · IPv4 UDP epoll
+iozone 按原脚本执行八条命令，任一命令失败即停止。第八条的向量模式若由随盘程序报告不支持，登记实际结束状态和未测量模式。iperf3 逐项判定基础、并行、反向三类 UDP/TCP 共六项，并核对守护进程回收。
+
+## 历史记录 · 2026-11-29 IPv4 UDP epoll
 
 在 WSL Ubuntu 的 QEMU 8.2.2 上运行 `make run-system arch=riscv64`。使用 RV64 `virt`、1 hart、1 GiB、OpenSBI、VirtIO 块盘和网卡。宿主从 `127.0.0.1` 经 QEMU 用户态网络向来宾 UDP 端口 39024 依次发送一个字节 `A`、`B`。独立 12 MiB EXT4 镜像在 runner 的 `/glibc/basic/pipe` 槽位放入 epoll 专项 ELF。
 
@@ -24,7 +26,7 @@
 | 读空后重新就绪 | 读完 `A`，再读返回 `EAGAIN`。收到 `B` 后先用 `ppoll` 确认可读，随后的零超时 `epoll_pwait` 再次返回 `EPOLLIN`。读空与补包之间没有调用 epoll。 | `ALVENX_EPOLL_PASS ET_DRAIN_REFILL` |
 | 单次触发与 MOD | 保留 `B`，组合使用 `EPOLLET` 和 `EPOLLONESHOT` 时只收到一次。再次 `EPOLL_CTL_MOD` 写入新的 64 位 `data` 后，恰好再次收到一次并读到新值。 | `ALVENX_EPOLL_PASS ONESHOT_MOD_REARM` |
 
-三项均通过。串口出现 `ALVENX_EPOLL_OK`，来宾退出 0，宿主退出 0。运行只覆盖 IPv4 UDP 的上述三项。TCP 专项、队伍集成候选的退出资源回收与 `wait4` 前管道 EOF、正式评测仍待验收。
+三项均通过。串口出现 `ALVENX_EPOLL_OK`，来宾退出 0，宿主退出 0。这份回执覆盖上述三项 IPv4 UDP 行为。TCP、退出与管道 EOF 按各候选的独立回执验收。
 
 | 固定输入或证据 | 标识 |
 | --- | --- |

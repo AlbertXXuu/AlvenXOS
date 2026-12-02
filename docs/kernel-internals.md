@@ -1,5 +1,7 @@
 # ArceOS / oscomp-runner 内核实现说明
 
+> 历史实现快照。当前构建入口见[项目 README](../README.md)，整机复跑口径见[运行验收](ACCEPTANCE.md)。下面的模块数据和现场结论对应生成时的源码和工作区。
+>
 > 本文由 `tools/gen_kernel_doc.py` 生成，生成时间 2026-11-25 23:29。
 > 代码基线：`32cff5e` — feat(oscomp-runner): 基于 arceos 的多进程运行时，清理无用代码（工作区有未提交改动）
 > 文中的模块清单、syscall 表、文件规模、构建目标均由脚本扫描仓库得到；

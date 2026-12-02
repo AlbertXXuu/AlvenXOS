@@ -322,11 +322,6 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         args[0], args[1], args[2], args[3], args[4], args[5]
     );
 
-    // Diagnostic: a corrupted fd table means some *other* object is being
-    // written into its heap block; report the syscall that runs right after the
-    // damage becomes visible.
-    crate::process::fd_table_watchdog(sys_num);
-
     let result = match sys_num {
         // Process management
         SYS_CLONE      => sys_clone(args[0], args[1], args[2], args[3], args[4]),
@@ -772,16 +767,11 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
         move || {
             // The child process starts here in kernel mode.
             // trap_return() will restore the trap context from the child's
-            // address space and sret to user mode, where fork() returns 0.
-            #[cfg(target_arch = "riscv64")]
+            // address space and return to user mode, where fork() returns 0.
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             crate::trap::trap_return();
-
-            // LoongArch: TODO - implement trap_return for LA64
-            #[cfg(not(target_arch = "riscv64"))]
-            {
-                axlog::error!("fork: trap_return not implemented for this arch");
-                axtask::exit(1);
-            }
+            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            axtask::exit(1);
         },
         alloc::format!("proc-{}", child_pid_for_closure),
         axconfig::TASK_STACK_SIZE,
@@ -2351,8 +2341,7 @@ fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event_ptr: usize) -> AxResult<isiz
                         return Err(AxError::InvalidInput);
                     }
                     FdKind::Epoll(_) => return Err(AxError::OperationNotSupported),
-                    FdKind::File | FdKind::Dir => return Err(linux_err(LinuxError::EPERM)),
-                    _ => EpollTarget::Other(Arc::clone(&entry.offset)),
+                    _ => EpollTarget::descriptor(entry)?,
                 },
             },
         };
@@ -2417,16 +2406,8 @@ fn sys_epoll_pwait(
     };
 
     loop {
-        let delivered = epoll.deliver_ready(maxevents, |fd, identity, requested| {
-            let guard = pcb.lock();
-            let table = guard.fd_table.lock();
-            let same_entry = |entry: &&process::FdEntry| {
-                Arc::as_ptr(&entry.offset) == identity.as_ptr()
-            };
-            let entry = table.get(fd).filter(same_entry).or_else(|| {
-                (0..process::MAX_FD).filter_map(|alias| table.get(alias)).find(same_entry)
-            })?;
-            Some(poll_entry(&guard, entry, requested as i16) as u16 as u32)
+        let delivered = epoll.deliver_ready(maxevents, |kind, requested| {
+            readiness_for_pcb(&pcb.lock(), kind, requested as i16) as u16 as u32
         }, |index, event| {
             let ptr = events_ptr + index * EPOLL_EVENT_SIZE;
             let mut raw = [0; EPOLL_EVENT_SIZE];
@@ -4095,6 +4076,9 @@ fn sys_renameat(
         return Err(linux_err(LinuxError::EBUSY));
     }
     old.file_system.require_overlay_mutation()?;
+    if old.name == new.name {
+        return Ok(0);
+    }
     if old.file_system.rename(&old, &new) { Ok(0) } else { Err(AxError::Io) }
 }
 
@@ -6619,8 +6603,12 @@ fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
 }
 
 fn poll_entry(pcb: &ProcessControlBlock, entry: &process::FdEntry, events: i16) -> i16 {
-    let mut ready = fd_readiness(&entry.kind, events);
-    if let FdKind::SignalFd(object) = &entry.kind {
+    readiness_for_pcb(pcb, &entry.kind, events)
+}
+
+fn readiness_for_pcb(pcb: &ProcessControlBlock, kind: &FdKind, events: i16) -> i16 {
+    let mut ready = fd_readiness(kind, events);
+    if let FdKind::SignalFd(object) = kind {
         let mask = object.mask.load(Ordering::Acquire);
         let pending = pcb.pending_signals.lock().bits();
         let realtime_pending = !pcb.model.rt_pending.lock().is_empty();

@@ -623,24 +623,22 @@ impl FileSystem {
     }
 
     pub fn remove_file(&self, path: &str) -> bool {
-        let mut g = self.overlay().lock();
-        if g.symlinks.remove(path).is_some() || g.links.remove(path).is_some() {
-            return true;
-        }
-        if g.files.remove(path).is_some() {
-            g.removed.remove(path);
-            return true;
-        }
-        if g.dirs.contains(path) {
+        let has_base = self.0.is_none()
+            && axstd::fs::metadata(path).is_ok_and(|meta| !meta.is_dir());
+        let mut overlay = self.overlay().lock();
+        if overlay.dirs.contains(path) {
             return false;
         }
-        drop(g);
-        if self.read_base(path).is_some() {
-            self.overlay().lock().removed.insert(path.to_string());
-            true
-        } else {
-            false
+        let removed_overlay = overlay.symlinks.remove(path).is_some()
+            || overlay.links.remove(path).is_some()
+            || overlay.files.remove(path).is_some();
+        let removed_base = has_base && overlay.removed.insert(path.to_string());
+        if removed_overlay || removed_base {
+            overlay.modes.remove(path);
+            overlay.owners.remove(path);
+            return true;
         }
+        false
     }
 
     pub fn remove_dir(&self, path: &str) -> bool {

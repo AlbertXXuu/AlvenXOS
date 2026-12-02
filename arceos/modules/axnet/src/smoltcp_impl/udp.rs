@@ -316,10 +316,19 @@ impl UdpSocket {
 
     /// Sends a datagram to a specified peer.
     pub fn send_to(&self, buf: &[u8], remote_addr: SocketAddr) -> AxResult<usize> {
+        self.send_to_impl(buf, remote_addr, false)
+    }
+
+    /// Attempts one addressed datagram send without changing blocking mode.
+    pub fn try_send_to(&self, buf: &[u8], remote_addr: SocketAddr) -> AxResult<usize> {
+        self.send_to_impl(buf, remote_addr, true)
+    }
+
+    fn send_to_impl(&self, buf: &[u8], remote_addr: SocketAddr, try_once: bool) -> AxResult<usize> {
         if remote_addr.port() == 0 || remote_addr.ip().is_unspecified() {
             return ax_err!(InvalidInput, "socket send_to() failed: invalid address");
         }
-        self.send_impl(buf, sockaddr_to_endpoint(remote_addr))
+        self.send_impl(buf, sockaddr_to_endpoint(remote_addr), try_once)
     }
 
     /// Receives one datagram and its source address.
@@ -370,7 +379,12 @@ impl UdpSocket {
 
     /// Sends a datagram to the connected peer.
     pub fn send(&self, buf: &[u8]) -> AxResult<usize> {
-        self.send_impl(buf, self.remote_endpoint()?)
+        self.send_impl(buf, self.remote_endpoint()?, false)
+    }
+
+    /// Attempts one connected datagram send without changing blocking mode.
+    pub fn try_send(&self, buf: &[u8]) -> AxResult<usize> {
+        self.send_impl(buf, self.remote_endpoint()?, true)
     }
 
     /// Receives a datagram from the connected peer.
@@ -437,7 +451,7 @@ impl UdpSocket {
         port.binding(self.id)?.peer.ok_or(AxError::NotConnected)
     }
 
-    fn send_impl(&self, buf: &[u8], peer: IpEndpoint) -> AxResult<usize> {
+    fn send_impl(&self, buf: &[u8], peer: IpEndpoint, try_once: bool) -> AxResult<usize> {
         let local = self.bound_address()?;
         if !same_family(local.addr, peer.addr) {
             return Err(AxError::InvalidInput);
@@ -446,7 +460,7 @@ impl UdpSocket {
             (!local.addr.is_unspecified()).then_some(local.addr),
             peer.addr,
         )?;
-        self.block_on(false, || {
+        self.block_on(try_once, || {
             let mut ports = UDP_PORTS.lock();
             let port = ports.get_mut(&local.port).ok_or(AxError::NotConnected)?;
             port.binding(self.id)?;

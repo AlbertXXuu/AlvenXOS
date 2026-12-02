@@ -157,6 +157,15 @@ impl TcpSocket {
 
     /// Connects to the given address and port, binding an ephemeral port first if needed.
     pub fn connect(&self, remote_addr: SocketAddr) -> AxResult {
+        self.connect_interruptible(remote_addr, &mut || false)
+    }
+
+    /// Connects, checking for interruption before each blocking retry.
+    pub fn connect_interruptible(
+        &self,
+        remote_addr: SocketAddr,
+        interrupted: &mut dyn FnMut() -> bool,
+    ) -> AxResult {
         let nonblocking = self.is_nonblocking();
         let target = if nonblocking { STATE_CONNECTING_NONBLOCK } else { STATE_CONNECTING };
 
@@ -205,7 +214,21 @@ impl TcpSocket {
                     return Err(self.take_latched_error(STATE_BLOCKING_CONNECT_FAILED)
                         .unwrap_or(AxError::BadState));
                 }
-                STATE_CONNECTING | STATE_BUSY => axtask::yield_now(),
+                STATE_CONNECTING | STATE_BUSY => {
+                    // Preserve an interrupted handshake for other descriptor
+                    // aliases. Its eventual error now belongs to SO_ERROR.
+                    if interrupted()
+                        && self.state.compare_exchange(
+                            STATE_CONNECTING,
+                            STATE_CONNECTING_NONBLOCK,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ).is_ok()
+                    {
+                        return Err(AxError::Interrupted);
+                    }
+                    axtask::yield_now();
+                }
                 _ => return Err(AxError::ConnectionRefused),
             }
         }
@@ -383,6 +406,15 @@ impl TcpSocket {
 
     /// Transmits data in the given buffer.
     pub fn send(&self, buf: &[u8]) -> AxResult<usize> {
+        self.send_impl(buf, false)
+    }
+
+    /// Attempts one send without changing the socket's blocking mode.
+    pub fn try_send(&self, buf: &[u8]) -> AxResult<usize> {
+        self.send_impl(buf, true)
+    }
+
+    fn send_impl(&self, buf: &[u8], try_once: bool) -> AxResult<usize> {
         if self.is_connecting() {
             SOCKET_SET.poll_interfaces();
             if matches!(
@@ -397,13 +429,15 @@ impl TcpSocket {
         }
 
         let handle = self.socket_handle()?;
-        self.block_on(false, || {
+        self.block_on(try_once, || {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
                 if self.write_shut.load(Ordering::Acquire) {
                     Err(AxError::BrokenPipe)
                 } else if !socket.is_active() || !socket.may_send() {
                     // closed by remote
                     ax_err!(ConnectionReset, "socket send() failed")
+                } else if buf.is_empty() {
+                    Ok(0)
                 } else if socket.can_send() {
                     // connected, and the tx buffer is not full
                     // TODO: use socket.send(|buf| {...})

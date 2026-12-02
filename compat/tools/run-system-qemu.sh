@@ -49,7 +49,7 @@ case "$ARCH" in
             -nographic
             -smp "$SMP"
             -drive "file=$fs_img,if=none,format=raw,id=x0"
-            -device virtio-blk-pci,drive=x0,bus=virtio-mmio-bus.0
+            -device virtio-blk-pci,drive=x0
             -no-reboot
             -device virtio-net-pci,netdev=net0
             -netdev user,id=net0,hostfwd=tcp::5555-:5555,hostfwd=udp::5555-:5555
@@ -58,7 +58,7 @@ case "$ARCH" in
         if [[ -f "$aux_img" ]]; then
             exec_cmd+=(
                 -drive "file=$aux_img,if=none,format=raw,id=x1"
-                -device virtio-blk-pci,drive=x1,bus=virtio-mmio-bus.1
+                -device virtio-blk-pci,drive=x1
             )
         fi
         ;;

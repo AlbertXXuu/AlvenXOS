@@ -4,6 +4,7 @@ export RUSTUP_OFFLINE := 1
 
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BUILD_RUNNER := $(ROOT)/compat/tools/build_runner.sh
+RUNNER_ELF = $(ROOT)/compat/oscomp-runner/oscomp-runner_$(arch)-qemu-virt.elf
 RUN_SUITE := $(ROOT)/compat/tools/run-suite.sh
 MAKE_DISK := $(ROOT)/compat/tools/make_suite_disk.sh
 RUN_SYSTEM := $(ROOT)/compat/tools/run-system-qemu.sh
@@ -46,16 +47,15 @@ build-kernel:
 		echo "supported arches: $(SUPPORTED_ARCHES)"; \
 		exit 1; \
 	fi
-	@rm -f "$(ROOT)"/compat/oscomp-runner/oscomp-runner_*.elf "$(ROOT)/$(output)"
+	@rm -f "$(RUNNER_ELF)" "$(ROOT)/$(output)"
 	@"$(BUILD_RUNNER)" "$(arch)" build
-	@src="$$(ls -t "$(ROOT)"/compat/oscomp-runner/oscomp-runner_*.elf 2>/dev/null | head -n 1)"; \
-	if [ -z "$$src" ]; then \
-		echo "unable to locate built ELF under compat/oscomp-runner/"; \
+	@if [ ! -s "$(RUNNER_ELF)" ]; then \
+		echo "unable to locate built ELF: $(RUNNER_ELF)" >&2; \
 		exit 1; \
-	fi; \
-	cp "$$src" "$(ROOT)/$(output)"; \
-	chmod +x "$(ROOT)/$(output)"; \
-	echo "generated $(output) from $$src"
+	fi
+	@cp "$(RUNNER_ELF)" "$(ROOT)/$(output)"
+	@chmod +x "$(ROOT)/$(output)"
+	@echo "generated $(output) from $(RUNNER_ELF)"
 
 build-suites-rv:
 	@$(MAKE) -C "$(ROOT)/testsuits-for-oskernel" build-rv

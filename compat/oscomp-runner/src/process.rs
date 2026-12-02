@@ -195,76 +195,6 @@ pub struct FdEntry {
     pub file_system: crate::memfs::FileSystem,
 }
 
-// ---------------------------------------------------------------------------
-// Diagnostic: fd-table watchdog.
-//
-// A process spends most of its life with only a handful of descriptors, so the
-// tail of its 1024-entry table must stay `None` forever. If a tail entry turns
-// into `Some(..)`, somebody overwrote the table's 72 KiB heap block, and we
-// want to know which syscall did it -- the crash it causes later (usually a
-// fault inside the allocator) is far away from the actual bug.
-// ---------------------------------------------------------------------------
-const WATCH_SLOTS: usize = 256;
-
-static WATCHED_TABLES: Mutex<[(usize, usize); WATCH_SLOTS]> = Mutex::new([(0, 0); WATCH_SLOTS]);
-static WATCH_CURSOR: AtomicUsize = AtomicUsize::new(0);
-
-fn watch_table(ptr: usize, len: usize) {
-    // Deliberately *not* wrapping around: the tables registered first are the
-    // long-lived ones (init, the shell, the test process), and those are the
-    // ones we want to keep an eye on.
-    let idx = WATCH_CURSOR.fetch_add(1, Ordering::Relaxed);
-    if idx >= WATCH_SLOTS {
-        return;
-    }
-    WATCHED_TABLES.lock()[idx] = (ptr, len);
-}
-
-/// Called at every syscall entry: verifies that the tail entries of every
-/// registered fd table are still `None`.
-///
-/// `Option<FdEntry>` is niche-optimised, so this only reads one word per slot
-/// and never dereferences a (possibly already corrupted) pointer.
-pub fn fd_table_watchdog(sys_num: usize) {
-    let mut tables = WATCHED_TABLES.lock();
-    for i in 0..WATCH_SLOTS {
-        let (ptr, len) = tables[i];
-        if ptr == 0 || len < 2 {
-            continue;
-        }
-        // Sample a few slots spread over the table: a corrupted block is
-        // usually overwritten in one go, but the damage may not reach the very
-        // last entry.
-        let probes = [
-            len - 1,
-            len - 2,
-            len * 3 / 4,
-            len / 2,
-            len / 4,
-            64,
-            32,
-            24,
-        ];
-        for &probe in probes.iter() {
-            if probe >= len {
-                continue;
-            }
-            let entry = unsafe { &*((ptr as *const Option<FdEntry>).add(probe)) };
-            if entry.is_some() {
-                axlog::error!(
-                    "fd table {:#x} (len {}) corrupted: slot {} is Some (before syscall {})",
-                    ptr,
-                    len,
-                    probe,
-                    sys_num
-                );
-                tables[i] = (0, 0);
-                break;
-            }
-        }
-    }
-}
-
 impl FdEntry {
     pub fn new(fd: usize, flags: u32, path: String, kind: FdKind) -> Self {
         Self {
@@ -614,17 +544,7 @@ impl FdTable {
         table[2] = Some(FdEntry::new(
             2, O_WRONLY, String::from("/dev/stderr"), FdKind::StdErr,
         ));
-        let fdtable = Self { table, sockets: BTreeMap::new(), limit: MAX_FD };
-        fdtable.register_watchdog();
-        fdtable
-    }
-
-    /// Diagnostic hook: remembers this table so the syscall entry watchdog can
-    /// notice if some other allocation starts writing into it.
-    pub fn register_watchdog(&self) {
-        if !self.table.is_empty() {
-            watch_table(self.table.as_ptr() as usize, self.table.len());
-        }
+        Self { table, sockets: BTreeMap::new(), limit: MAX_FD }
     }
 
     /// Keeps the zombie's recorded limit without retaining any open descriptors.
@@ -897,27 +817,16 @@ impl FdTable {
                 )
             })
             .collect();
-        let fdtable = Self {
+        Self {
             table: new_table,
             sockets: new_sockets,
             limit: self.limit,
-        };
-        fdtable.register_watchdog();
-        fdtable
+        }
     }
 }
 
 impl Drop for FdTable {
     fn drop(&mut self) {
-        if !self.table.is_empty() {
-            let ptr = self.table.as_ptr() as usize;
-            // Stop the watchdog from sampling the slots after this allocation is freed.
-            for watched in WATCHED_TABLES.lock().iter_mut() {
-                if watched.0 == ptr {
-                    *watched = (0, 0);
-                }
-            }
-        }
         for entry in self.table.iter().flatten() {
             entry.release_handle();
         }
