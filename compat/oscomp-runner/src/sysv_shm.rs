@@ -330,9 +330,17 @@ pub fn shmat(id: i32, addr: usize, flags: usize) -> AxResult<isize> {
             start: layout::user_mmap_base(),
             end: layout::user_mmap_top(),
         };
-        aspace
-            .find_free_area(limit.start, length, limit)
-            .ok_or(AxError::NoMemory)?
+        let mut search = limit.start;
+        loop {
+            let free = aspace
+                .find_free_area(search, length, limit)
+                .ok_or(AxError::NoMemory)?;
+            if !attachments.entries.contains_key(&free.as_usize()) {
+                break free;
+            }
+            // The original base still identifies the partially unmapped segment.
+            search = free + PAGE_SIZE_4K;
+        }
     } else {
         let aligned = if flags & SHM_RND != 0 {
             addr & !(PAGE_SIZE_4K - 1)

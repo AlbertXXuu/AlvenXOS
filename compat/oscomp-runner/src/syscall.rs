@@ -1851,6 +1851,7 @@ fn sys_brk(addr: usize) -> AxResult<isize> {
     let old_end = old_brk.align_up_4k();
     let new_end = new_brk.align_up_4k();
     {
+        let mut attachments = pcb_guard.shm_attachments.lock();
         let mut aspace = pcb_guard.aspace.lock();
         if new_end > old_end {
             if layout::overlaps_reserved_memory(old_end, new_end)
@@ -1865,8 +1866,14 @@ fn sys_brk(addr: usize) -> AxResult<isize> {
             {
                 return Ok(old_brk.as_usize() as isize);
             }
-        } else if new_end < old_end && aspace.unmap(new_end, old_end - new_end).is_err() {
-            return Ok(old_brk.as_usize() as isize);
+        } else if new_end < old_end {
+            if aspace.unmap(new_end, old_end - new_end).is_err() {
+                return Ok(old_brk.as_usize() as isize);
+            }
+            attachments.remove_range(
+                new_end.as_usize()..old_end.as_usize(),
+                pcb_guard.tgid as i32,
+            );
         }
     }
     pcb_guard.brk = new_brk;
