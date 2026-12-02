@@ -36,6 +36,7 @@ SHELL = re.compile(r"\[test_runner\]\s+(\S+): shell exit (-?\d+)\b")
 NETWORK = re.compile(r"====+ (iperf|cyclictest|netperf) (\S+) end: (success|fail) ====+")
 APPLET = re.compile(r"\btestcase (busybox|lua) (.+?) (success|fail)\s*$")
 LTP = re.compile(r"\b(TPASS|TFAIL|TCONF|TBROK|TWARN|TINFO)\s*:")
+LTP_WATCHDOG = "Test timeouted, sending SIGKILL!"
 IOZONE_COMMAND = re.compile(r"Command line used:\s+(\S.*)")
 IOZONE_UNAVAILABLE = "Selected test not available on the version."
 IOZONE_COMPLETE = "iozone test complete."
@@ -247,10 +248,13 @@ def collect_run(directory, libc, groups, run_id):
                         add_result(group, case, result, None, where, RAW_OUTCOME)
                     else:
                         applets.append((where, result))
-            elif active == f"ltp-{libc}" and (match := LTP.search(line)):
-                group["raw_markers"].append({
-                    **where, "case": inflight, "flag": match[1], "text": line,
-                })
+            elif active == f"ltp-{libc}":
+                match = LTP.search(line)
+                flag = "TIMEOUT" if LTP_WATCHDOG in line else match[1] if match else None
+                if flag:
+                    group["raw_markers"].append({
+                        **where, "case": inflight, "flag": flag, "text": line,
+                    })
             elif active == f"iozone-{libc}":
                 iozone_case, iozone_unsupported = read_iozone(
                     line, where, group, iozone_commands, iozone_case, iozone_unsupported,
@@ -307,7 +311,32 @@ def collect_run(directory, libc, groups, run_id):
     return run
 
 
-def finalize_case(case):
+def ltp_outcome(record, observations):
+    # The LTP harness can return zero even after subtests explicitly fail.
+    # Preserve that actual process exit independently of the semantic result.
+    if not observations or (record and record["status"] in ("timeout", "not_run")):
+        return record
+    run = record["run"] if record else observations[-1]["run"]
+    first = {}
+    for marker in observations:
+        if marker["run"] == run:
+            first.setdefault(marker["flag"], marker)
+    if detail := first.get("TIMEOUT"):
+        status = "timeout"
+    elif detail := first.get("TFAIL") or first.get("TBROK"):
+        status = "fail"
+    elif record and "TPASS" not in first and (detail := first.get("TCONF")):
+        status = "skip"
+    else:
+        return record
+    return {
+        "run": run, "line": detail["line"], "status": status,
+        "exit_code": record["exit_code"] if record else None,
+        "evidence": detail["text"],
+    }
+
+
+def finalize_case(case, ltp_markers=()):
     history = case["result_history"]
     record = None
     if history:
@@ -318,6 +347,7 @@ def finalize_case(case):
         terminal = [result for result in recent if result["status"] != "reported"]
         structured = [result for result in terminal if result["evidence"] != RAW_OUTCOME]
         record = (structured or terminal or recent)[-1]
+    record = ltp_outcome(record, ltp_markers)
     status = record["status"] if record else ("reported" if case["started"] else "not_run")
     case["status"] = status
     case["exit_code"] = record["exit_code"] if record else None
@@ -331,7 +361,14 @@ def finalize_group(name, group):
         if command is not None:
             finalize_case(command)
             group["command_cases"] = {"cmd-01": command}
-    counts = Counter(finalize_case(case) for case in group["cases"].values())
+    ltp_markers = {}
+    if name.startswith("ltp-"):
+        for marker in group["raw_markers"]:
+            ltp_markers.setdefault(marker["case"], []).append(marker)
+    counts = Counter(
+        finalize_case(case, ltp_markers.get(case_id, ()))
+        for case_id, case in group["cases"].items()
+    )
     starts = Counter(where["run"] for where in group["start"])
     ends = Counter(where["run"] for where in group["end"])
     group["started"] = bool(starts)
