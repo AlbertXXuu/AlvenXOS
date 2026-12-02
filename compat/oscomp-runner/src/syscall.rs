@@ -124,6 +124,7 @@ pub const SYS_UNLINKAT:   usize = 35;
 pub const SYS_MKDIRAT:    usize = 34;
 pub const SYS_LINKAT:     usize = 37;
 pub const SYS_RENAMEAT:   usize = 38;
+pub const SYS_RENAMEAT2:  usize = 276;
 pub const SYS_GETDENTS64: usize = 61;
 pub const SYS_DUP:        usize = 23;
 pub const SYS_DUP3:       usize = 24;
@@ -403,7 +404,8 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_MKDIRAT    => sys_mkdirat(args[0], args[1], args[2]),
         SYS_UNLINKAT   => sys_unlinkat(args[0], args[1], args[2]),
         SYS_LINKAT     => sys_linkat(args[0], args[1], args[2], args[3], args[4]),
-        SYS_RENAMEAT   => sys_renameat(args[0], args[1], args[2], args[3]),
+        SYS_RENAMEAT   => sys_renameat(args[0], args[1], args[2], args[3], 0),
+        SYS_RENAMEAT2  => sys_renameat(args[0], args[1], args[2], args[3], args[4] as u32),
         SYS_PIPE2      => sys_pipe2(args[0], args[1]),
         SYS_MOUNT      => sys_mount(args[0], args[1], args[2], args[3], args[4]),
         SYS_UMOUNT2    => sys_umount2(args[0], args[1]),
@@ -4125,7 +4127,13 @@ fn sys_renameat(
     oldpath_ptr: usize,
     newdirfd: usize,
     newpath_ptr: usize,
+    flags: u32,
 ) -> AxResult<isize> {
+    // The current VFS supports plain rename only. Linux returns EINVAL
+    // for invalid flags and flags unsupported by the filesystem.
+    if flags != 0 {
+        return Err(AxError::InvalidInput);
+    }
     let pcb = current_pcb();
     let (old, new) = {
         let guard = pcb.lock();
