@@ -10,11 +10,25 @@
 
 [团队集成分支](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/tree/integration/team-20261130)保留早期集成发布记录。每次交付须用实际候选的完整源码 SHA、构建配置、内核和盘的 SHA-256 绑定串口及结果。LoongArch64 和线上正式评测各自登记构建或运行回执。
 
-### 默认与扩展 RV64
+### RV64 glibc 与 musl
 
-在同一候选上分别构建，并为两次运行保留各自的 `kernel-rv` 和镜像副本。默认使用 `make kernel-rv`，会显式跳过 iozone 和 iperf3。扩展使用 `ALVENX_TEST_IO=1 make kernel-rv`，会运行原镜像的 `/glibc/iozone_testcode.sh` 和 `/glibc/iperf_testcode.sh`。其余组在两次运行中各自核对。逐条保留跳过原因，检查组内结果、组进程清场、整盘结束标记以及最终只剩 init。
+默认构建执行原盘 `/glibc` 的 12 个组。设置 `ALVENX_TEST_ABI=musl` 构建另一个内核，从原盘 `/musl` 启动。两种构建各自保存内核和独立镜像副本。排查单组时可用 `ALVENX_TEST_SUITES=basic,ltp` 选择组，变更开关后重新构建并登记新内核散列。原盘 `/musl/basic` 的 ELF 自身使用 glibc 加载器，结果按盘上目录登记。
 
-iozone 按原脚本执行八条命令，任一命令失败即停止。第八条的向量模式若由随盘程序报告不支持，登记实际结束状态和未测量模式。iperf3 逐项判定基础、并行、反向三类 UDP/TCP 共六项，并核对守护进程回收。
+用清单工具只读扫描原盘。LTP 按盘上的实际名称和测试元数据生成已审普通用例清单。省略 `ALVENX_LTP_CASES` 时，运行器只试原盘的六个基础用例。其余 LTP 文件仍出现在清单和报告中。
+
+~~~sh
+libc=glibc
+python3 compat/tools/rv64-suite-inventory.py "$original_ext4" --libc "$libc" \
+  --ltp-tsv "$evidence/ltp.tsv" >"$evidence/inventory.json"
+ltp_cases=$(awk '{print $1 ":" $2}' "$evidence/ltp.tsv" | paste -sd, -)
+CARGO_NET_OFFLINE=true ALVENX_TEST_ABI="$libc" ALVENX_LTP_CASES="$ltp_cases" make kernel-rv
+python3 compat/tools/rv64-suite-report.py --libc "$libc" \
+  --inventory "$evidence/inventory.json" "$evidence/run"
+~~~
+
+BusyBox、Lua、cyclictest、iperf3 和 netperf 使用原脚本及脚本自己的逐项标记。basic、libctest、iozone、UnixBench、libcbench 和 lmbench 从原盘入口读取命令，再在原工作目录运行各项，以保留每项退出和清理回执。长运行用例设有来宾时限。libctest 依据测试包装器的 `Pass!` 或 `FAIL`，libcbench 依据每项实际测量，均保留程序退出值供对照。iozone 第八条若由随盘程序提示向量模式不支持，单独登记。iperf3、netperf 和 cyclictest 同时核对服务或工作进程清场。UnixBench 随盘缺少 `sort.src`，三个 SHELL 结果需要核对实际排序输入。lmbench 原版的 `lat_proc … exec` 早于复制 `hello`，只看到估计值时证据不足。
+
+收集 `serial.log`、`host-status.txt`、包含完整源码 SHA 和实际运行盘路径的 `context.txt`、包含内核与实际运行盘散列的 `input.sha256`，以及运行后的散列。报告逐项记录通过、失败、跳过、超时和未运行，用 `reported` 标记只出现输出或包装器状态的条目。宿主退出和最终进程表独立登记。合并分段运行须使用同一源码、内核和镜像字节。
 
 ## 历史记录 · 2026-11-29 IPv4 UDP epoll
 

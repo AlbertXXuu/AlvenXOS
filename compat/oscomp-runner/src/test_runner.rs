@@ -1,278 +1,427 @@
-//! Real test runner - loads ELF binaries from ext4 VFS and executes them.
+//! Runs the RV64 competition image's glibc or musl suite entries.
 
-#![no_std]
-
-extern crate alloc;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
-use alloc::string::{String, ToString};
+use core::time::Duration;
 
 const SUITE_NAMES: &[&str] = &[
-    "busybox", "basic", "lua", "libctest",
-    "iozone", "unixbench", "iperf", "libcbench",
-    "lmbench", "cyclictest", "ltp", "netperf",
+    "basic",
+    "busybox",
+    "lua",
+    "ltp",
+    "libctest",
+    "iozone",
+    "iperf",
+    "cyclictest",
+    "netperf",
+    "libcbench",
+    "unixbench",
+    "lmbench",
 ];
 
-const BASIC_TESTS: &[&str] = &[
-    "brk", "chdir", "clone", "close", "dup2", "dup",
-    "execve", "exit", "fork", "fstat", "getcwd", "getdents",
-    "getpid", "getppid", "gettimeofday", "mkdir_", "mmap", "mount",
-    "munmap", "openat", "open", "pipe", "read", "sleep",
-    "times", "umount", "uname", "unlink", "wait", "waitpid",
-    "write", "yield",
-];
+const DEFAULT_LTP: &str = "fork01:30,getpid01:30,getpid02:30,stat01:30,stat02:30,stat03:30";
 
-fn run_elf_test_from_vfs(path: &str, test_name: &str) -> i32 {
-    run_elf_test_from_vfs_args(path, test_name, &[])
+struct Suite<'a> {
+    root: &'a str,
+    busybox: &'a [u8],
 }
 
-fn read_test_elf(path: &str) -> Option<Vec<u8>> {
-    axlog::warn!("Attempting to read ELF file: {}", path);
-    let elf_data = match axstd::fs::read(path) {
-        Ok(mut data) => {
-            // The suite-preparation script may replace an ELF with a host
-            // wrapper script and keep the original as `<name>.elfbin`.
-            if data.len() < 4 || &data[..4] != b"\x7fELF" {
-                let backup = alloc::format!("{}.elfbin", path);
-                if let Ok(orig) = axstd::fs::read(&backup) {
-                    data = orig;
+fn read_text(path: &str) -> Option<String> {
+    let bytes = axstd::fs::read(path).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn plan(case: &str) {
+    println!("[SUITE-PLAN] {case}");
+}
+
+fn record(case: &str, status: &str, exit: Option<i32>) {
+    match exit {
+        Some(code) => println!("[SUITE-CASE] {case} status={status} exit={code}"),
+        None => println!("[SUITE-CASE] {case} status={status} exit=-"),
+    }
+}
+
+fn command_id(index: usize) -> String {
+    format!("cmd-{:02}", index + 1)
+}
+
+impl Suite<'_> {
+    fn path(&self, name: &str) -> String {
+        format!("{}/{name}", self.root)
+    }
+
+    fn original(&self, name: &str) -> Option<String> {
+        let path = self.path(name);
+        let script = read_text(&path);
+        if script.is_none() {
+            println!("[test_runner] missing or unreadable original entry {path}");
+        }
+        script
+    }
+
+    fn run_case(
+        &self,
+        case: &str,
+        name: &str,
+        elf: &[u8],
+        args: &[&str],
+        cwd: &str,
+        seconds: u64,
+        ltp: bool,
+    ) -> bool {
+        println!("[SUITE-CASE-START] {case}");
+        let (code, clean) = crate::test_elf_runner::run_tracked_elf(
+            elf,
+            name,
+            case,
+            args,
+            cwd,
+            Duration::from_secs(seconds),
+        );
+        let status = match code {
+            0 | 1 if name == "runtest.exe" => "reported",
+            0 => "pass",
+            -1 => "timeout",
+            code if ltp && code & (1 | 2 | 4) == 0 && code & 32 != 0 => "skip",
+            _ => "fail",
+        };
+        record(case, status, Some(code));
+        clean
+    }
+
+    fn direct(
+        &self,
+        case: &str,
+        program: &str,
+        args: &[&str],
+        cwd: &str,
+        seconds: u64,
+        ltp: bool,
+    ) -> bool {
+        let path = self.path(program);
+        let Some(elf) = axstd::fs::read(&path)
+            .ok()
+            .filter(|data| data.starts_with(b"\x7fELF"))
+        else {
+            println!("[test_runner] missing or non-ELF test binary {path}");
+            record(case, "skip", None);
+            return true;
+        };
+        self.run_case(
+            case,
+            program.rsplit('/').next().unwrap_or(program),
+            &elf,
+            args,
+            cwd,
+            seconds,
+            ltp,
+        )
+    }
+
+    fn shell_case(&self, suite: &str, case: &str, command: &str, seconds: u64) -> bool {
+        let shell = format!("set -o pipefail;\n{command}");
+        println!("[SUITE-CASE-START] {case}");
+        let (code, clean) = crate::test_elf_runner::run_tracked_elf(
+            self.busybox,
+            "busybox",
+            case,
+            &["sh", "-c", &shell],
+            self.root,
+            Duration::from_secs(seconds),
+        );
+        let status = match code {
+            -1 => "timeout",
+            0 if matches!(suite, "iozone" | "unixbench" | "libcbench")
+                || (suite == "lmbench" && command.contains("lat_proc -P 1 exec")) =>
+            {
+                "reported"
+            }
+            0 => "pass",
+            _ => "fail",
+        };
+        record(case, status, Some(code));
+        clean
+    }
+
+    fn whole_script(&self, suite: &str, group: &str, seconds: u64) -> bool {
+        let script = self.path(&format!("{suite}_testcode.sh"));
+        if !axstd::fs::metadata(&script).is_ok_and(|meta| meta.is_file() && meta.len() != 0) {
+            println!("[test_runner] missing or empty suite script {script}");
+            return true;
+        }
+        // The raw script supplies the authoritative individual result lines.
+        let (code, clean) = crate::test_elf_runner::run_tracked_elf(
+            self.busybox,
+            "busybox",
+            group,
+            &["sh", &script],
+            self.root,
+            Duration::from_secs(seconds),
+        );
+        println!("[test_runner] {group}: shell exit {code}");
+        clean
+    }
+
+    fn basic(&self) -> bool {
+        let Some(script) = self.original("basic/run-all.sh") else {
+            return true;
+        };
+        let Some((tests, _)) = script
+            .split_once("tests=\"")
+            .and_then(|(_, tail)| tail.split_once('"'))
+        else {
+            println!("[test_runner] cannot read original basic test list");
+            return true;
+        };
+        let cases: Vec<_> = tests.split_whitespace().collect();
+        for case in &cases {
+            plan(case);
+        }
+        let cwd = self.path("basic");
+        cases
+            .iter()
+            .all(|case| self.direct(case, &format!("basic/{case}"), &[], &cwd, 30, false))
+    }
+
+    fn libctest(&self) -> bool {
+        let mut cases = Vec::new();
+        let static_script = self.original("run-static.sh");
+        let dynamic_script = self.original("run-dynamic.sh");
+        for (prefix, script) in [("static", &static_script), ("dynamic", &dynamic_script)] {
+            for line in script.iter().flat_map(|text| text.lines()) {
+                let Some(args) = line.trim().strip_prefix("./runtest.exe ") else {
+                    continue;
+                };
+                let args: Vec<_> = args.split_whitespace().collect();
+                if let Some(name) = args.last() {
+                    let case = format!("{prefix}-{name}");
+                    plan(&case);
+                    cases.push((case, args));
                 }
             }
-            axlog::warn!("Successfully read ELF file: {}, size: {} bytes", path, data.len());
-            data
-        },
-        Err(e) => {
-            axlog::error!("  [SKIP] cannot read {}: {:?}", path, e);
-            println!("  [SKIP] cannot read {}: {:?}", path, e);
-            return None;
         }
-    };
-
-    if elf_data.is_empty() {
-        axlog::error!("  [SKIP] empty file: {}", path);
-        println!("  [SKIP] empty file: {}", path);
-        return None;
+        // Use each invocation from the original scripts so the last child
+        // cannot hide failures earlier in the static or dynamic script.
+        cases
+            .iter()
+            .all(|(case, args)| self.direct(case, "runtest.exe", args, self.root, 15, false))
     }
 
-    Some(elf_data)
-}
-
-fn run_elf_test_from_vfs_args(path: &str, test_name: &str, args: &[&str]) -> i32 {
-    let Some(elf_data) = read_test_elf(path) else {
-        return 0;
-    };
-
-    axlog::warn!("Preparing to run test: {} ({})", test_name, path);
-    println!("  Running {} ({})...", test_name, path);
-    
-    let cwd = match path.rfind('/') {
-        Some(0) | None => "/",
-        Some(i) => &path[..i],
-    };
-    let exit_code = crate::test_elf_runner::run_elf_test(&elf_data, test_name, args, cwd);
-    
-    if exit_code == 0 {
-        axlog::warn!("  [PASS] {} exited with code {}", test_name, exit_code);
-        println!("  [PASS] {} exited with code {}", test_name, exit_code);
-    } else {
-        axlog::error!("  [FAIL] {} exited with code {}", test_name, exit_code);
-        println!("  [FAIL] {} exited with code {}", test_name, exit_code);
+    fn command_script(&self, suite: &str, seconds: u64) -> bool {
+        let Some(script) = self.original(&format!("{suite}_testcode.sh")) else {
+            return true;
+        };
+        let mut cases = Vec::new();
+        let mut index = 0;
+        for line in script.lines().map(str::trim) {
+            let case = match suite {
+                "iozone" if line.starts_with("./iozone ") => Some(command_id(index)),
+                "lmbench" if line.starts_with("./lmbench_all ") => Some(command_id(index)),
+                "unixbench" => line
+                    .split_once("print \"Unixbench ")
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .map(String::from),
+                "libcbench" if line == "./libc-bench" => Some(command_id(index)),
+                _ => None,
+            };
+            if case.is_some() {
+                index += 1;
+            } else if suite != "lmbench"
+                || !line.starts_with("./busybox mkdir ")
+                    && !line.starts_with("./busybox touch ")
+                    && line != "cp hello /tmp"
+            {
+                continue;
+            }
+            cases.push((case, line));
+        }
+        for (case, _) in &cases {
+            if let Some(case) = case {
+                plan(case);
+            }
+        }
+        for (case, line) in cases {
+            let clean = match case {
+                Some(case) => self.shell_case(suite, &case, line, seconds),
+                None => {
+                    let (code, clean) = crate::test_elf_runner::run_tracked_elf(
+                        self.busybox,
+                        "busybox",
+                        "setup",
+                        &["sh", "-c", line],
+                        self.root,
+                        Duration::from_secs(15),
+                    );
+                    println!("[test_runner] {suite} setup exit {code}: {line}");
+                    clean
+                }
+            };
+            if !clean {
+                return false;
+            }
+        }
+        true
     }
-    exit_code
-}
 
-fn run_basic_suite_real() {
-    println!("#### OS COMP TEST GROUP START basic-glibc ####");
-    for test_name in BASIC_TESTS {
-        let path = alloc::format!("/glibc/basic/{}", test_name);
-        axlog::warn!("Attempting to run test: {} at path: {}", test_name, path);
-        println!("Testing {} :", test_name);
-        
-        // [non-UTF-8 comment removed]
-        match axstd::fs::metadata(&path) {
-            Ok(metadata) => {
-                axlog::warn!("File {} exists. Size: {} bytes", path, metadata.len());
-                run_elf_test_from_vfs(&path, test_name);
-            },
-            Err(e) => {
-                axlog::error!("File {} does not exist or cannot be accessed: {:?}", path, e);
-                println!("  [ERROR] File {} does not exist or cannot be accessed", path);
+    fn ltp(&self) -> bool {
+        // The stock umbrella script also visits helper and security regression
+        // executables. Select reviewed conformance cases by actual basename.
+        let selected = option_env!("ALVENX_LTP_CASES").unwrap_or(DEFAULT_LTP);
+        let cases: Vec<_> = selected
+            .split(',')
+            .filter_map(|entry| {
+                let (name, seconds) = entry.split_once(':')?;
+                if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    return None;
+                }
+                let timeout = seconds.parse::<u64>().ok()?;
+                (timeout != 0).then_some((name, timeout))
+            })
+            .collect();
+        for (case, _) in &cases {
+            plan(case);
+        }
+        cases.iter().all(|(case, seconds)| {
+            self.direct(
+                case,
+                &format!("ltp/testcases/bin/{case}"),
+                &[],
+                self.root,
+                *seconds,
+                true,
+            )
+        })
+    }
+
+    fn run(&self, suite: &str, group: &str) -> bool {
+        match suite {
+            "basic" => self.basic(),
+            "libctest" => self.libctest(),
+            "ltp" => self.ltp(),
+            "iozone" => self.command_script(suite, 90),
+            "unixbench" => self.command_script(suite, 90),
+            "lmbench" => self.command_script(suite, 120),
+            "libcbench" => self.command_script(suite, 180),
+            "busybox" => {
+                if let Some(commands) = self.original("busybox_cmd.txt") {
+                    for (index, _) in commands
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .enumerate()
+                    {
+                        plan(&command_id(index));
+                    }
+                }
+                self.whole_script(suite, group, 90)
+            }
+            "lua" => {
+                if let Some(script) = self.original("lua_testcode.sh") {
+                    for case in script
+                        .lines()
+                        .filter_map(|line| line.trim().strip_prefix("./test.sh "))
+                    {
+                        plan(case.trim());
+                    }
+                }
+                self.whole_script(suite, group, 60)
+            }
+            suite => {
+                let (cases, seconds): (&[&str], _) = match suite {
+                    "cyclictest" => (
+                        &["NO_STRESS_P1", "NO_STRESS_P8", "STRESS_P1", "STRESS_P8"],
+                        90,
+                    ),
+                    "netperf" => (
+                        &["UDP_STREAM", "TCP_STREAM", "UDP_RR", "TCP_RR", "TCP_CRR"],
+                        90,
+                    ),
+                    "iperf" => (
+                        &[
+                            "BASIC_UDP",
+                            "BASIC_TCP",
+                            "PARALLEL_UDP",
+                            "PARALLEL_TCP",
+                            "REVERSE_UDP",
+                            "REVERSE_TCP",
+                        ],
+                        60,
+                    ),
+                    _ => return true,
+                };
+                for case in cases {
+                    plan(case);
+                }
+                self.whole_script(suite, group, seconds)
             }
         }
     }
-    println!("#### OS COMP TEST GROUP END basic-glibc ####");
 }
 
-fn run_single_binary_suite(suite_name: &str, binary_name: &str) {
-    println!("#### OS COMP TEST GROUP START {}-glibc ####", suite_name);
-    let path = alloc::format!("/glibc/{}/{}", suite_name, binary_name);
-    println!("Testing {} :", binary_name);
-    run_elf_test_from_vfs(&path, binary_name);
-    println!("#### OS COMP TEST GROUP END {}-glibc ####", suite_name);
-}
-
-fn run_busybox_suite_real() {
-    println!("#### OS COMP TEST GROUP START busybox-glibc ####");
-    run_elf_test_from_vfs_args("/glibc/busybox", "busybox", &["echo", "hello from busybox"]);
-    println!("#### OS COMP TEST GROUP END busybox-glibc ####");
-}
-
-fn run_lua_suite_real() {
-    run_single_binary_suite("lua", "lua");
-}
-
-fn run_libcbench_suite_real() {
-    run_single_binary_suite("libcbench", "libc-bench");
-}
-
-fn run_libctest_suite_real() {
-    println!("#### OS COMP TEST GROUP START libctest-glibc ####");
-    let sample_tests = &[
-        "src/functional/baseline",
-        "src/functional/string",
-        "src/functional/stdio",
-    ];
-    for test in sample_tests {
-        let path = alloc::format!("/glibc/libctest/{}", test);
-        println!("Testing {} :", test);
-        run_elf_test_from_vfs(&path, test);
-    }
-    println!("#### OS COMP TEST GROUP END libctest-glibc ####");
-}
-
-fn run_unixbench_suite_real() {
-    println!("#### OS COMP TEST GROUP START unixbench-glibc ####");
-    println!("[SKIP] unixbench (requires chdir and complex shell scripts)");
-    println!("#### OS COMP TEST GROUP END unixbench-glibc ####");
-}
-
-fn run_lmbench_suite_real() {
-    println!("#### OS COMP TEST GROUP START lmbench-glibc ####");
-    println!("[SKIP] lmbench (requires special setup)");
-    println!("#### OS COMP TEST GROUP END lmbench-glibc ####");
-}
-
-fn run_ltp_suite_real() {
-    println!("#### OS COMP TEST GROUP START ltp-glibc ####");
-    let ltp_tests = &["stat", "getpid", "fork01"];
-    for test in ltp_tests {
-        let path = alloc::format!("/glibc/ltp/testcases/bin/{}", test);
-        println!("Testing {} :", test);
-        run_elf_test_from_vfs(&path, test);
-    }
-    println!("#### OS COMP TEST GROUP END ltp-glibc ####");
-}
-
-fn run_suite_script(group: &str, script: &str, measure_file_io: bool) -> bool {
-    if !axstd::fs::metadata(script).is_ok_and(|meta| meta.is_file() && meta.len() != 0) {
-        println!("[SKIP] {}: missing or empty suite script {}", group, script);
-        return true;
-    }
-    let Some(busybox) = read_test_elf("/glibc/busybox") else {
-        println!("[SKIP] {}: cannot start BusyBox shell", group);
-        return true;
-    };
-
-    // The image script prints its own group boundaries and per-case results.
-    // Its final echo can exit successfully even when a workload has failed.
-    println!("[test_runner] {}: executing {}", group, script);
-    // The bare contest image has BusyBox but no /bin/sleep. Expose the applet
-    // to the scripts without editing their commands or scheduling delays.
-    let command = if measure_file_io {
-        // iozone reports measurements but its final echo hides child exit codes.
-        r#"set -e; . "$1""#
-    } else {
-        r#"sleep() { ./busybox sleep "$@"; }; . "$1""#
-    };
-    // Keep syscall and switch tracing from dominating disk benchmark timings.
-    let verbose = crate::trace::verbose();
-    if measure_file_io {
-        crate::trace::set_verbose(false);
-    }
-    // The watchdog covers the entire script, including all its measured cases
-    // and process setup. Keep the normal 30 s budget for iPerf and plain ELFs.
-    let seconds = match group {
-        "iozone-glibc" => 180,
-        "cyclictest-glibc" | "netperf-glibc" => 90,
-        _ => 30,
-    };
-    let timeout = core::time::Duration::from_secs(seconds);
-    let (status, clean) = crate::test_elf_runner::run_elf_suite_script(
-        &busybox,
-        group,
-        &["sh", "-c", command, "oscomp-suite", script],
-        "/glibc",
-        timeout,
-    );
-    if measure_file_io {
-        crate::trace::set_verbose(verbose);
-    }
-    println!("[test_runner] {}: shell exit {}", group, status);
-    if measure_file_io {
-        if status == 0 {
-            println!("  [PASS] {} script exited with code 0", group);
-        } else {
-            println!("  [FAIL] {} script exited with code {}", group, status);
+fn setup_environment(root: &str) {
+    // The image entries refer to these paths, but the disk only ships the
+    // multicall binary below the selected libc root. Keep aliases in RAM.
+    let fs = crate::memfs::FileSystem::default();
+    for dir in ["/bin", "/tmp", "/var/tmp", "/code/lmbench_src/bin/build"] {
+        if let Err(err) = fs.create_dir(dir) {
+            println!("[test_runner] cannot prepare {dir}: {err:?}");
         }
     }
-    if !clean {
-        println!(
-            "[test_runner] {}: session cleanup incomplete; stopping remaining groups",
-            group
-        );
+    let busybox = format!("{root}/busybox");
+    let _ = fs.create_symlink(&busybox, "/busybox");
+    for applet in [
+        "busybox", "sh", "sleep", "ls", "cp", "sort", "cat", "rm", "touch", "mkdir", "grep", "wc",
+        "awk", "basename",
+    ] {
+        let _ = fs.create_symlink(&busybox, &format!("/bin/{applet}"));
     }
-    clean
-}
-
-fn run_extended_io_suite(group: &str, script: &str, measure_file_io: bool) -> bool {
-    if option_env!("ALVENX_TEST_IO") == Some("1") {
-        return run_suite_script(group, script, measure_file_io);
-    }
-    println!("#### OS COMP TEST GROUP START {} ####", group);
-    println!(
-        "  [SKIP] {}: enable with ALVENX_TEST_IO=1 at build time",
-        group
+    let _ = fs.create_symlink(
+        &format!("{root}/lmbench_all"),
+        "/code/lmbench_src/bin/build/lmbench_all",
     );
-    println!("#### OS COMP TEST GROUP END {} ####", group);
-    true
 }
 
 pub fn run_all_tests() {
-    println!("[test_runner] running ALL suites with real ELF execution from VFS");
-
-    for suite_name in SUITE_NAMES {
-
-        match *suite_name {
-            "basic" => run_basic_suite_real(),
-            "busybox" => run_busybox_suite_real(),
-            "lua" => run_lua_suite_real(),
-            "libctest" => run_libctest_suite_real(),
-            "iozone" => {
-                if !run_extended_io_suite("iozone-glibc", "/glibc/iozone_testcode.sh", true) {
-                    return;
-                }
-            }
-            "unixbench" => run_unixbench_suite_real(),
-            "iperf" => {
-                if !run_extended_io_suite("iperf-glibc", "/glibc/iperf_testcode.sh", false) {
-                    return;
-                }
-            }
-            "libcbench" => run_libcbench_suite_real(),
-            "lmbench" => run_lmbench_suite_real(),
-            "cyclictest" => {
-                if !run_suite_script("cyclictest-glibc", "/glibc/cyclictest_testcode.sh", false) {
-                    return;
-                }
-            }
-            "ltp" => run_ltp_suite_real(),
-            "netperf" => {
-                if !run_suite_script("netperf-glibc", "/glibc/netperf_testcode.sh", false) {
-                    return;
-                }
-            }
-            _ => {}
+    let libc = option_env!("ALVENX_TEST_ABI").unwrap_or("glibc");
+    let root = match libc {
+        "glibc" => "/glibc",
+        "musl" => "/musl",
+        _ => {
+            println!("[test_runner] unsupported libc selection {libc}");
+            return;
         }
+    };
+    let Some(busybox) = axstd::fs::read(&format!("{root}/busybox"))
+        .ok()
+        .filter(|data| data.starts_with(b"\x7fELF"))
+    else {
+        println!("[test_runner] missing BusyBox for {libc}");
+        return;
+    };
+    setup_environment(root);
+    crate::trace::set_verbose(option_env!("ALVENX_TEST_TRACE") == Some("1"));
+    let selected = option_env!("ALVENX_TEST_SUITES");
+    let runner = Suite {
+        root,
+        busybox: &busybox,
+    };
+    println!("[test_runner] RV64 original disk suite ABI={libc} filter={selected:?}");
+    for suite in SUITE_NAMES {
+        if selected.is_some_and(|list| !list.split(',').any(|name| name == *suite)) {
+            continue;
+        }
+        let group = format!("{suite}-{libc}");
+        println!("#### OS COMP TEST GROUP START {group} ####");
+        let clean = runner.run(suite, &group);
+        if !clean {
+            println!(
+                "[test_runner] {group}: session cleanup incomplete; stopping remaining groups"
+            );
+            return;
+        }
+        println!("#### OS COMP TEST GROUP END {group} ####");
     }
-
     println!("[test_runner] all suites completed.");
 }

@@ -27,10 +27,11 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
     )
 }
 
-/// Run a suite script and report whether its process tree was completely reaped.
-pub fn run_elf_suite_script(
+/// Run a test with a bounded process tree and record its cleanup for the suite ledger.
+pub fn run_tracked_elf(
     elf_data: &[u8],
-    group: &str,
+    name: &str,
+    case: &str,
     extra_args: &[&str],
     cwd: &str,
     timeout: core::time::Duration,
@@ -38,10 +39,10 @@ pub fn run_elf_suite_script(
     let mut clean = true;
     let status = run_elf_test_inner(
         elf_data,
-        "busybox",
+        name,
         extra_args,
         cwd,
-        Some((group, &mut clean)),
+        Some((case, &mut clean)),
         timeout,
     );
     (status, clean)
@@ -91,16 +92,23 @@ fn run_elf_test_inner(
     for a in extra_args {
         argv.push(String::from(*a));
     }
+    let libc_root = if cwd == "/musl" || cwd.starts_with("/musl/") {
+        "/musl"
+    } else {
+        "/glibc"
+    };
+    let libraries = if libc_root == "/musl" {
+        "/musl/lib:/glibc/lib"
+    } else {
+        "/glibc/lib:/musl/lib"
+    };
     let envp: alloc::vec::Vec<String> = alloc::vec![
-        String::from("PATH=/bin:/usr/bin:/sbin:/usr/sbin"),
-        // 动态链接的测试程序（LTP / netperf …）的 `libc.so.6` 由用户态
-        // `ld.so` 自己加载：它只搜索 `DT_RUNPATH`、`/etc/ld.so.cache` 和默认
-        // 目录，而竞赛镜像把库放在 `/glibc/lib`（以及 musl 的 `/musl/lib`）。
-        // 没有这个变量时 ld.so 找不到 libc，程序会以退出码 127 结束。
-        String::from("LD_LIBRARY_PATH=/glibc/lib:/musl/lib"),
+        format!("PATH=/bin:/usr/bin:/sbin:/usr/sbin:{libc_root}:{libc_root}/ltp/testcases/bin"),
+        format!("LD_LIBRARY_PATH={libraries}"),
         String::from("HOME=/"),
         String::from("TERM=console"),
         String::from("USER=root"),
+        String::from("TMPDIR=/tmp"),
     ];
     let (entry_point, user_sp, heap_base) = match crate::syscall::setup_initial_elf(
         &mut aspace,
@@ -302,6 +310,7 @@ fn run_elf_test_inner(
             "[test_runner] {}: session={} initial_live_tasks={} sigkill_queued={} remaining_pcbs={}",
             name, pid, leftovers, signalled, remaining,
         );
+        println!("[SUITE-CLEANUP] {name} session={pid} remaining={remaining}");
     }
 
     exit_code

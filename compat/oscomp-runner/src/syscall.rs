@@ -1167,6 +1167,59 @@ fn find_executable(resolved: &memfs::ResolvedPath, envp: &[String]) -> Option<(S
     None
 }
 
+/// Resolve an executable, expanding script arguments as the interpreter expects.
+///
+/// Keep the original script spelling in argv, including when the executable
+/// path was resolved through a symlink. A plain text file is ENOEXEC so user
+/// space can choose whether to interpret it as a shell script.
+fn resolve_exec_image(
+    mut filename: String,
+    mut argv: Vec<String>,
+    envp: &[String],
+) -> AxResult<(String, Vec<u8>, Vec<String>)> {
+    const SHEBANG_MAX_BYTES: usize = 256;
+    const SHEBANG_MAX_DEPTH: usize = 4;
+
+    for _ in 0..=SHEBANG_MAX_DEPTH {
+        let resolved = resolve_at(AT_FDCWD as usize, &filename)?;
+        let (path, data) = find_executable(&resolved, envp).ok_or(AxError::NotFound)?;
+        if data.starts_with(b"\x7fELF") {
+            return Ok((path, data, argv));
+        }
+        let prefix = data[..data.len().min(SHEBANG_MAX_BYTES)]
+            .strip_prefix(b"#!")
+            .ok_or_else(|| linux_err(LinuxError::ENOEXEC))?;
+        let line_len = match prefix.iter().position(|&byte| byte == b'\n') {
+            Some(len) => len,
+            None if data.len() < SHEBANG_MAX_BYTES => prefix.len(),
+            None => return Err(linux_err(LinuxError::ENOEXEC)),
+        };
+        let line = core::str::from_utf8(&prefix[..line_len])
+            .map_err(|_| linux_err(LinuxError::ENOEXEC))?
+            .trim_matches([' ', '\t']);
+        if line.is_empty() || line.contains('\0') {
+            return Err(linux_err(LinuxError::ENOEXEC));
+        }
+
+        let (interpreter, argument) = line
+            .split_once([' ', '\t'])
+            .map_or((line, ""), |(path, arg)| {
+                (path, arg.trim_start_matches([' ', '\t']))
+            });
+        let interpreter = String::from(interpreter);
+        let mut interpreter_argv = Vec::with_capacity(argv.len() + 2);
+        interpreter_argv.push(interpreter.clone());
+        if !argument.is_empty() {
+            interpreter_argv.push(String::from(argument));
+        }
+        interpreter_argv.push(filename);
+        interpreter_argv.extend(argv.into_iter().skip(1));
+        filename = interpreter;
+        argv = interpreter_argv;
+    }
+    Err(linux_err(LinuxError::ELOOP))
+}
+
 /// Locate the ELF interpreter.  The competition disk keeps glibc/musl DSOs
 /// under `/glibc/lib` and `/musl/lib` instead of the literal `/lib` recorded
 /// in PT_INTERP, so search both layouts.
@@ -1180,6 +1233,10 @@ fn find_loader(interp: &str) -> Option<Vec<u8>> {
         if let Some(d) = memfs::read_all(&p) {
             return Some(d);
         }
+    }
+    // The RV64 musl tree ships its combined libc and loader as libc.so.
+    if interp == "/lib/ld-musl-riscv64-sf.so.1" {
+        return memfs::read_all("/musl/lib/libc.so");
     }
     None
 }
@@ -1259,8 +1316,7 @@ fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> AxResult<isi
             read_cstr_array(&guard, envp_ptr, 256)?,
         )
     };
-    let path = resolve_at(AT_FDCWD as usize, &path)?;
-    let (path, elf_data) = find_executable(&path, &envp).ok_or(AxError::NotFound)?;
+    let (path, elf_data, argv) = resolve_exec_image(path, argv, &envp)?;
     axlog::info!("execve: path={}, argc={}, envc={}", path, argv.len(), envp.len());
 
     let mut new_aspace = axmm::new_user_aspace(
