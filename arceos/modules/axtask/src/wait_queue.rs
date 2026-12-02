@@ -208,8 +208,10 @@ impl WaitQueue {
     /// If `resched` is true, the current task will be preempted when the
     /// preemption is enabled.
     pub fn notify_all(&self, resched: bool) {
-        while self.notify_one(resched) {
-            // loop until the wait queue is empty
+        // Finish the batch before a woken task can run and rejoin the queue.
+        let mut wq = self.queue.lock();
+        while let Some(task) = wq.pop_front() {
+            unblock_one_task(task, resched);
         }
     }
 
