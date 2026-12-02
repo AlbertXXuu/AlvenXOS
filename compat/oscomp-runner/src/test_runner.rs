@@ -188,11 +188,15 @@ fn run_suite_script(group: &str, script: &str, measure_file_io: bool) -> bool {
     if measure_file_io {
         crate::trace::set_verbose(false);
     }
+    // The original disk benchmark runs eight programs in one shell, seven
+    // with four worker processes. Keep the normal watchdog for other suites.
+    let timeout = core::time::Duration::from_secs(if measure_file_io { 180 } else { 30 });
     let (status, clean) = crate::test_elf_runner::run_elf_suite_script(
         &busybox,
         group,
         &["sh", "-c", command, "oscomp-suite", script],
         "/glibc",
+        timeout,
     );
     if measure_file_io {
         crate::trace::set_verbose(verbose);

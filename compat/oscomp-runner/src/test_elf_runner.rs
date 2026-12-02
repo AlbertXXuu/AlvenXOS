@@ -17,7 +17,14 @@ use alloc::format;
 ///
 /// Only available on RISC-V (requires trap module).
 pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: &str) -> i32 {
-    run_elf_test_inner(elf_data, test_name, extra_args, cwd, None)
+    run_elf_test_inner(
+        elf_data,
+        test_name,
+        extra_args,
+        cwd,
+        None,
+        core::time::Duration::from_secs(30),
+    )
 }
 
 /// Run a suite script and report whether its process tree was completely reaped.
@@ -26,6 +33,7 @@ pub fn run_elf_suite_script(
     group: &str,
     extra_args: &[&str],
     cwd: &str,
+    timeout: core::time::Duration,
 ) -> (i32, bool) {
     let mut clean = true;
     let status = run_elf_test_inner(
@@ -34,6 +42,7 @@ pub fn run_elf_suite_script(
         extra_args,
         cwd,
         Some((group, &mut clean)),
+        timeout,
     );
     (status, clean)
 }
@@ -45,6 +54,7 @@ fn run_elf_test_inner(
     extra_args: &[&str],
     cwd: &str,
     suite: Option<(&str, &mut bool)>,
+    timeout: core::time::Duration,
 ) -> i32 {
     use crate::process::{self, ProcessState, layout};
     use crate::trap::TrapContext;
@@ -226,7 +236,6 @@ fn run_elf_test_inner(
     //
     // The timeout is only a safety net for a hanging test (e.g. an endless
     // loop); it relies on the timer interrupt to wake this task up.
-    let timeout = core::time::Duration::from_secs(30);
     let started = axhal::time::monotonic_time();
     let wait_queue = pcb.lock().wait_queue.clone();
     let tick = core::time::Duration::from_nanos(crate::timer::TICK_INTERVAL_NANOS);
@@ -370,6 +379,7 @@ fn run_elf_test_inner(
     _extra_args: &[&str],
     _cwd: &str,
     _suite: Option<(&str, &mut bool)>,
+    _timeout: core::time::Duration,
 ) -> i32 {
     -1
 }
