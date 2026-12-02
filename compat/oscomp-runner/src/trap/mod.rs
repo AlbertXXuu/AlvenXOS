@@ -361,7 +361,6 @@ pub fn trap_handler() -> ! {
 #[unsafe(no_mangle)]
 pub fn trap_return() -> ! {
     disable_supervisor_interrupt();
-    set_user_trap_entry();
 
     let stack_top = axtask::current()
         .kernel_stack_top()
@@ -398,6 +397,10 @@ pub fn trap_return() -> ! {
         unsafe fn __restore();
     }
     let restore_va = __restore as usize - __alltraps as usize + TRAMPOLINE;
+    // The context helpers above can reschedule. Commit the vector only after
+    // releasing their guards, when no other task can replace it before sret.
+    disable_supervisor_interrupt();
+    set_user_trap_entry();
     unsafe {
         asm!(
             "fence.i",
