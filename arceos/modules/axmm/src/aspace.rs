@@ -15,8 +15,8 @@ use memory_set::{MemoryArea, MemorySet};
 
 use crate::backend::compressed::{self, CompressedPages};
 use crate::backend::{
-    Backend, LazyBacking, PageSource, SharedPages, alloc_frame, dealloc_frame, materialize_zero_page, pte_flags,
-    zero_frame,
+    Backend, LazyBacking, PageSource, SharedPages, alloc_frame, dealloc_frame,
+    materialize_zero_page, pte_flags, zero_frame,
 };
 use crate::cow;
 use crate::mapping_err_to_ax_err;
