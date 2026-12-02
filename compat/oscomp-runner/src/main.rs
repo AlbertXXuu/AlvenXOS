@@ -45,6 +45,7 @@ mod trap;
 
 // Multi-process support modules
 mod process;
+mod sysv_shm;
 mod elf_loader;
 mod syscall;
 // Filesystem, network and task support modules.

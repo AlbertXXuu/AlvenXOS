@@ -524,6 +524,7 @@ pub struct ProcessControlBlock {
     /// Used by [`encode_wait_status`] to report `WIFSIGNALED` to the parent.
     pub exit_signal: usize,
     pub aspace: Arc<Mutex<AddrSpace>>,
+    pub shm_attachments: Arc<Mutex<crate::sysv_shm::AttachmentSet>>,
     pub user_stack_base: VirtAddr,
     pub user_stack_size: usize,
     pub heap_base: VirtAddr,
@@ -1624,18 +1625,21 @@ pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_s
 /// (nothing can be waiting on those).
 /// Consume the exiting task's PCB reference while its kernel stack is active.
 pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signal: usize) {
-    let (pid, tgid, group, fd_table) = {
+    let (pid, tgid, group, fd_table, attachments) = {
         let mut guard = pcb.lock();
         let limit = guard.fd_table.lock().limit;
         let fd_table = core::mem::replace(
             &mut guard.fd_table,
             Arc::new(Mutex::new(FdTable::detached(limit))),
         );
-        (guard.pid, guard.tgid, guard.thread_group.clone(), fd_table)
+        let attachments = core::mem::take(&mut guard.shm_attachments);
+        (guard.pid, guard.tgid, guard.thread_group.clone(), fd_table, attachments)
     };
     // Release this task's ownership before reporting exit. CLONE_FILES peers
     // retain the table until the last owning task releases its reference.
     drop(fd_table);
+    attachments.lock().record_owner(tgid as i32);
+    drop(attachments);
 
     // Step 1: leave the thread group *before* publishing the exit status.
     let (was_member, remaining, group_tgid) = {
@@ -2002,6 +2006,7 @@ pub fn create_init_process(
         exit_code: 0,
         exit_signal: 0,
         aspace: Arc::new(Mutex::new(aspace)),
+        shm_attachments: Arc::default(),
         user_stack_base: VirtAddr::from_usize(
             layout::user_stack_top().as_usize() - layout::USER_STACK_SIZE
         ),

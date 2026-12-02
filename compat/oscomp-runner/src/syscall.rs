@@ -192,6 +192,12 @@ pub const SYS_SETITIMER: usize = 103;
 pub const SYS_GETRUSAGE: usize = 165;
 pub const SYS_SYSINFO: usize = 179;
 
+// System V shared memory
+pub const SYS_SHMGET: usize = 194;
+pub const SYS_SHMCTL: usize = 195;
+pub const SYS_SHMAT:  usize = 196;
+pub const SYS_SHMDT:  usize = 197;
+
 // Network
 pub const SYS_SOCKET:     usize = 198;
 pub const SYS_BIND:        usize = 200;
@@ -357,6 +363,10 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
 
         // Memory
         SYS_BRK        => sys_brk(args[0]),
+        SYS_SHMGET     => crate::sysv_shm::shmget(args[0] as i32, args[1], args[2]),
+        SYS_SHMCTL     => crate::sysv_shm::shmctl(args[0] as i32, args[1], args[2]),
+        SYS_SHMAT      => crate::sysv_shm::shmat(args[0] as i32, args[1], args[2]),
+        SYS_SHMDT      => crate::sysv_shm::shmdt(args[0]),
         SYS_MMAP       => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),
         SYS_MUNMAP     => sys_munmap(args[0], args[1]),
         SYS_MPROTECT   => sys_mprotect(args[0], args[1], args[2]),
@@ -655,7 +665,8 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
     )?;
     crate::trap::map_trampoline_to_user(&mut child_aspace);
     let trap_ctx_vaddr = layout::trap_context_base();
-    {
+    let child_attachments = {
+        let attachments = parent.shm_attachments.lock();
         let mut parent_aspace = parent.aspace.lock();
         crate::trace_log!(
             "fork: pid={} brk={:#x} mmap_top={:#x}",
@@ -677,7 +688,8 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
             layout::sigtrampoline().as_usize(),
             layout::trap_context_base().as_usize() + 4096,
         )?;
-    }
+        attachments.fork(child_pid as i32)
+    };
 
     let mut trap_ctx_bytes = [0u8; core::mem::size_of::<TrapContext>()];
     let cur = crate::task::current_trap_cx_cached();
@@ -710,6 +722,7 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
         exit_code: 0,
         exit_signal: 0,
         aspace: Arc::new(axstd::sync::Mutex::new(child_aspace)),
+        shm_attachments: Arc::new(axstd::sync::Mutex::new(child_attachments)),
         user_stack_base: parent.user_stack_base,
         user_stack_size: parent.user_stack_size,
         heap_base: parent.heap_base,
@@ -934,6 +947,7 @@ fn sys_clone(
         exit_code: 0,
         exit_signal: 0,
         aspace: shared_aspace,
+        shm_attachments: parent.shm_attachments.clone(),
         user_stack_base: parent.user_stack_base,
         user_stack_size: parent.user_stack_size,
         heap_base: parent.heap_base,
@@ -1342,8 +1356,12 @@ fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> AxResult<isi
         // exec 后的 SIGTRAP"的基础）。
         let kept = guard.model.exec_keep();
         guard.model = kept;
-        guard.aspace.lock().clear();
-        *guard.aspace.lock() = new_aspace;
+        // The new image leaves any address space shared by CLONE_VM peers.
+        // Only the old address space's last live owner drops its attachments.
+        let old_attachments = core::mem::take(&mut guard.shm_attachments);
+        old_attachments.lock().record_owner(guard.tgid as i32);
+        guard.aspace = Arc::new(axstd::sync::Mutex::new(new_aspace));
+        drop(old_attachments);
         guard.page_table_root = Arc::new(axstd::sync::Mutex::new(page_table_root));
         guard.heap_base = main_img.heap_base;
         guard.brk = main_img.heap_base;
@@ -1802,7 +1820,7 @@ fn mapping_length(length: usize) -> AxResult<usize> {
         .ok_or(AxError::NoMemory)
 }
 
-fn user_mapping_range(addr: usize, size: usize) -> AxResult<VirtAddrRange> {
+pub(crate) fn user_mapping_range(addr: usize, size: usize) -> AxResult<VirtAddrRange> {
     let start = VirtAddr::from_usize(addr);
     if !start.is_aligned_4k() || start < layout::user_space_base() {
         return Err(AxError::InvalidInput);
@@ -1913,6 +1931,7 @@ fn sys_mmap(
         Some(entry.file_system.read_all(&entry.path).ok_or(AxError::NotFound)?)
     };
 
+    let mut attachments = pcb_guard.shm_attachments.lock();
     let mut aspace = pcb_guard.aspace.lock();
     let start = if let Some(range) = fixed_range {
         if no_replace {
@@ -1921,6 +1940,10 @@ fn sys_mmap(
             }
         } else {
             aspace.unmap(range.start, aligned_length)?;
+            attachments.remove_range(
+                range.start.as_usize()..range.end.as_usize(),
+                pcb_guard.tgid as i32,
+            );
         }
         range.start
     } else {
@@ -1976,6 +1999,7 @@ fn sys_mmap(
         }
     }
     drop(aspace);
+    drop(attachments);
     if map_end > pcb_guard.mmap_top {
         pcb_guard.mmap_top = map_end;
     }
@@ -1999,7 +2023,12 @@ fn sys_munmap(addr: usize, length: usize) -> AxResult<isize> {
     let start = user_mapping_range(addr, aligned_length)?.start;
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
+    let mut attachments = pcb_guard.shm_attachments.lock();
     pcb_guard.aspace.lock().unmap(start, aligned_length)?;
+    attachments.remove_range(
+        start.as_usize()..start.as_usize() + aligned_length,
+        pcb_guard.tgid as i32,
+    );
     axlog::debug!("munmap: addr={:#x}, len={:#x}", start.as_usize(), aligned_length);
     Ok(0)
 }
@@ -2013,6 +2042,8 @@ fn sys_mprotect(addr: usize, length: usize, prot: usize) -> AxResult<isize> {
     let map_flags = user_mapping_flags(prot)?;
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
+    let attachments = pcb_guard.shm_attachments.lock();
+    attachments.protect(start.as_usize()..start.as_usize() + aligned_length, map_flags)?;
     let mut aspace = pcb_guard.aspace.lock();
     if !aspace.can_access_range(start, aligned_length, MappingFlags::USER) {
         return Err(AxError::NoMemory);

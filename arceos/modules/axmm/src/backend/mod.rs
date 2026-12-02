@@ -15,7 +15,7 @@ mod shared;
 mod zero;
 
 pub(crate) use alloc::{alloc_frame, dealloc_frame};
-use shared::SharedPages;
+pub use shared::SharedPages;
 pub(crate) use zero::{materialize_zero_page, zero_frame};
 
 /// Supplies the initial contents of a private demand-paged mapping.
@@ -29,8 +29,11 @@ pub trait PageSource: Send + Sync {
 pub enum LazyBacking {
     /// Private anonymous zero-filled pages.
     Anonymous,
-    /// Anonymous pages shared across fork.
-    Shared(Arc<SharedPages>),
+    /// Anonymous pages shared across fork or attached at another address.
+    Shared {
+        frames: Arc<SharedPages>,
+        base: VirtAddr,
+    },
     /// Private pages initialized by an immutable source shared across fork.
     Image(Arc<dyn PageSource>),
 }
@@ -90,7 +93,7 @@ impl MappingBackend for Backend {
             Self::Linear { pa_va_offset } => self.unmap_linear(start, size, pt, *pa_va_offset),
             Self::Alloc => self.unmap_alloc(start, size, pt),
             Self::Lazy { resident, backing } => {
-                let release = !matches!(backing, LazyBacking::Shared(_));
+                let release = !matches!(backing, LazyBacking::Shared { .. });
                 Self::unmap_lazy(start, size, pt, &mut resident.lock(), release)
             }
         }
@@ -125,8 +128,8 @@ impl MappingBackend for Backend {
 }
 
 impl Backend {
-    pub(crate) fn new_shared() -> Self {
-        Self::new_lazy(LazyBacking::Shared(Arc::new(SharedPages::new())))
+    pub(crate) fn new_shared(base: VirtAddr, frames: Arc<SharedPages>) -> Self {
+        Self::new_lazy(LazyBacking::Shared { frames, base })
     }
 
     pub(crate) fn fork_lazy(&self) -> Self {
@@ -137,7 +140,7 @@ impl Backend {
     }
 
     pub(crate) fn is_shared(&self) -> bool {
-        matches!(self, Self::Lazy { backing: LazyBacking::Shared(_), .. })
+        matches!(self, Self::Lazy { backing: LazyBacking::Shared { .. }, .. })
     }
 
     pub(crate) fn page_source(&self) -> Option<&dyn PageSource> {
@@ -188,7 +191,7 @@ impl Backend {
         let page = vaddr.align_down_4k();
         let flags = pte_flags(orig_flags);
         let mapped = match backing {
-            LazyBacking::Shared(shared) => shared.map_page(page, flags, page_table),
+            LazyBacking::Shared { frames, base } => frames.map_page(page, page - *base, flags, page_table),
             LazyBacking::Image(source) => {
                 let Some(frame) = alloc_frame(true) else {
                     return false;

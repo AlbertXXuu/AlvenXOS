@@ -15,7 +15,7 @@ use memory_set::{MemoryArea, MemorySet};
 
 use crate::backend::compressed::{self, CompressedPages};
 use crate::backend::{
-    Backend, LazyBacking, PageSource, alloc_frame, dealloc_frame, materialize_zero_page, pte_flags,
+    Backend, LazyBacking, PageSource, SharedPages, alloc_frame, dealloc_frame, materialize_zero_page, pte_flags,
     zero_frame,
 };
 use crate::cow;
@@ -239,7 +239,18 @@ impl AddrSpace {
 
     /// Reserves an anonymous mapping whose physical pages are shared across fork.
     pub fn map_shared(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {
-        self.map_with_backend(start, size, flags, Backend::new_shared())
+        self.map_shared_pages(start, size, flags, Arc::new(SharedPages::new()))
+    }
+
+    /// Maps a shared backing whose pages are indexed by offset.
+    pub fn map_shared_pages(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+        frames: Arc<SharedPages>,
+    ) -> AxResult {
+        self.map_with_backend(start, size, flags, Backend::new_shared(start, frames))
     }
 
     /// Reserves private pages initialized from `source` on first access.
