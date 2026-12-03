@@ -518,6 +518,7 @@ pub struct FdEntry {
     shared_status: Option<Arc<AtomicU32>>,
     /// Regular overlay files remain open independently of their names.
     pub file: Option<crate::memfs::FileHandle>,
+    pub fat_file: Option<Arc<crate::vfat::FatFile>>,
     pub proc_snapshot: Option<Arc<Vec<u8>>>,
     /// Immutable contents of a symlink opened with O_PATH | O_NOFOLLOW.
     pub link_target: Option<Arc<str>>,
@@ -537,6 +538,7 @@ impl FdEntry {
             kind,
             file_system: crate::memfs::FileSystem::default(),
             file: None,
+            fat_file: None,
             proc_snapshot: None,
             link_target: None,
             directory_flags: None,
@@ -563,10 +565,12 @@ impl FdEntry {
     /// The open descriptor pins this inode even through unlink or rename.
     pub fn record_inode(&self) -> Option<usize> {
         self.file.as_ref().map(|f| f.identity())
+            .or_else(|| self.fat_file.as_ref().map(|f| Arc::as_ptr(f) as usize))
             .or_else(|| self.directory_flags.as_ref().map(|d| Arc::as_ptr(d) as usize))
     }
 
     pub fn file_metadata(&self) -> Option<crate::memfs::Meta> {
+        if let Some(file) = &self.fat_file { return file.metadata(); }
         if let Some(dir) = &self.directory_flags { return Some(dir.lock().meta.clone()); }
         match &self.file {
             Some(file) => Some(file.metadata()),
@@ -575,6 +579,7 @@ impl FdEntry {
     }
 
     pub fn read_file(&self) -> Option<Vec<u8>> {
+        if let Some(file) = &self.fat_file { return file.read_all(); }
         match &self.file {
             Some(file) => file.read_all(),
             None => self.file_system.read_all(&self.path),
@@ -582,6 +587,7 @@ impl FdEntry {
     }
 
     pub fn read_file_at(&self, offset: u64, count: usize) -> AxResult<Vec<u8>> {
+        if let Some(file) = &self.fat_file { return file.read_at(offset,count); }
         if let Some(snapshot) = &self.proc_snapshot {
             return Ok(crate::memfs::read_range(snapshot, offset, count).to_vec());
         }
@@ -592,6 +598,7 @@ impl FdEntry {
     }
 
     pub fn write_file_at(&self, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
+        if let Some(file) = &self.fat_file { return file.write_at(offset,data); }
         match &self.file {
             Some(file) => file.write_at(offset, data),
             None => self.file_system.write_at(&self.path, offset, data),
@@ -631,6 +638,7 @@ impl FdEntry {
             file_access: self.file_access.clone(),
             shared_status: self.shared_status.clone(),
             file: self.file.clone(),
+            fat_file: self.fat_file.clone(),
             proc_snapshot: self.proc_snapshot.clone(),
             link_target: self.link_target.clone(),
             directory_flags: self.directory_flags.clone(),
@@ -1158,6 +1166,7 @@ impl FdTable {
         let entry = self.get_mut(fd)?;
         if matches!(entry.kind, FdKind::File) && file_system.read_link(&entry.path).is_none() {
             entry.file = file_system.open_file(&entry.path);
+            if let Some((volume,rel)) = file_system.vfat_path(&entry.path) { entry.fat_file = volume.pin(&file_system,rel); }
         }
         if matches!(entry.kind, FdKind::Dir) { entry.directory_flags = file_system.directory_flags(&entry.path); }
         entry.file_system = file_system;

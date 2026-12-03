@@ -3884,6 +3884,9 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         return Ok(fd as isize);
     }
     let file = file_system.open_file(&path);
+    let fat_file = if let Some((volume, relative)) = file_system.vfat_path(&path) {
+        Some(volume.pin(&file_system, relative).ok_or(AxError::NotFound)?)
+    } else { None };
     let writable = flags & process::O_PATH == 0 && flags & (O_WRONLY | O_RDWR) != 0;
     let truncate = flags & process::O_PATH == 0 && flags & O_TRUNC != 0;
     // A lease holder can share this table and must be able to release its
@@ -3899,7 +3902,8 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         _ => None,
     };
     if truncate {
-        file_system.truncate_checked(&path, file.as_ref(), 0, |_| Ok(()))?;
+        if let Some(fat) = &fat_file { fat.truncate(0, |_| Ok(()))?; }
+        else { file_system.truncate_checked(&path, file.as_ref(), 0, |_| Ok(()))?; }
         if !writable {
             if let Some(inode) = &file { access = Some(inode.acquire(memfs::FileUse::Read, nonblocking)?); }
         }
@@ -3910,6 +3914,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     let fd = fd_table.alloc_entry(flags, path, FdKind::File).ok_or(AxError::TooManyOpenFiles)?;
     if let Some(entry) = fd_table.get_mut(fd) {
         entry.file = file;
+        entry.fat_file = fat_file;
         entry.file_system = file_system;
         entry.mount_writer = mount_writer;
         entry.file_access = access;
@@ -4387,6 +4392,7 @@ fn stat_for_fd(
     fd: usize,
     entry: &process::FdEntry,
 ) -> AxResult<StatInfo> {
+    if let Some(file) = &entry.fat_file { return file.metadata().map(stat_from_meta).ok_or(AxError::NotFound); }
     if let Some(node) = &entry.special { return Ok(stat_special(node)); }
     if let Some(file) = &entry.file { return Ok(stat_from_meta(file.metadata())); }
     if let Some(dir) = &entry.directory_flags { return Ok(stat_from_meta(dir.lock().meta.clone())); }
@@ -4674,6 +4680,7 @@ fn sys_utimensat(dirfd: usize, path_ptr: usize, times_ptr: usize, flags: usize) 
         let entry = fd_entry_of(dirfd)?;
         entry.file_system.require_writable()?;
         if entry.flags & process::O_PATH != 0 && path_ptr == 0 { return Err(AxError::BadFileDescriptor); }
+        if let Some(file) = entry.fat_file { file.set_times(&update,&cred)?; return Ok(0); }
         if let Some(file) = entry.file {
             file.set_times(&update, &cred)?;
             return Ok(0);
@@ -5283,7 +5290,8 @@ fn change_fd_attr(fd: usize, change: memfs::AttrChange, allow_path: bool) -> AxR
     if !allow_path && entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
     entry.file_system.require_writable()?;
     let cred = current_pcb().lock().model.cred.clone();
-    if let Some(node) = &entry.special { node.change_attr(change, &cred)?; }
+    if let Some(file) = &entry.fat_file { file.set_attr(change,&cred)?; }
+    else if let Some(node) = &entry.special { node.change_attr(change, &cred)?; }
     else if let Some(file) = &entry.file { file.change_attr(change, &cred)?; }
     else if let Some(dir) = &entry.directory_flags { dir.lock().change_attr(change, &cred)?; }
     else if matches!(entry.kind, FdKind::File | FdKind::Dir | FdKind::SpecialPath) {
@@ -5331,7 +5339,7 @@ fn sys_fchown(fd: usize, owner: usize, group: usize) -> AxResult<isize> {
 
 /// Compare against the current size under the backend's mutation lock. A file
 /// already larger than the soft limit can still be left alone or shortened.
-fn truncate_inode(fs: &memfs::FileSystem, path: &str, pinned: Option<&memfs::FileHandle>, length: usize)
+fn truncate_inode(fs: &memfs::FileSystem, path: &str, pinned: Option<&memfs::FileHandle>, length: usize, fat: Option<&crate::vfat::FatFile>)
     -> AxResult<isize>
 {
     let pcb = current_pcb();
@@ -5340,12 +5348,13 @@ fn truncate_inode(fs: &memfs::FileSystem, path: &str, pinned: Option<&memfs::Fil
         (guard.pid, guard.model.rlimits.lock().get(crate::cred::RLIMIT_FSIZE).unwrap().cur)
     };
     let mut over_limit = false;
-    let result = fs.truncate_checked(path, pinned, length, |size| {
+    let check_growth = |size| {
         if length as u64 > size && length as u64 > limit {
             over_limit = true;
             Err(LinuxError::EFBIG.into())
         } else { Ok(()) }
-    });
+    };
+    let result = if let Some(file) = fat { file.truncate(length,check_growth) } else { fs.truncate_checked(path,pinned,length,check_growth) };
     if over_limit { crate::task::send_signal_to(tid, crate::task::SIGXFSZ); }
     result?;
     Ok(0)
@@ -5374,7 +5383,7 @@ fn sys_truncate(path_ptr: usize, length: usize) -> AxResult<isize> {
     path.file_system.require_writable()?;
     if !meta.allows(&pcb.lock().model.cred, 2) { return Err(AxError::PermissionDenied); }
     let _write = file.as_ref().map(|inode| inode.acquire(memfs::FileUse::Write, false)).transpose()?;
-    truncate_inode(&path.file_system, &path, file.as_ref(), length)
+    truncate_inode(&path.file_system, &path, file.as_ref(), length, None)
 }
 
 /// sys_ftruncate: Truncate a file to a specified length by fd.
@@ -5398,7 +5407,7 @@ fn sys_ftruncate(fd: usize, length: usize) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
     entry.file_system.require_writable()?;
-    truncate_inode(&entry.file_system, &entry.path, entry.file.as_ref(), length)
+    truncate_inode(&entry.file_system, &entry.path, entry.file.as_ref(), length,entry.fat_file.as_deref())
 }
 
 /// sys_fsync: Synchronize a file's in-core state with storage.

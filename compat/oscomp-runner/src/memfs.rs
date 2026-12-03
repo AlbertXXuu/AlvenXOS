@@ -52,7 +52,7 @@ pub struct TimeUpdate {
 }
 
 impl TimeUpdate {
-    fn apply(&self, meta: &mut Meta, flags: InodeFlags, cred: &crate::cred::Cred) -> AxResult {
+    pub(crate) fn apply(&self, meta: &mut Meta, flags: InodeFlags, cred: &crate::cred::Cred) -> AxResult {
         flags.check_write(self.both_now)?;
         if cred.fsuid != 0 && cred.fsuid != meta.uid {
             if !self.both_now { return Err(LinuxError::EPERM.into()); }
@@ -97,7 +97,7 @@ pub enum AttrChange {
 }
 
 impl AttrChange {
-    fn apply(self, meta: &mut Meta, cred: &crate::cred::Cred) -> AxResult {
+    pub(crate) fn apply(self, meta: &mut Meta, cred: &crate::cred::Cred) -> AxResult {
         match self {
             Self::Mode(mode) => {
                 if cred.fsuid != 0 && cred.fsuid != meta.uid {
@@ -347,6 +347,8 @@ impl core::fmt::Debug for FileHandle {
 }
 
 impl FileHandle {
+    pub(crate) fn unlinked_fat(meta: Meta, bytes: Vec<u8>) -> Self { Self::new(meta,FileData::Ram(bytes)) }
+
     fn new(meta: Meta, data: FileData) -> Self {
         Self(Arc::new(Mutex::new(RegularFile { meta, data, readers: 0, writers: 0, executors: 0, leases: Default::default(), flags: InodeFlags::default() })))
     }
@@ -1158,6 +1160,8 @@ impl FileSystem {
         })
     }
 
+    pub fn fat_volume(&self) -> Option<&crate::vfat::Volume> { self.0.as_ref()?.vfat.as_ref() }
+
     pub fn is_vfat(&self) -> bool {
         self.0.as_ref().is_some_and(|mount| mount.vfat.is_some())
     }
@@ -1370,23 +1374,7 @@ impl FileSystem {
 
     pub fn metadata(&self, path: &str) -> Option<Meta> {
         if let Some((volume, relative)) = self.vfat_path(path) {
-            let (is_dir, size, readonly, ino, times) = volume.metadata(relative)?;
-            return Some(Meta {
-                times,
-                size,
-                is_dir,
-                mode: match (is_dir, !readonly) {
-                    (true, true) => 0o040755,
-                    (true, false) => 0o040555,
-                    (false, true) => 0o100644,
-                    (false, false) => 0o100444,
-                },
-                ino,
-                blocks: size.div_ceil(512),
-                uid: 0,
-                gid: 0,
-                nlink: if is_dir { 2 } else { 1 },
-            });
+            return volume.metadata(relative);
         }
 
         let target = self.dereference(path)?;
@@ -1472,13 +1460,7 @@ impl FileSystem {
         self.require_writable()?;
         let _attributes = self.attribute_lock().lock();
         if let Some((volume, relative)) = self.vfat_path(path) {
-            let mut meta = self.metadata(path).ok_or(AxError::NotFound)?;
-            change.apply(&mut meta, cred)?;
-            return match change {
-                AttrChange::Mode(mode) => volume.chmod(relative, mode),
-                AttrChange::Ownership { .. } if meta.uid == 0 && meta.gid == 0 => Ok(()),
-                _ => Err(LinuxError::EPERM.into()),
-            };
+            return volume.set_attr(relative, change, cred);
         }
         if let Some(mut link) = self.symlink_metadata(path) {
             if matches!(change, AttrChange::Mode(_)) { return Err(AxError::OperationNotSupported); }
