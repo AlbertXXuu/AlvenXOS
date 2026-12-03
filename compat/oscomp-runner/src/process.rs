@@ -598,6 +598,8 @@ pub struct ThreadGroup {
     pub group_exit_code: i32,
     /// Signal requested in the low byte of clone flags, or SIGCHLD for fork.
     pub parent_signal: usize,
+    /// Thread that created (or adopted) this child, for __WNOTHREAD.
+    pub parent_tid: Pid,
     /// CPU ticks of the group (including retired threads) and of waited-for descendants.
     pub cpu_user: u64,
     pub cpu_system: u64,
@@ -612,11 +614,11 @@ impl ThreadGroup {
     /// which is right for `init` (pgid = sid = 1) but *not* for a forked child --
     /// use [`Self::new_child`] there.
     pub fn new(tgid: Pid) -> Self {
-        Self::new_child(tgid, tgid, tgid, 0)
+        Self::new_child(tgid, tgid, tgid, 0, 0)
     }
 
     /// Create the group of a process that inherits `pgid`/`sid` from its parent.
-    pub fn new_child(tgid: Pid, pgid: Pid, sid: Pid, parent_signal: usize) -> Self {
+    pub fn new_child(tgid: Pid, pgid: Pid, sid: Pid, parent_signal: usize, parent_tid: Pid) -> Self {
         Self {
             tgid,
             pgid,
@@ -626,6 +628,7 @@ impl ThreadGroup {
             exit_group: false,
             group_exit_code: 0,
             parent_signal,
+            parent_tid,
             cpu_user: 0,
             cpu_system: 0,
             child_user: 0,
@@ -1165,6 +1168,41 @@ impl ProcessControlBlock {
     }
 }
 
+pub enum ChildSelector {
+    Any,
+    Process(Pid),
+    Group(Pid),
+}
+
+pub const WNOHANG: u32 = 1;
+pub const WSTOPPED: u32 = 2;
+pub const WEXITED: u32 = 4;
+pub const WCONTINUED: u32 = 8;
+pub const WNOWAIT: u32 = 0x01000000;
+pub const WNOTHREAD: u32 = 0x20000000;
+pub const WALL: u32 = 0x40000000;
+pub const WCLONE: u32 = 0x80000000;
+
+pub struct ChildEvent {
+    pub pid: Pid,
+    pub uid: u32,
+    pub code: i32,
+    pub status: i32,
+    pub user_ticks: u64,
+    pub system_ticks: u64,
+}
+
+impl ChildEvent {
+    pub fn wait_status(&self) -> u32 {
+        match self.code {
+            1 => encode_wait_status(self.status, 0),
+            2 => encode_wait_status(0, self.status as usize),
+            6 => CONTINUED_STATUS,
+            _ => encode_stop_status(self.status as usize),
+        }
+    }
+}
+
 pub struct ProcessManager {
     processes: BTreeMap<Pid, Arc<Mutex<ProcessControlBlock>>>,
     next_pid: Pid,
@@ -1206,6 +1244,72 @@ pub fn init_process_manager() {
 }
 
 impl ProcessManager {
+    /// Select and consume under the process-table lock so concurrent waiters cannot
+    /// claim the same transition. WNOWAIT leaves both the event and accounting intact.
+    pub fn wait_child(&mut self, parent: Pid, tid: Pid, who: &ChildSelector, flags: u32)
+        -> Result<Option<ChildEvent>, axerrno::LinuxError>
+    {
+        let mut eligible = false;
+        let mut found = None;
+        for pcb in self.processes.values() {
+            let mut child = pcb.lock();
+            if child.ppid != parent || child.pid != child.tgid || child.pid == parent {
+                continue;
+            }
+            let (pgid, parent_signal, parent_tid, user_ticks, system_ticks) = {
+                let group = child.thread_group.lock();
+                (group.pgid, group.parent_signal, group.parent_tid,
+                 group.cpu_user + group.child_user, group.cpu_system + group.child_system)
+            };
+            if matches!(who, ChildSelector::Process(pid) if child.pid != *pid)
+                || matches!(who, ChildSelector::Group(group) if pgid != *group)
+                || (flags & WNOTHREAD != 0 && parent_tid != tid) {
+                continue;
+            }
+            let traced = child.model.ptrace.tracer == Some(parent);
+            if !traced && flags & WALL == 0
+                && (parent_signal != crate::task::SIGCHLD) != (flags & WCLONE != 0) {
+                continue;
+            }
+            eligible = true;
+            let event = if flags & WEXITED != 0 { child.wait_status() } else { None };
+            let (code, status) = if let Some((exit, signal)) = event {
+                if signal == 0 { (1, exit & 255) } else { (2, signal as i32) }
+            } else if (flags & WSTOPPED != 0 || traced)
+                && matches!(child.state, ProcessState::Stopped | ProcessState::Traced)
+                && !child.model.stop_reported {
+                let signal = child.model.ptrace.stop_signal.max(child.model.stop_signal);
+                if signal == 0 { continue; }
+                if flags & WNOWAIT == 0 { child.model.stop_reported = true; }
+                (if child.state == ProcessState::Traced { 4 } else { 5 }, signal as i32)
+            } else if flags & WCONTINUED != 0 && child.model.continue_events != 0 {
+                if flags & WNOWAIT == 0 { child.model.continue_events -= 1; }
+                (6, crate::task::SIGCONT as i32)
+            } else {
+                continue;
+            };
+            found = Some(ChildEvent {
+                pid: child.pid, uid: child.model.cred.uid, code, status, user_ticks, system_ticks,
+            });
+            break;
+        }
+        if let Some(event) = &found {
+            if matches!(event.code, 1 | 2) && flags & WNOWAIT == 0 {
+                self.reap(event.pid);
+                self.reap_thread_zombies(event.pid, None);
+                if let Some(pcb) = self.get(parent) {
+                    let parent = pcb.lock();
+                    let mut group = parent.thread_group.lock();
+                    group.child_user += event.user_ticks;
+                    group.child_system += event.system_ticks;
+                }
+            }
+        } else if !eligible {
+            return Err(axerrno::LinuxError::ECHILD);
+        }
+        Ok(found)
+    }
+
     pub fn new() -> Self {
         Self { processes: BTreeMap::new(), next_pid: 1, sessions: BTreeMap::new() }
     }
@@ -1770,7 +1874,13 @@ fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signa
             let adopter = process_manager().lock().find_subreaper(ppid);
             let init = process_manager().lock().get(adopter);
             for (child_pid, child) in snapshot_pcbs(&children) {
-                child.lock().ppid = adopter;
+                {
+                    let mut child = child.lock();
+                    child.ppid = adopter;
+                    let mut group = child.thread_group.lock();
+                    group.parent_tid = adopter;
+                    group.parent_signal = crate::task::SIGCHLD;
+                }
                 if let Some(init_pcb) = init.as_ref() {
                     let init_guard = init_pcb.lock();
                     let mut list = init_guard.children.lock();

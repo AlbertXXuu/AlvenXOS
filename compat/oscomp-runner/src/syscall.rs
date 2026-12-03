@@ -103,6 +103,7 @@ pub const SYS_GETGID:     usize = 176;
 pub const SYS_GETEGID:    usize = 177;
 pub const SYS_CLONE:      usize = 220;
 pub const SYS_EXECVE:     usize = 221;
+pub const SYS_WAITID:     usize = 95;
 pub const SYS_WAITPID:    usize = 260;
 pub const SYS_SETPGID:    usize = 154;
 pub const SYS_GETPGID:    usize = 155;
@@ -338,7 +339,8 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         // Process management
         SYS_CLONE      => sys_clone(args[0], args[1], args[2], args[3], args[4]),
         SYS_EXECVE     => sys_execve(args[0], args[1], args[2]),
-        SYS_WAITPID    => sys_waitpid(args[0] as i32, args[1], args[2] as i32),
+        SYS_WAITPID    => sys_waitpid(args[0] as i32, args[1], args[2] as u32, args[3]),
+        SYS_WAITID     => sys_waitid(args[0] as i32, args[1] as i32, args[2], args[3] as u32, args[4]),
         SYS_EXIT       => sys_exit(args[0] as i32),
         SYS_EXIT_GROUP => sys_exit_group(args[0] as i32),
         SYS_GETPID     => sys_getpid(),
@@ -768,7 +770,7 @@ fn sys_fork_with_stack(
         argv: Arc::new(axstd::sync::Mutex::new(parent.argv.lock().clone())),
         children: Arc::new(axstd::sync::Mutex::new(Vec::new())),
         thread_group: Arc::new(axstd::sync::Mutex::new(process::ThreadGroup::new_child(
-            child_pid, parent_pgid, parent_sid, parent_signal,
+            child_pid, parent_pgid, parent_sid, parent_signal, parent.pid,
         ))),
         page_table_root: Arc::new(axstd::sync::Mutex::new(page_table_root)),
         signal_actions: Arc::new(axstd::sync::Mutex::new(*parent.signal_actions.lock())),
@@ -923,7 +925,7 @@ fn sys_clone(
         (
             child_pid,
             Arc::new(axstd::sync::Mutex::new(process::ThreadGroup::new_child(
-                child_pid, pgid, sid, flags & 0xff,
+                child_pid, pgid, sid, flags & 0xff, parent.pid,
             ))),
         )
     };
@@ -1527,6 +1529,7 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         // CLONE_VM/vfork may still have a peer running the previous image.
         guard.exe_path = Arc::new(Mutex::new(path));
         guard.exe_backing = Some(backing);
+        guard.thread_group.lock().parent_signal = crate::task::SIGCHLD;
         guard.argv = Arc::new(Mutex::new(argv));
 
         // 阶段 7 (1/2)：CLOEXEC。`close_on_exec()` 覆盖文件、pipe 端、socketpair
@@ -1569,193 +1572,82 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
     Ok(())
 }
 
-/// Find an exited (zombie) child of the current process.
-///
-/// The selector follows `wait4(2)`:
-///
-/// * `pid > 0` -- exactly that child;
-/// * `pid == -1` -- any child;
-/// * `pid == 0` -- any child in the **caller's process group** (阶段 8);
-/// * `pid < -1` -- any child in the **process group `-pid`** (阶段 8).
-///
-/// Returns `Err(ECHILD)` when the requested `pid` is not a child of ours.
-fn find_exited_child(parent_pid: Pid, pid: i32) -> AxResult<Option<(Pid, i32, usize)>> {
-    let pm = process::process_manager().lock();
-    if pid > 0 {
-        let child_pid = pid as Pid;
-        // A specific pid that we do not know is `ECHILD`; a known pid that is
-        // not one of our children is `ECHILD` as well.
-        let child = pm
-            .get(child_pid)
-            .ok_or_else(|| linux_err(LinuxError::ECHILD))?;
-        {
-            let guard = child.lock();
-            // 阶段 5：线程不是可等待的孩子。若 `pid` 指向组内某个线程，直接
-            // `ECHILD`，否则 `wait4()` 会一直睡下去（永远不会有这样的僵尸）。
-            if guard.ppid != parent_pid || guard.tgid != guard.pid {
-                return Err(linux_err(LinuxError::ECHILD));
-            }
+fn wait_for_child(who: process::ChildSelector, flags: u32) -> AxResult<Option<process::ChildEvent>> {
+    let pcb = current_pcb();
+    let (parent, tid, queue) = {
+        let p = pcb.lock();
+        (p.tgid, p.pid, p.wait_queue.clone())
+    };
+    loop {
+        let event = process::process_manager().lock().wait_child(parent, tid, &who, flags)
+            .map_err(linux_err)?;
+        if event.is_some() || flags & process::WNOHANG != 0 { return Ok(event); }
+        if crate::task::pending_group_exit_code().is_some() || crate::task::has_interrupting_signal() {
+            return Err(linux_err(LinuxError::EINTR));
         }
-        Ok(pm.find_zombie_child_of(parent_pid, child_pid))
-    } else if pid == 0 {
-        // "Any child that is in the caller's process group".
-        let pgid = pm
-            .group_of(parent_pid)
-            .map(|(pgid, _)| pgid)
-            .ok_or_else(|| linux_err(LinuxError::ECHILD))?;
-        Ok(pm.find_zombie_child_in_pgroup(parent_pid, pgid))
-    } else if pid == -1 {
-        Ok(pm.find_zombie_child(parent_pid))
-    } else {
-        Ok(pm.find_zombie_child_in_pgroup(parent_pid, (-pid) as Pid))
+        // The timeout covers notifications between the table scan and parking.
+        queue.wait_timeout(core::time::Duration::from_millis(5));
     }
 }
 
-/// sys_waitpid / sys_wait4: Wait for a child process to change state.
-///
-/// A child state change wakes the wait queue. A bounded retry also covers
-/// notifications that arrive between checking the process table and blocking.
-/// The process mutex is only queried outside the scheduler's wait-queue lock.
-///
-/// The `status` written to user space follows the `wait(2)` encoding, see
-/// [`process::encode_wait_status`]:
-/// * normal exit -> `WIFEXITED(status)` is true;
-/// * killed by a signal -> `WIFSIGNALED(status)` is true and `WTERMSIG`
-///   returns the signal number.
-///
-/// # Arguments
-/// * `pid` - PID to wait for (-1 for any child, >0 for specific child)
-/// * `status_ptr` - Pointer to store the status in user space
-/// * `options` - Wait options (WNOHANG, etc.)
-fn sys_waitpid(pid: i32, status_ptr: usize, options: i32) -> AxResult<isize> {
-    /// Return immediately if no child has exited.
-    const WNOHANG: i32 = 1;
-    /// 维度二：也报告"停下来了"的子进程（作业控制）。
-    const WUNTRACED: i32 = 2;
-    /// 维度二：也报告 `SIGCONT` 恢复事件。
-    const WCONTINUED: i32 = 8;
+fn current_wait_group() -> process::ChildSelector {
+    process::ChildSelector::Group(current_pcb().lock().thread_group.lock().pgid)
+}
 
-    // 阶段 5：孩子挂在"进程"（线程组）上，所以按 TGID 过滤；从某个 worker
-    // 线程调用 `wait4()` 也能等到自己进程的孩子。
-    let my_pid = current_tgid();
-    // 维度二：`pid > 0` 是"只等这个孩子"，其余形式（-1 / 进程组）在停机
-    // 报告里不做更细的过滤（简化，但语义方向一致）。
-    let want: Option<Pid> = if pid > 0 { Some(pid as usize) } else { None };
-    // 阶段 0：观测等待开始
-    crate::trace_log!(
-        "wait4: pid{} waiting child={} status_ptr={:#x} options={:#x}",
-        my_pid, pid, status_ptr, options
-    );
-
-    let parent = current_pcb();
-    // Clone the queue out of the PCB lock: it must not be held while blocking.
-    // 线程组的每个线程共享同一个队列（见 `sys_clone`），所以被 `mark_exited`
-    // 唤醒的正是这里睡下去的那个任务。
-    let wait_queue = parent.lock().wait_queue.clone();
-
-    loop {
-        // 1. A child matching `pid` has already exited -> reap it.
-        if let Some((child_pid, exit_code, exit_signal)) = find_exited_child(my_pid, pid)? {
-            // Report the status in the wait(2) encoding (WIFEXITED /
-            // WIFSIGNALED). The PCB lock is dropped again right away: `reap()`
-            // below takes the very same lock.
-            if status_ptr != 0 {
-                let status_val = process::encode_wait_status(exit_code, exit_signal);
-                let parent_guard = parent.lock();
-                write_user_u32(&parent_guard, status_ptr, status_val)?;
-                drop(parent_guard);
-            }
-
-            // Reap: detach from our children list and drop the PCB, which
-            // frees the child's address space, fd table, ... A zombie that is
-            // never reaped would leak for the rest of the run. 阶段 5：回收的是
-            // 整个线程组 —— leader 加上它那些已经退出的线程。
-            {
-                let mut pm = process::process_manager().lock();
-                // Another waiter in this process may already have collected it.
-                let Some(child) = pm.get(child_pid) else { continue };
-                let (user, system) = {
-                    let child = child.lock();
-                    let group = child.thread_group.lock();
-                    (group.cpu_user + group.child_user, group.cpu_system + group.child_system)
-                };
-                pm.reap(child_pid);
-                pm.reap_thread_zombies(child_pid, None);
-                let parent = parent.lock();
-                let mut group = parent.thread_group.lock();
-                group.child_user += user;
-                group.child_system += system;
-            }
-
-            // 阶段 0：观测回收结果
-            crate::trace_log!(
-                "wait4: pid{} reaped child={} exit_code={} sig={} status={:#x} -> ret={}",
-                my_pid, child_pid, exit_code, exit_signal,
-                process::encode_wait_status(exit_code, exit_signal), child_pid
-            );
-
-            return Ok(child_pid as isize);
-        }
-
-        // 2. 维度二：停机 / 恢复事件（`WUNTRACED` / `WCONTINUED`）。
-        if options & (WUNTRACED | WCONTINUED) != 0 {
-            if options & WUNTRACED != 0 {
-                if let Some((child_pid, sig)) =
-                    process::process_manager().lock().find_stopped_child(my_pid, want)
-                {
-                    if status_ptr != 0 {
-                        let parent_guard = parent.lock();
-                        write_user_u32(
-                            &parent_guard,
-                            status_ptr,
-                            process::encode_stop_status(sig),
-                        )?;
-                    }
-                    crate::trace_log!(
-                        "wait4: pid{} reports stop of child {} (sig {})",
-                        my_pid, child_pid, sig
-                    );
-                    return Ok(child_pid as isize);
-                }
-            }
-            if options & WCONTINUED != 0 {
-                if let Some(child_pid) =
-                    process::process_manager().lock().find_continued_child(my_pid, want)
-                {
-                    if status_ptr != 0 {
-                        let parent_guard = parent.lock();
-                        write_user_u32(&parent_guard, status_ptr, process::CONTINUED_STATUS)?;
-                    }
-                    return Ok(child_pid as isize);
-                }
-            }
-        }
-
-        // 2. No children at all -> ECHILD, nothing can ever wake us up.
-        //    Checked before WNOHANG so that "no children" is reported as an
-        //    error even when the caller asked not to block (like Linux).
-        if !process::process_manager().lock().has_children(my_pid) {
-            crate::trace_log!("wait4: pid{} has no children -> ECHILD", my_pid);
-            return Err(linux_err(LinuxError::ECHILD));
-        }
-
-        // 3. WNOHANG: return immediately, a child exists but has not exited.
-        if options & WNOHANG != 0 {
-            crate::trace_log!("wait4: pid{} no zombie child, WNOHANG -> ret=0", my_pid);
-            return Ok(0);
-        }
-
-        // Keep the process manager out of a wait-queue predicate: a contended
-        // task mutex cannot sleep while scheduler and queue guards are held.
-        if crate::task::pending_group_exit_code().is_some()
-            || crate::task::has_interrupting_signal()
-        {
-            return Err(linux_err(LinuxError::EINTR));
-        }
-        crate::trace_log!("wait4: pid{} blocking on wait queue", my_pid);
-        wait_queue.wait_timeout(core::time::Duration::from_millis(5));
-        crate::trace_log!("wait4: pid{} woken up, re-checking", my_pid);
+fn write_child_rusage(ptr: usize, event: &process::ChildEvent) -> AxResult<()> {
+    if ptr == 0 { return Ok(()); }
+    let mut usage = [0u8; 144];
+    for (offset, ticks) in [(0, event.user_ticks), (16, event.system_ticks)] {
+        usage[offset..offset + 8].copy_from_slice(&(ticks / 100).to_le_bytes());
+        usage[offset + 8..offset + 16].copy_from_slice(&((ticks % 100) * 10_000).to_le_bytes());
     }
+    write_user_bytes(&current_pcb().lock(), ptr, &usage)
+}
+
+fn sys_waitpid(pid: i32, status: usize, flags: u32, usage: usize) -> AxResult<isize> {
+    use process::{ChildSelector, WCLONE, WALL, WCONTINUED, WEXITED, WNOHANG, WNOTHREAD, WSTOPPED};
+    if flags & !(WSTOPPED | WCONTINUED | WNOHANG | WCLONE | WALL | WNOTHREAD) != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let who = match pid {
+        i32::MIN => return Err(linux_err(LinuxError::ESRCH)),
+        -1 => ChildSelector::Any,
+        0 => current_wait_group(),
+        x if x > 0 => ChildSelector::Process(x as Pid),
+        x => ChildSelector::Group((-x) as Pid),
+    };
+    let Some(event) = wait_for_child(who, flags | WEXITED)? else { return Ok(0) };
+    if status != 0 { write_user_u32(&current_pcb().lock(), status, event.wait_status())?; }
+    write_child_rusage(usage, &event)?;
+    Ok(event.pid as isize)
+}
+
+fn sys_waitid(kind: i32, id: i32, info: usize, flags: u32, usage: usize) -> AxResult<isize> {
+    use process::{ChildSelector, WCLONE, WALL, WCONTINUED, WEXITED, WNOHANG, WNOTHREAD, WNOWAIT, WSTOPPED};
+    let events = WEXITED | WSTOPPED | WCONTINUED;
+    if flags & events == 0 || flags & !(events | WNOHANG | WNOWAIT | WCLONE | WALL | WNOTHREAD) != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let who = match (kind, id) {
+        (0, _) => ChildSelector::Any,
+        (1, id) if id > 0 => ChildSelector::Process(id as Pid),
+        (2, 0) => current_wait_group(),
+        (2, id) if id > 0 => ChildSelector::Group(id as Pid),
+        // This kernel has no pidfd-producing syscall yet.
+        (3, id) if id >= 0 => return Err(AxError::BadFileDescriptor),
+        _ => return Err(AxError::InvalidInput),
+    };
+    let mut siginfo = [0u8; 128];
+    if let Some(event) = wait_for_child(who, flags)? {
+        siginfo[0..4].copy_from_slice(&(crate::task::SIGCHLD as i32).to_le_bytes());
+        siginfo[8..12].copy_from_slice(&event.code.to_le_bytes());
+        siginfo[16..20].copy_from_slice(&(event.pid as i32).to_le_bytes());
+        siginfo[20..24].copy_from_slice(&event.uid.to_le_bytes());
+        siginfo[24..28].copy_from_slice(&event.status.to_le_bytes());
+        write_child_rusage(usage, &event)?;
+    }
+    if info != 0 { write_user_bytes(&current_pcb().lock(), info, &siginfo)?; }
+    Ok(0)
 }
 
 /// sys_exit: Terminate the current **thread**.

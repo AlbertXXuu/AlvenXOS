@@ -232,7 +232,7 @@ fn run_elf_test_inner(
         argv: Arc::new(Mutex::new(argv.clone())),
         children: Arc::new(Mutex::new(alloc::vec::Vec::new())),
         thread_group: Arc::new(Mutex::new(process::ThreadGroup::new_child(
-            pid, pid, sid, crate::task::SIGCHLD,
+            pid, pid, sid, crate::task::SIGCHLD, process::INIT_PID,
         ))),
         page_table_root: Arc::new(Mutex::new(page_table_root)),
         signal_actions: Arc::new(Mutex::new([process::SigAction::default(); process::MAX_SIGNUM])),

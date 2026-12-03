@@ -214,7 +214,7 @@ pub fn trap_handler() -> ! {
 
                 let result = syscall_dispatch(sys_num, args);
                 axtask::check_user_timeslice();
-                if sys_num == crate::syscall::SYS_WAITPID
+                if matches!(sys_num, crate::syscall::SYS_WAITPID | crate::syscall::SYS_WAITID)
                     && result == -(axerrno::LinuxError::EINTR.code() as isize)
                 {
                     restart_wait = Some((syscall_pc, args[0]));
