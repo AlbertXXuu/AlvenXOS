@@ -6421,7 +6421,7 @@ fn sys_kill(pid: usize, signum: usize) -> AxResult<isize> {
     }
 
     let caller = current_tgid();
-    let pid_i = pid as isize;
+    let pid_i = pid as i32;
 
     // 阶段 8: the three "broadcast" forms of kill(2).
     if pid_i <= 0 {
@@ -6429,38 +6429,25 @@ fn sys_kill(pid: usize, signum: usize) -> AxResult<isize> {
         let targets: Vec<Pid> = if pid_i == -1 {
             // Everybody we are allowed to signal. Linux skips `init` (only a
             // privileged process may kill it) and, in practice, the caller.
-            pm.all_pids()
-                .into_iter()
-                .filter(|&p| p != process::INIT_PID && p != caller)
-                .collect()
+            pm.pcb_snapshot().into_iter().filter_map(|entry| {
+                let task = entry.lock();
+                (task.pid == task.tgid && task.pid != process::INIT_PID && task.pid != caller)
+                    .then_some(task.tgid)
+            }).collect()
         } else {
             let pgid = if pid == 0 {
                 // Our own process group.
                 pm.group_of(caller).map(|(pgid, _)| pgid).ok_or(AxError::NoSuchProcess)?
             } else {
-                (-pid_i) as Pid
+                pid_i.unsigned_abs() as Pid
             };
             pm.pids_in_pgroup(pgid)
         };
         drop(pm);
 
-        if targets.is_empty() {
-            return Err(AxError::NoSuchProcess);
-        }
-        if signum == 0 {
-            return Ok(0);
-        }
-        let mut delivered = false;
-        for tgid in targets {
-            if crate::task::send_signal_to_group(tgid, signum) {
-                delivered = true;
-            }
-        }
-        return if delivered {
-            Ok(0)
-        } else {
-            Err(AxError::NoSuchProcess)
-        };
+        return signal_permitted_groups(targets, signum, |tgid| {
+            signum == 0 || crate::task::send_signal_to_group(tgid, signum)
+        });
     }
 
     // Resolve the target to a thread group. A TID of a worker thread is accepted
@@ -6474,14 +6461,8 @@ fn sys_kill(pid: usize, signum: usize) -> AxResult<isize> {
         tgid
     };
 
-    if signum == 0 {
-        // Signal 0: just check if the process exists
-        let exists = process::process_manager().lock().get(tgid).is_some();
-        return if exists { Ok(0) } else { Err(AxError::NoSuchProcess) };
-    }
-
-    // 维度一：凭证第一次真正参与判定 —— 没有它，任何进程都能杀任何进程。
     check_signal_permission(tgid, signum)?;
+    if signum == 0 { return Ok(0); }
 
     // Self-signalling works through the same broadcast: any thread of the group
     // (including the caller) may pick it up.
@@ -6498,7 +6479,7 @@ fn sys_kill(pid: usize, signum: usize) -> AxResult<isize> {
 /// exactly `tid`; `tgid` must be the thread group the thread belongs to, which
 /// Linux checks the same way (it protects against a recycled TID).
 fn sys_tgkill(tgid: usize, tid: usize, signum: usize) -> AxResult<isize> {
-    if signum > process::MAX_SIGNUM {
+    if signum > process::MAX_SIGNUM || (tid as i32) <= 0 || (tgid as i32) <= 0 {
         return Err(AxError::InvalidInput);
     }
 
@@ -6536,6 +6517,7 @@ fn sys_tgkill(tgid: usize, tid: usize, signum: usize) -> AxResult<isize> {
 /// This is `tgkill` with the TID's own thread group; Linux deprecated `tkill`
 /// in favour of `tgkill` because a TID may be recycled.
 fn sys_tkill(tid: usize, signum: usize) -> AxResult<isize> {
+    if (tid as i32) <= 0 || signum > process::MAX_SIGNUM { return Err(AxError::InvalidInput); }
     let tgid = {
         let pcb = process::process_manager()
             .lock()
@@ -7027,31 +7009,12 @@ fn sys_rt_sigqueueinfo(pid: i32, signo: usize, uinfo: usize) -> AxResult<isize> 
         if targets.is_empty() {
             return Err(AxError::NoSuchProcess);
         }
-        let mut ok = false;
-        for t in targets {
-            if queue_signal_info(t, info) {
-                ok = true;
-            }
-        }
-        return if ok { Ok(0) } else { Err(AxError::NoSuchProcess) };
+        return signal_permitted_groups(targets, signo, |tgid| queue_signal_info(tgid, info));
     };
 
-    let target_pcb = process::process_manager()
-        .lock()
-        .get(target)
-        .ok_or(AxError::NoSuchProcess)?;
-    let (tgid, target_uid) = {
-        let g = target_pcb.lock();
-        (g.tgid, g.model.cred.uid)
-    };
-    // 维度一：跨用户发送要 root 或同 uid，这是凭证第一次真正参与判定。
-    {
-        let g = current_pcb();
-        let guard = g.lock();
-        if !guard.model.cred.may_signal(target_uid) {
-            return Err(linux_err(LinuxError::EPERM));
-        }
-    }
+    let target_pcb = process::process_manager().lock().get(target).ok_or(AxError::NoSuchProcess)?;
+    let tgid = target_pcb.lock().tgid;
+    check_signal_permission(tgid, signo)?;
     if queue_signal_info(tgid, info) {
         Ok(0)
     } else {
@@ -7068,11 +7031,9 @@ fn sys_rt_tgsigqueueinfo(tgid: usize, tid: usize, signo: usize, uinfo: usize) ->
         .lock()
         .get(tid)
         .ok_or(AxError::NoSuchProcess)?;
+    if target.lock().tgid != tgid { return Err(AxError::NoSuchProcess); }
+    check_signal_permission(tid, signo)?;
     let info = {
-        let g = target.lock();
-        if g.tgid != tgid {
-            return Err(AxError::NoSuchProcess);
-        }
         let pcb = current_pcb();
         let guard = pcb.lock();
         let mut info = read_siginfo(&guard, uinfo)?;
@@ -7440,27 +7401,42 @@ fn ptrace_regs_and_info(request: usize, pid: usize, addr: usize, data: usize) ->
 }
 
 
-/// 维度一：跨用户发信号的权限检查（root 或 real/effective/saved uid 匹配）。
-///
-/// `SIGCONT` 在 Linux 里还有"同会话允许"的特例；这条规则依赖会话实体，
-/// 这里按 uid 统一处理（保守但不会误杀）。
-fn check_signal_permission(target: Pid, signum: usize) -> AxResult<()> {
-    if signum == 0 {
-        return Ok(());
+/// A successful send to any permitted process satisfies a group request.
+fn signal_permitted_groups(targets: Vec<Pid>, sig: usize, mut send: impl FnMut(Pid) -> bool) -> AxResult<isize> {
+    let mut delivered = false;
+    let mut error = AxError::NoSuchProcess;
+    for tgid in targets {
+        match check_signal_permission(tgid, sig) {
+            Ok(()) => delivered |= send(tgid),
+            Err(err) if err != AxError::NoSuchProcess => error = err,
+            Err(_) => {}
+        }
     }
-    let target_uid = process::process_manager()
-        .lock()
-        .get(target)
-        .map(|p| p.lock().model.cred.uid);
-    let Some(tuid) = target_uid else {
-        return Err(AxError::NoSuchProcess);
+    if delivered { Ok(0) } else { Err(error) }
+}
+
+/// Check sender real/effective UID against target real/saved UID. SIGCONT
+/// also permits a sender in the target's session.
+fn check_signal_permission(target: Pid, signum: usize) -> AxResult<()> {
+    let receiver = process::process_manager().lock().get(target).ok_or(AxError::NoSuchProcess)?;
+    let (target_group, uid, saved, session) = {
+        let task = receiver.lock();
+        (task.tgid, task.model.cred.uid, task.model.cred.suid, task.thread_group.clone())
     };
     let caller = current_pcb();
-    let guard = caller.lock();
-    if tuid != 0 && !guard.model.cred.may_signal(tuid) {
-        return Err(linux_err(LinuxError::EPERM));
+    let sender = caller.lock();
+    let cred = &sender.model.cred;
+    if sender.tgid == target_group || cred.is_root() || [uid, saved].contains(&cred.uid)
+        || [uid, saved].contains(&cred.euid) {
+        return Ok(());
     }
-    Ok(())
+    let caller_session = sender.thread_group.clone();
+    drop(sender);
+    if signum == crate::task::SIGCONT {
+        let caller_sid = caller_session.lock().sid;
+        if caller_sid == session.lock().sid { return Ok(()); }
+    }
+    Err(linux_err(LinuxError::EPERM))
 }
 
 /// `getuid(2)` / `geteuid(2)` / `getgid(2)` / `getegid(2)` 的统一实现。

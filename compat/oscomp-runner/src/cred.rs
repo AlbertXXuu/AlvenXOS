@@ -101,14 +101,7 @@ impl Cred {
         self.euid == 0
     }
 
-    /// `kill(2)` 的权限检查：root 可以发给任何人；否则要求
-    /// real / effective / saved uid 至少有一个与目标一致。
-    pub fn may_signal(&self, target_uid: u32) -> bool {
-        self.euid == 0
-            || self.uid == target_uid
-            || self.euid == target_uid
-            || self.suid == target_uid
-    }
+
 
     /// `setuid(2)`：root 一次改三个 ID；非 root 只能设成已有的
     /// `uid`/`euid`/`suid` 之一。
