@@ -334,6 +334,7 @@ pub struct FdEntry {
     pipe_status: Option<Arc<AtomicU32>>,
     /// Regular overlay files remain open independently of their names.
     pub file: Option<crate::memfs::FileHandle>,
+    pub directory_flags: Option<Arc<Mutex<crate::memfs::InodeFlags>>>,
 }
 
 impl FdEntry {
@@ -349,6 +350,7 @@ impl FdEntry {
             kind,
             file_system: crate::memfs::FileSystem::default(),
             file: None,
+            directory_flags: None,
             special: None,
             mount_writer: None,
             pipe_status,
@@ -360,6 +362,12 @@ impl FdEntry {
             Some(status) => (self.flags & !(O_NONBLOCK | O_APPEND)) | status.load(Ordering::Acquire),
             None => self.flags,
         }
+    }
+
+    pub fn check_attr_change(&self) -> AxResult {
+        if let Some(file) = &self.file { return file.check_attr_change(); }
+        if let Some(flags) = &self.directory_flags { return flags.lock().check_write(false); }
+        Ok(())
     }
 
     pub fn file_metadata(&self) -> Option<crate::memfs::Meta> {
@@ -428,6 +436,7 @@ impl FdEntry {
             mount_writer: self.mount_writer.clone(),
             pipe_status: self.pipe_status.clone(),
             file: self.file.clone(),
+            directory_flags: self.directory_flags.clone(),
         }
     }
 
@@ -856,6 +865,7 @@ impl FdTable {
         if matches!(entry.kind, FdKind::File) && file_system.read_link(&entry.path).is_none() {
             entry.file = file_system.open_file(&entry.path);
         }
+        if matches!(entry.kind, FdKind::Dir) { entry.directory_flags = file_system.directory_flags(&entry.path); }
         entry.file_system = file_system;
         Some(fd)
     }

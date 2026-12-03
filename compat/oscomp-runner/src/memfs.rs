@@ -107,12 +107,44 @@ impl core::fmt::Debug for SpecialNode {
 
 pub enum CreateKind { Regular, Directory, Special { file_type: u32, device: u32 } }
 
+/// Inode flags exposed by the RV64 FS_IOC_GETFLAGS/SETFLAGS ABI.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct InodeFlags(pub u32);
+
+impl InodeFlags {
+    const IMMUTABLE: u32 = 0x10;
+    const APPEND: u32 = 0x20;
+    const NODUMP: u32 = 0x40;
+
+    pub fn set(&mut self, requested: u32, owner: u32, cred: crate::cred::Cred) -> AxResult {
+        if cred.fsuid != owner && cred.euid != 0 { return Err(LinuxError::EPERM.into()); }
+        if requested & !(Self::IMMUTABLE | Self::APPEND | Self::NODUMP) != 0 {
+            return Err(AxError::OperationNotSupported);
+        }
+        if cred.euid != 0 && (requested ^ self.0) & (Self::IMMUTABLE | Self::APPEND) != 0 {
+            return Err(LinuxError::EPERM.into());
+        }
+        self.0 = requested;
+        Ok(())
+    }
+
+    pub fn check_write(self, append: bool) -> AxResult {
+        if self.0 & Self::IMMUTABLE != 0 || self.0 & Self::APPEND != 0 && !append {
+            Err(LinuxError::EPERM.into())
+        } else { Ok(()) }
+    }
+
+    pub fn is_append(self) -> bool { self.0 & Self::APPEND != 0 }
+    fn inherited(self) -> Self { Self(self.0 & Self::NODUMP) }
+}
+
 enum FileData {
     Ext4(String),
     Ram(Vec<u8>),
 }
 
 struct RegularFile {
+    flags: InodeFlags,
     meta: Meta,
     data: FileData,
 }
@@ -147,8 +179,18 @@ impl core::fmt::Debug for FileHandle {
 
 impl FileHandle {
     fn new(meta: Meta, data: FileData) -> Self {
-        Self(Arc::new(Mutex::new(RegularFile { meta, data })))
+        Self(Arc::new(Mutex::new(RegularFile { meta, data, flags: InodeFlags::default() })))
     }
+
+    pub fn flags(&self) -> InodeFlags { self.0.lock().flags }
+
+    pub fn set_flags(&self, requested: u32, cred: crate::cred::Cred) -> AxResult {
+        let mut inode = self.0.lock();
+        let owner = inode.meta.uid;
+        inode.flags.set(requested, owner, cred)
+    }
+
+    pub fn check_attr_change(&self) -> AxResult { self.flags().check_write(false) }
 
     fn same_file(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -184,6 +226,7 @@ impl FileHandle {
 
     pub fn write_at(&self, offset: Option<u64>, bytes: &[u8]) -> AxResult<(usize, u64)> {
         let mut file = self.0.lock();
+        file.flags.check_write(offset.is_none())?;
         let offset = offset.unwrap_or(file.meta.size);
         let start = usize::try_from(offset).map_err(|_| AxError::InvalidInput)?;
         if bytes.is_empty() {
@@ -206,6 +249,7 @@ impl FileHandle {
 
     pub fn truncate(&self, len: usize) -> AxResult {
         let mut file = self.0.lock();
+        file.flags.check_write(false)?;
         if file.meta.size == len as u64 {
             return Ok(());
         }
@@ -233,6 +277,7 @@ impl FileHandle {
 static NEXT_RAM_INO: AtomicU64 = AtomicU64::new(1 << 63);
 
 struct MemFs {
+    dir_flags: BTreeMap<String, Arc<Mutex<InodeFlags>>>,
     special: BTreeMap<String, Arc<SpecialNode>>,
     files: BTreeMap<String, FileHandle>,
     dirs: BTreeSet<String>,
@@ -247,12 +292,18 @@ struct MemFs {
 }
 
 impl MemFs {
+    fn flags(&self, path: &str) -> InodeFlags {
+        if let Some(file) = self.files.get(path) { return file.flags(); }
+        self.dir_flags.get(path).map(|value| *value.lock()).unwrap_or_default()
+    }
     fn install_regular(&mut self, path: &str, data: Vec<u8>, mode: u32, uid: u32, gid: u32) {
         let size = data.len() as u64;
         let meta = Meta { size, blocks: size.div_ceil(512), is_dir: false,
             mode: 0o100000 | (mode & 0o7777), ino: NEXT_RAM_INO.fetch_add(1, Ordering::Relaxed),
             uid, gid, nlink: 1 };
-        self.files.insert(path.into(), FileHandle::new(meta, FileData::Ram(data)));
+        let file = FileHandle::new(meta, FileData::Ram(data));
+        file.0.lock().flags = self.flags(parent_of(path)).inherited();
+        self.files.insert(path.into(), file);
     }
 
     fn new(dirs: BTreeSet<String>) -> Self {
@@ -260,6 +311,7 @@ impl MemFs {
             files: BTreeMap::new(),
             special: BTreeMap::new(),
             dirs,
+            dir_flags: BTreeMap::new(),
             symlinks: BTreeMap::new(),
             modes: BTreeMap::new(),
             owners: BTreeMap::new(),
@@ -934,6 +986,22 @@ impl FileSystem {
         })
     }
 
+    pub fn directory_flags(&self, path: &str) -> Option<Arc<Mutex<InodeFlags>>> {
+        if self.is_vfat() { return None; }
+        let mut fs = self.overlay().lock();
+        Some(fs.dir_flags.entry(path.into()).or_default().clone())
+    }
+
+    pub fn inode_flags(&self, path: &str) -> InodeFlags { self.overlay().lock().flags(path) }
+
+    pub fn check_attr_change(&self, path: &str) -> AxResult {
+        self.inode_flags(path).check_write(false)
+    }
+
+    pub fn check_child_change(&self, child: &str, adding: bool) -> AxResult {
+        self.inode_flags(parent_of(child)).check_write(adding)
+    }
+
     pub fn set_mode(&self, path: &str, mode: u32) {
         if let Some(file) = self.open_file(path) {
             file.set_mode(mode);
@@ -1032,6 +1100,8 @@ impl FileSystem {
         if fs.dirs.contains(path) || fs.files.contains_key(path) || fs.special.contains_key(path) || fs.symlinks.contains_key(path) {
             return if exclusive { Err(AxError::AlreadyExists) } else { Ok(()) };
         }
+        let inherited = fs.flags(parent_of(path));
+        inherited.check_write(true)?;
         if let CreateKind::Special { file_type, device } = kind {
             let node = SpecialNode::new(file_type | (mode & 0o7777), device, cred.fsuid, gid);
             fs.special.insert(path.into(), Arc::new(node));
@@ -1040,6 +1110,8 @@ impl FileSystem {
         }
         if directory {
             fs.dirs.insert(path.into());
+            let flags = inherited.inherited();
+            if flags.0 != 0 { fs.dir_flags.insert(path.into(), Arc::new(Mutex::new(flags))); }
             fs.modes.insert(path.into(), mode & 0o7777);
             fs.owners.insert(path.into(), (cred.fsuid, gid));
         } else {
@@ -1191,6 +1263,8 @@ impl FileSystem {
     }
 
     pub fn check_unlink_parent(&self, path: &str, cred: &crate::cred::Cred) -> AxResult {
+        self.check_child_change(path, false)?;
+        self.check_attr_change(path)?;
         let parent = self.metadata(parent_of(path)).ok_or(AxError::NotFound)?;
         if !parent.is_dir {
             return Err(AxError::NotADirectory);
@@ -1248,6 +1322,7 @@ impl FileSystem {
         {
             return false;
         }
+        g.dir_flags.remove(path);
         g.dirs.remove(path);
         true
     }
@@ -1311,6 +1386,8 @@ impl FileSystem {
         g.modes.remove(new);
         g.owners.remove(new);
         g.removed.remove(new);
+        g.dir_flags.remove(new);
+        move_dir_entries(&mut g.dir_flags, old, new);
         move_dir_names(&mut g.dirs, old, new);
         move_dir_names(&mut g.removed, old, new);
         move_dir_entries(&mut g.files, old, new);

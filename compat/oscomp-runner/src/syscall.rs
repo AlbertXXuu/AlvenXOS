@@ -2051,6 +2051,7 @@ fn sys_mmap(
         {
             return Err(AxError::PermissionDenied);
         }
+        if flags & MAP_SHARED != 0 && map_flags.contains(MappingFlags::WRITE) { entry.check_attr_change()?; }
         Some(entry.read_file().ok_or(AxError::NotFound)?)
     };
 
@@ -3332,7 +3333,8 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
     }
     let pcb = current_pcb();
     let buf = read_user_vec(&pcb.lock(), buf_ptr, count)?;
-    let (written, _) = entry.write_file_at(Some(offset as u64), &buf)?;
+    let position = (entry.flags & O_APPEND == 0).then_some(offset as u64);
+    let (written, _) = entry.write_file_at(position, &buf)?;
     Ok(written as isize)
 }
 
@@ -3595,6 +3597,9 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     let mut fd_table = pcb_guard.fd_table.lock();
     fd_table.free_fd_at_least(0).ok_or(AxError::TooManyOpenFiles)?;
     let existed = file_system.exists(&path);
+    if existed && flags & process::O_PATH == 0 && flags & (O_WRONLY | O_RDWR | O_TRUNC) != 0 {
+        file_system.inode_flags(&path).check_write(flags & (O_APPEND | O_TRUNC) == O_APPEND)?;
+    }
     if flags & (O_WRONLY | O_RDWR | O_TRUNC) != 0 || !existed && flags & O_CREAT != 0 {
         file_system.require_writable()?;
     }
@@ -3791,6 +3796,12 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
             Ok((flags & !O_CLOEXEC) as isize)
         }
         F_SETFL => {
+            if let Some(entry) = fd_table.get(fd) {
+                if entry.effective_flags() & O_APPEND != 0 && arg as u32 & O_APPEND == 0
+                    && entry.file.as_ref().is_some_and(|file| file.flags().is_append()) {
+                    return Err(linux_err(LinuxError::EPERM));
+                }
+            }
             let socket = fd_table.get_socket(fd).cloned();
             fd_table.set_status_flags(fd, arg as u32)?;
             // `O_NONBLOCK` on a socket is not just a descriptor flag: the
@@ -3882,6 +3893,30 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
     }
 
     let entry = fd_entry_of(fd)?;
+    // The command encodes sizeof(long), but Linux copies an int on RV64.
+    const FS_IOC_GETFLAGS: usize = 0x8008_6601;
+    const FS_IOC_SETFLAGS: usize = 0x4008_6602;
+    if matches!(request, FS_IOC_GETFLAGS | FS_IOC_SETFLAGS) {
+        if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        if request == FS_IOC_GETFLAGS {
+            let flags = if let Some(file) = &entry.file { file.flags() }
+                else if let Some(dir) = &entry.directory_flags { *dir.lock() }
+                else { return Err(linux_err(LinuxError::ENOTTY)); };
+            write_user_u32(&guard, arg, flags.0)?;
+        } else {
+            if entry.file.is_none() && entry.directory_flags.is_none() { return Err(linux_err(LinuxError::ENOTTY)); }
+            entry.file_system.require_overlay_mutation()?;
+            let flags = u32::from_ne_bytes(read_user_vec(&guard, arg, 4)?.try_into().unwrap());
+            if let Some(file) = &entry.file { file.set_flags(flags, guard.model.cred)?; }
+            else if let Some(dir) = &entry.directory_flags {
+                let owner = entry.file_metadata().ok_or(AxError::NotFound)?.uid;
+                dir.lock().set(flags, owner, guard.model.cred)?;
+            }
+        }
+        return Ok(0);
+    }
     match request {
         #[cfg(target_arch = "riscv64")]
         crate::drivers::rtc::RTC_RD_TIME => {
@@ -4566,6 +4601,8 @@ fn sys_linkat(
         return Err(linux_err(LinuxError::EXDEV));
     }
     new.file_system.require_overlay_mutation()?;
+    old.file_system.check_attr_change(&old)?;
+    new.file_system.check_child_change(&new, true)?;
     if old.file_system.link(&old, &new) { Ok(0) } else { Err(AxError::Io) }
 }
 
@@ -4609,6 +4646,11 @@ fn sys_renameat(
     if old.name == new.name {
         return Ok(0);
     }
+    old.file_system.check_child_change(&old, false)?;
+    old.file_system.check_attr_change(&old)?;
+    let new_exists = new.file_system.read_link(&new).is_some() || new.file_system.exists(&new);
+    new.file_system.check_child_change(&new, !new_exists)?;
+    if new_exists { new.file_system.check_attr_change(&new)?; }
     if old.file_system.read_link(&old).is_none() && old.file_system.is_dir(&old) {
         old.file_system.rename_directory(&old, &new)?;
         return Ok(0);
@@ -4697,6 +4739,7 @@ fn sys_symlinkat(target_ptr: usize, newdirfd: usize, linkpath_ptr: usize) -> AxR
     };
     let linkpath = resolve_at_nofollow(newdirfd, &linkpath)?;
     linkpath.file_system.require_overlay_mutation()?;
+    linkpath.file_system.check_child_change(&linkpath, true)?;
     let cred = pcb.lock().model.cred;
     if linkpath.file_system.create_symlink_owned(&target, &linkpath, cred.fsuid, cred.fsgid) {
         Ok(0)
@@ -4759,6 +4802,7 @@ fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, _flags: usize) -> Ax
         return Err(AxError::NotFound);
     }
     path.file_system.require_overlay_mutation()?;
+    path.file_system.check_attr_change(&path)?;
     path.file_system.set_mode(&path, mode as u32);
     Ok(0)
 }
@@ -4775,6 +4819,7 @@ fn sys_fchmod(fd: usize, mode: usize) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
     entry.file_system.require_overlay_mutation()?;
+    entry.check_attr_change()?;
     if let Some(file) = &entry.file { file.set_mode(mode as u32); }
     else { entry.file_system.set_mode(&entry.path, mode as u32); }
     Ok(0)
@@ -4796,6 +4841,7 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, owner: usize, group: usize, _flag
     let uid = if owner == usize::MAX { meta.uid } else { owner as u32 };
     let gid = if group == usize::MAX { meta.gid } else { group as u32 };
     path.file_system.require_overlay_mutation()?;
+    path.file_system.check_attr_change(&path)?;
     path.file_system.set_owner(&path, uid, gid);
     Ok(0)
 }
@@ -4812,6 +4858,7 @@ fn sys_fchown(fd: usize, owner: usize, group: usize) -> AxResult<isize> {
     let uid = if owner == usize::MAX { meta.uid } else { owner as u32 };
     let gid = if group == usize::MAX { meta.gid } else { group as u32 };
     entry.file_system.require_overlay_mutation()?;
+    entry.check_attr_change()?;
     if let Some(file) = &entry.file { file.set_owner(uid, gid); }
     else { entry.file_system.set_owner(&entry.path, uid, gid); }
     Ok(0)
