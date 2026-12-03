@@ -9,7 +9,7 @@ extern crate alloc;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use alloc::vec::Vec;
 use axerrno::{AxError, AxResult, LinuxError};
 use axstd::sync::Mutex;
@@ -247,6 +247,8 @@ enum FileData {
 }
 
 struct RegularFile {
+    leases: crate::file_leases::Leases,
+    readers: usize,
     writers: usize,
     executors: usize,
     flags: InodeFlags,
@@ -288,22 +290,53 @@ impl RegularFile {
 pub struct FileHandle(Arc<Mutex<RegularFile>>);
 
 #[derive(Clone, Copy, Debug)]
-pub enum FileUse { Write, Execute }
+pub enum FileUse { Read, Write, Execute }
 
 /// Shared by duplicates, forked processes and any surviving mappings.
 #[derive(Debug)]
 pub struct FileAccess {
     pub file: FileHandle,
     usage: FileUse,
+    pub(crate) lease_signal: AtomicUsize,
 }
 
 impl Drop for FileAccess {
     fn drop(&mut self) {
         let mut inode = self.file.0.lock();
         match self.usage {
+            FileUse::Read => inode.readers -= 1,
             FileUse::Write => inode.writers -= 1,
             FileUse::Execute => inode.executors -= 1,
         }
+        if inode.leases.remove(self as *const Self as usize) { crate::file_leases::wake(); }
+    }
+}
+
+impl FileAccess {
+    pub fn lease_command(self: &Arc<Self>, cmd: usize, arg: usize, fd: usize, pid: usize, fsuid: u32) -> AxResult<isize> {
+        use crate::file_leases as lease;
+        match cmd {
+            lease::GETSIG => return Ok(self.lease_signal.load(Ordering::Acquire) as isize),
+            lease::SETSIG if arg <= 64 => {
+                let mut inode = self.file.0.lock();
+                self.lease_signal.store(arg, Ordering::Release);
+                inode.leases.set_signal(Arc::as_ptr(self) as usize, arg);
+                return Ok(0);
+            }
+            lease::SETSIG => return Err(AxError::InvalidInput),
+            _ => {}
+        }
+        let mut inode = self.file.0.lock();
+        if cmd == lease::GET { return Ok(inode.leases.get(Arc::as_ptr(self) as usize) as isize); }
+        if fsuid != 0 && fsuid != inode.meta.uid { return Err(LinuxError::EACCES.into()); }
+        match arg {
+            lease::READ if inode.writers != 0 => return Err(AxError::WouldBlock),
+            lease::WRITE if inode.readers + inode.writers + inode.executors > 1 => return Err(AxError::WouldBlock),
+            lease::READ | lease::WRITE | lease::UNLOCK => {}
+            _ => return Err(AxError::InvalidInput),
+        }
+        inode.leases.set(Arc::as_ptr(self) as usize, self.lease_signal.load(Ordering::Acquire), pid, fd, arg)?;
+        Ok(0)
     }
 }
 
@@ -315,17 +348,31 @@ impl core::fmt::Debug for FileHandle {
 
 impl FileHandle {
     fn new(meta: Meta, data: FileData) -> Self {
-        Self(Arc::new(Mutex::new(RegularFile { meta, data, writers: 0, executors: 0, flags: InodeFlags::default() })))
+        Self(Arc::new(Mutex::new(RegularFile { meta, data, readers: 0, writers: 0, executors: 0, leases: Default::default(), flags: InodeFlags::default() })))
     }
 
-    pub fn acquire(&self, usage: FileUse) -> AxResult<Arc<FileAccess>> {
-        let mut inode = self.0.lock();
-        match usage {
-            FileUse::Write if inode.executors == 0 => inode.writers += 1,
-            FileUse::Execute if inode.writers == 0 => inode.executors += 1,
-            _ => return Err(LinuxError::ETXTBSY.into()),
+    pub fn acquire(&self, usage: FileUse, nonblocking: bool) -> AxResult<Arc<FileAccess>> {
+        loop {
+            let generation = crate::file_leases::generation();
+            let mut inode = self.0.lock();
+            if matches!(usage, FileUse::Write) && inode.executors != 0
+                || matches!(usage, FileUse::Execute) && inode.writers != 0 {
+                return Err(LinuxError::ETXTBSY.into());
+            }
+            let (blocked, notices) = inode.leases.break_for_open(matches!(usage, FileUse::Write));
+            if !blocked {
+                match usage {
+                    FileUse::Read => inode.readers += 1,
+                    FileUse::Write => inode.writers += 1,
+                    FileUse::Execute => inode.executors += 1,
+                }
+                return Ok(Arc::new(FileAccess { file: self.clone(), usage, lease_signal: AtomicUsize::new(0) }));
+            }
+            drop(inode);
+            for notice in notices { notice.send(); }
+            if nonblocking { return Err(AxError::WouldBlock); }
+            crate::file_leases::wait(generation)?;
         }
-        Ok(Arc::new(FileAccess { file: self.clone(), usage }))
     }
 
     pub fn flags(&self) -> InodeFlags { self.0.lock().flags }

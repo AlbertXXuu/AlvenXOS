@@ -514,7 +514,7 @@ pub struct FdEntry {
     pub file_system: crate::memfs::FileSystem,
     pub special: Option<Arc<crate::memfs::SpecialNode>>,
     pub mount_writer: Option<Arc<crate::memfs::MountWriter>>,
-    pub file_writer: Option<Arc<crate::memfs::FileAccess>>,
+    pub file_access: Option<Arc<crate::memfs::FileAccess>>,
     shared_status: Option<Arc<AtomicU32>>,
     /// Regular overlay files remain open independently of their names.
     pub file: Option<crate::memfs::FileHandle>,
@@ -542,7 +542,7 @@ impl FdEntry {
             directory_flags: None,
             special: None,
             mount_writer: None,
-            file_writer: None,
+            file_access: None,
             shared_status,
         }
     }
@@ -628,7 +628,7 @@ impl FdEntry {
             file_system: self.file_system.clone(),
             special: self.special.clone(),
             mount_writer: self.mount_writer.clone(),
-            file_writer: self.file_writer.clone(),
+            file_access: self.file_access.clone(),
             shared_status: self.shared_status.clone(),
             file: self.file.clone(),
             proc_snapshot: self.proc_snapshot.clone(),

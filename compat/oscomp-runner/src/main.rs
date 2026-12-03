@@ -48,6 +48,7 @@ mod trap;
 // Multi-process support modules
 mod process;
 mod record_locks;
+mod file_leases;
 mod sysv_shm;
 mod elf_loader;
 mod syscall;

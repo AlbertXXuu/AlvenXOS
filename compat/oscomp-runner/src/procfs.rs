@@ -224,7 +224,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
             size: if name.is_empty() { 512 } else { 0 },
         });
     }
-    if matches!(path, "/proc/sys/fs/pipe-user-pages-soft" | "/proc/sys/fs/pipe-max-size") {
+    if matches!(path, "/proc/sys/fs/pipe-user-pages-soft" | "/proc/sys/fs/pipe-max-size" | "/proc/sys/fs/lease-break-time") {
         return Some(ProcEntry { is_dir: false, size: 0 });
     }
     let (name, _) = split(guard, path)?;
@@ -326,7 +326,7 @@ pub fn entries(
         return Some(alloc::vec![(String::from("kernel"), true), (String::from("fs"), true)]);
     }
     if path == "/proc/sys/fs" {
-        return Some(alloc::vec![(String::from("pipe-max-size"), false), (String::from("pipe-user-pages-soft"), false)]);
+        return Some(alloc::vec![(String::from("lease-break-time"), false), (String::from("pipe-max-size"), false), (String::from("pipe-user-pages-soft"), false)]);
     }
     if path == "/proc/sys/kernel" {
         return Some(alloc::vec![
@@ -408,6 +408,9 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
     }
     if path == "/proc/sys/fs/pipe-user-pages-soft" {
         return Some(alloc::format!("{}\n", crate::process::pipe_soft_pages()).into_bytes());
+    }
+    if path == "/proc/sys/fs/lease-break-time" {
+        return Some(alloc::format!("{}\n", crate::file_leases::BREAK_SECONDS).into_bytes());
     }
     if path == "/proc/sys/fs/pipe-max-size" {
         return Some(alloc::format!("{}\n", crate::process::PIPE_MAX_SIZE).into_bytes());

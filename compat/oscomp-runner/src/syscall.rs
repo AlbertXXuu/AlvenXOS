@@ -1226,7 +1226,7 @@ impl ExecImage {
     fn open(fs: &memfs::FileSystem, path: &str, cred: &crate::cred::Cred) -> AxResult<Option<Self>> {
         let (bytes, backing) = if let Some(file) = fs.open_file(path) {
             file.metadata().check_execute(cred)?;
-            let access = file.acquire(memfs::FileUse::Execute)?;
+            let access = file.acquire(memfs::FileUse::Execute, false)?;
             let bytes = file.read_all().ok_or(AxError::NotFound)?;
             (Arc::new(bytes), process::ExecBacking::File(access))
         } else {
@@ -2032,7 +2032,7 @@ fn sys_mmap(
         }
         offset.checked_add(aligned_length).ok_or(LinuxError::EOVERFLOW)?;
         mapped_file = Some((entry.file_system.mapping_device(), entry.file_metadata().map_or(0, |m| m.ino),
-                            entry.path.clone(), entry.file_writer.clone()));
+                            entry.path.clone(), entry.file_access.clone()));
         if flags & MAP_SHARED == 0 {
             Some(entry.read_file_at(offset as u64, aligned_length)?)
         } else {
@@ -3893,19 +3893,33 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     let file = file_system.open_file(&path);
     let writable = flags & process::O_PATH == 0 && flags & (O_WRONLY | O_RDWR) != 0;
     let truncate = flags & process::O_PATH == 0 && flags & O_TRUNC != 0;
-    let writer = if writable || truncate {
-        file.as_ref().map(|inode| inode.acquire(memfs::FileUse::Write)).transpose()?
-    } else { None };
+    // A lease holder can share this table and must be able to release its
+    // lease while we sleep. The resolved inode stays pinned across the wait.
+    drop(fd_table);
+    drop(pcb_guard);
+    let nonblocking = flags & process::O_NONBLOCK != 0;
+    let mut access = match &file {
+        Some(inode) if flags & process::O_PATH == 0 => {
+            let usage = if writable || truncate { memfs::FileUse::Write } else { memfs::FileUse::Read };
+            Some(inode.acquire(usage, nonblocking)?)
+        }
+        _ => None,
+    };
     if truncate {
         file_system.truncate_checked(&path, file.as_ref(), 0, |_| Ok(()))?;
+        if !writable {
+            if let Some(inode) = &file { access = Some(inode.acquire(memfs::FileUse::Read, nonblocking)?); }
+        }
     }
 
+    let pcb_guard = pcb.lock();
+    let mut fd_table = pcb_guard.fd_table.lock();
     let fd = fd_table.alloc_entry(flags, path, FdKind::File).ok_or(AxError::TooManyOpenFiles)?;
     if let Some(entry) = fd_table.get_mut(fd) {
         entry.file = file;
         entry.file_system = file_system;
         entry.mount_writer = mount_writer;
-        if writable { entry.file_writer = writer; }
+        entry.file_access = access;
         if flags & O_APPEND != 0 {
             *entry.offset.lock() = meta.size;
         }
@@ -3983,6 +3997,17 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
     const F_GETPIPE_SZ: usize = 1032;
     const FD_CLOEXEC: u32 = 1;
 
+    if matches!(cmd, crate::file_leases::SET | crate::file_leases::GET | crate::file_leases::SETSIG | crate::file_leases::GETSIG) {
+        let entry = fd_entry_of(fd)?;
+        if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
+        let Some(access) = entry.file_access else {
+            return if cmd == crate::file_leases::GET { Ok(crate::file_leases::UNLOCK as isize) }
+                else { Err(AxError::InvalidInput) };
+        };
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        return access.lease_command(cmd, arg, fd, guard.tgid, guard.model.cred.fsuid);
+    }
     if matches!(cmd, crate::record_locks::GET | crate::record_locks::SET | crate::record_locks::SET_WAIT) {
         return crate::record_locks::fcntl(fd, cmd, arg);
     }
@@ -5333,6 +5358,7 @@ fn sys_truncate(path_ptr: usize, length: usize) -> AxResult<isize> {
     if meta.mode & 0o170000 != S_IFREG { return Err(AxError::InvalidInput); }
     path.file_system.require_writable()?;
     if !meta.allows(&pcb.lock().model.cred, 2) { return Err(AxError::PermissionDenied); }
+    let _write = file.as_ref().map(|inode| inode.acquire(memfs::FileUse::Write, false)).transpose()?;
     truncate_inode(&path.file_system, &path, file.as_ref(), length)
 }
 
