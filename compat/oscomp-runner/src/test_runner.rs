@@ -347,7 +347,10 @@ impl Suite<'_> {
                 Some(case) if suite == "lmbench" && matches!(
                     line.strip_prefix("./lmbench_all lat_proc -P 1 "), Some("exec" | "shell")
                 ) => {
-                    if !self.prepare_lmbench_exec() {
+                    // The original script copies its plain shell launcher
+                    // immediately before the shell case. Let ash interpret that
+                    // copy via its normal /proc/self/exe fallback.
+                    if line.ends_with(" exec") && !self.prepare_lmbench_exec() {
                         record(&case, "fail", None);
                         continue;
                     }
