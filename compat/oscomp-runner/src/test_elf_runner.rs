@@ -230,6 +230,7 @@ fn run_elf_test_inner(
         suspend_saved_mask: None,
         sig_stack: Arc::new(Mutex::new(process::SigStackInfo::default())),
         wait_queue: Arc::new(axtask::WaitQueue::new()),
+        vfork_completion: None,
         capture_output: false,
         output_buf: Arc::new(Mutex::new(alloc::vec::Vec::new())),
         model,

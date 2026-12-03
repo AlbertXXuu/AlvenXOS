@@ -14,7 +14,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use axmm::AddrSpace;
 use axstd::sync::Mutex;
 use memory_addr::{PAGE_SIZE_4K, VirtAddr};
@@ -202,6 +202,27 @@ impl Drop for MemPipe {
 impl core::fmt::Debug for MemPipe {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("MemPipe")
+    }
+}
+
+/// A CLONE_VFORK caller can reuse the child's stack only after exec or exit.
+pub struct VforkCompletion {
+    released: AtomicBool,
+    waiters: axtask::WaitQueue,
+}
+
+impl VforkCompletion {
+    pub fn new() -> Self {
+        Self { released: AtomicBool::new(false), waiters: axtask::WaitQueue::new() }
+    }
+
+    pub fn wait(&self) {
+        self.waiters.wait_until(|| self.released.load(Ordering::Acquire));
+    }
+
+    pub fn release(&self) {
+        self.released.store(true, Ordering::Release);
+        self.waiters.notify_all(false);
     }
 }
 
@@ -674,6 +695,7 @@ pub struct ProcessControlBlock {
     /// It is kept behind an `Arc` so waiters can clone it out of the PCB lock
     /// and block *without* holding the PCB lock.
     pub wait_queue: Arc<axtask::WaitQueue>,
+    pub vfork_completion: Option<Arc<VforkCompletion>>,
 
     // Signal handling
     /// Signal action table (indexed by signal number - 1).
@@ -1606,7 +1628,7 @@ impl Default for ProcessManager {
 /// 阶段 5：`ppid` 是父**进程**的 TGID，所以线程退出时唤醒的也是父进程
 /// 挂在 leader PCB 上的那个等待队列（线程共享 leader 的 `wait_queue`）。
 pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signal: usize) {
-    let (pid, ppid, own_wait_queue) = {
+    let (pid, ppid, own_wait_queue, vfork) = {
         let mut guard = pcb.lock();
         if guard.state == ProcessState::Exited {
             return;
@@ -1614,8 +1636,9 @@ pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_s
         guard.state = ProcessState::Exited;
         guard.exit_code = exit_code;
         guard.exit_signal = exit_signal;
-        (guard.pid, guard.ppid, guard.wait_queue.clone())
+        (guard.pid, guard.ppid, guard.wait_queue.clone(), guard.vfork_completion.take())
     };
+    if let Some(vfork) = vfork { vfork.release(); }
 
     // Re-parent the surviving children onto init (PID 1): they must never stay
     // attached to a dead parent, otherwise nobody can ever reap them. This is
@@ -2141,6 +2164,7 @@ pub fn create_init_process(
         suspend_saved_mask: None,
         sig_stack: Arc::new(Mutex::new(SigStackInfo::default())),
         wait_queue: Arc::new(axtask::WaitQueue::new()),
+        vfork_completion: None,
         capture_output: false,
         output_buf: Arc::new(Mutex::new(Vec::new())),
         model: init_model,

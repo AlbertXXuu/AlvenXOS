@@ -285,7 +285,7 @@ pub const CLONE_PIDFD:    u64 = 0x1000;
 pub const CLONE_PARENT:   u64 = 0x8000;
 pub const CLONE_THREAD:   u64 = 0x10000;
 pub const CLONE_SYSVSEM:  u64 = 0x40000;
-pub const CLONE_VFORK:    u64 = 0x40000000;
+pub const CLONE_VFORK:    u64 = 0x4000;
 
 // ============================================================
 // Syscall dispatcher
@@ -627,7 +627,7 @@ fn current_tgid() -> Pid {
 /// file descriptor table, and other resources.
 /// Returns 0 to the child, child's PID to the parent.
 fn sys_fork() -> AxResult<isize> {
-    sys_fork_with_stack(0, crate::task::SIGCHLD, false)
+    sys_fork_with_stack(0, crate::task::SIGCHLD, false, None)
 }
 
 fn copy_user_pages(
@@ -655,7 +655,9 @@ fn copy_user_pages(
     Ok(())
 }
 
-fn sys_fork_with_stack(stack: usize, parent_signal: usize, share_fs: bool) -> AxResult<isize> {
+fn sys_fork_with_stack(
+    stack: usize, parent_signal: usize, share_fs: bool, vfork: Option<Arc<process::VforkCompletion>>,
+) -> AxResult<isize> {
     // 阶段 5：孩子属于"进程"，所以子进程的 `ppid` 是父进程的 TGID（从 worker
     // 线程 fork 出来的孩子，父进程仍然是整个线程组）。资源仍然从调用者自己的
     // PCB 上读：同一线程组的 PCB 共享同一批 `Arc`。
@@ -761,6 +763,7 @@ fn sys_fork_with_stack(stack: usize, parent_signal: usize, share_fs: bool) -> Ax
         suspend_saved_mask: None,
         sig_stack: Arc::new(axstd::sync::Mutex::new(*parent.sig_stack.lock())),
         wait_queue: Arc::new(axtask::WaitQueue::new()),
+        vfork_completion: vfork.clone(),
         capture_output: false,
         output_buf: Arc::new(axstd::sync::Mutex::new(alloc::vec::Vec::new())),
         model: parent.model.fork_copy(),
@@ -805,6 +808,7 @@ fn sys_fork_with_stack(stack: usize, parent_signal: usize, share_fs: bool) -> Ax
 
     // Spawn the child task
     axtask::spawn_task(child_task);
+    if let Some(vfork) = vfork { vfork.wait(); }
 
     // 阶段 0：观测 fork 结果
     crate::trace_log!("fork: parent={} child={} stack={:#x}", parent_pid, child_pid, stack);
@@ -880,8 +884,9 @@ fn sys_clone(
         return Err(AxError::InvalidInput);
     }
     let is_thread = flags & CLONE_THREAD as usize != 0;
+    let vfork = (flags & CLONE_VFORK as usize != 0).then(|| Arc::new(process::VforkCompletion::new()));
     if !is_thread && flags & CLONE_VM as usize == 0 {
-        return sys_fork_with_stack(stack, flags & 0xff, flags & CLONE_FS as usize != 0);
+        return sys_fork_with_stack(stack, flags & 0xff, flags & CLONE_FS as usize != 0, vfork);
     }
 
     // Thread-like clone: share the address space, fd table and cwd.
@@ -1000,6 +1005,7 @@ fn sys_clone(
         // 线程共享 leader 的等待队列：`mark_exited` 唤醒的是父进程（TGID）挂在
         // leader PCB 上的那个队列，组里任何一个线程在 `wait4()` 里睡觉都要能被
         // 同一次 `notify_all()` 叫醒。
+        vfork_completion: vfork.clone(),
         wait_queue: if is_thread {
             parent.wait_queue.clone()
         } else {
@@ -1050,6 +1056,7 @@ fn sys_clone(
     // new thread starts with the creator's value).
     task.set_nice(current_nice() as isize);
     axtask::spawn_task(task);
+    if let Some(vfork) = vfork { vfork.wait(); }
 
     Ok(child_pid as isize)
 }
@@ -1427,7 +1434,7 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         )
     })?;
 
-    {
+    let vfork = {
         let mut guard = pcb.lock();
         // 维度一/三：`execve` 保留什么 —— 凭证、rlimit、会话、nice、
         // subreaper、CPU 记账都跨 exec 存活；停机状态清空；ptrace 追踪关系
@@ -1486,7 +1493,9 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         }
         *guard.sig_stack.lock() = process::SigStackInfo::default();
         guard.pending_signals.lock().clear();
-    }
+        guard.vfork_completion.take()
+    };
+    if let Some(vfork) = vfork { vfork.release(); }
 
     // The new address space maps the trap-context page at the default
     // location again; tell this task (and only this task) about it.
