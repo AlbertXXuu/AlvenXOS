@@ -189,6 +189,46 @@ pub fn mount_covers_path(path: &str) -> bool {
     MOUNTS.lock().keys().any(|point| under(point, path))
 }
 
+/// Supply the RV64 userland loader missing from the competition root, without
+/// replacing a loader supplied by the mounted operating-system image.
+#[cfg(target_arch = "riscv64")]
+pub fn install_musl_loaders() {
+    use axstd::io::Read;
+
+    const HARD: &str = "/lib/ld-musl-riscv64.so.1";
+    const SOFT: &str = "/lib/ld-musl-riscv64-sf.so.1";
+    const DISK_LIBC: &str = "/musl/lib/libc.so";
+    let mut ehdr = [0u8; 64];
+    let disk_abi = axstd::fs::File::open(DISK_LIBC).ok().and_then(|mut file| {
+        file.read_exact(&mut ehdr).ok()?;
+        // ELF64, little-endian, ET_DYN, EM_RISCV, EF_RISCV_FLOAT_ABI.
+        if ehdr.starts_with(b"\x7fELF\x02\x01") && ehdr[16..20] == [3, 0, 243, 0] {
+            Some(ehdr[48] & 6)
+        } else {
+            None
+        }
+    });
+    let mut root = root_fs().lock();
+    for (path, flags) in [(HARD, 4), (SOFT, 0)] {
+        if axstd::fs::metadata(path).is_ok() {
+            continue;
+        }
+        let name = path.trim_start_matches("/lib/");
+        if let Some(target) = ["/musl/lib", "/usr/lib", "/lib64"].iter()
+            .map(|dir| alloc::format!("{dir}/{name}"))
+            .find(|candidate| axstd::fs::metadata(candidate).is_ok())
+        {
+            root.symlinks.insert(path.into(), target);
+        } else if disk_abi == Some(flags) {
+            root.symlinks.insert(path.into(), DISK_LIBC.into());
+        } else if path == HARD {
+            let loader = include_bytes!(concat!(env!("OUT_DIR"), "/ld-musl-riscv64.so.1"));
+            root.files.insert(path.into(), loader.to_vec());
+            root.modes.insert(path.into(), 0o755);
+        }
+    }
+}
+
 fn root_fs() -> &'static Mutex<MemFs> {
     if !MEMFS.is_inited() {
         let mut dirs = BTreeSet::new();

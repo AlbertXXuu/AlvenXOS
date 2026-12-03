@@ -246,6 +246,9 @@ fn main() {
     // It uses the read-only ext4_view adapter in `myfs.rs`.
     println!("Filesystem ready (ext4 read-only via ext4_view).");
 
+    #[cfg(target_arch = "riscv64")]
+    crate::memfs::install_musl_loaders();
+
     // Run all test suites
     crate::test_runner::run_all_tests();
 
