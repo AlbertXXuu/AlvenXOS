@@ -3902,17 +3902,21 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
         let guard = pcb.lock();
         if request == FS_IOC_GETFLAGS {
             let flags = if let Some(file) = &entry.file { file.flags() }
-                else if let Some(dir) = &entry.directory_flags { *dir.lock() }
+                else if let Some(dir) = &entry.directory_flags { dir.lock().flags }
                 else { return Err(linux_err(LinuxError::ENOTTY)); };
             write_user_u32(&guard, arg, flags.0)?;
         } else {
             if entry.file.is_none() && entry.directory_flags.is_none() { return Err(linux_err(LinuxError::ENOTTY)); }
             entry.file_system.require_overlay_mutation()?;
             let flags = u32::from_ne_bytes(read_user_vec(&guard, arg, 4)?.try_into().unwrap());
-            if let Some(file) = &entry.file { file.set_flags(flags, guard.model.cred)?; }
+            let cred = guard.model.cred;
+            drop(guard);
+            let _attributes = entry.file_system.attribute_lock().lock();
+            if let Some(file) = &entry.file { file.set_flags(flags, cred)?; }
             else if let Some(dir) = &entry.directory_flags {
-                let owner = entry.file_metadata().ok_or(AxError::NotFound)?.uid;
-                dir.lock().set(flags, owner, guard.model.cred)?;
+                let mut dir = dir.lock();
+                let owner = dir.owner;
+                dir.flags.set(flags, owner, cred)?;
             }
         }
         return Ok(0);
@@ -4613,6 +4617,8 @@ fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<isize> 
     if flags & !AT_REMOVEDIR != 0 {
         return Err(AxError::InvalidInput);
     }
+    let cred = pcb.lock().model.cred;
+    let _attributes = path.file_system.attribute_lock().lock();
     let is_link = path.file_system.read_link(&path).is_some();
     let is_dir = !is_link && path.file_system.is_dir(&path);
     if flags & AT_REMOVEDIR != 0 {
@@ -4622,14 +4628,14 @@ fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<isize> 
         if !is_dir {
             return Err(AxError::NotADirectory);
         }
-        path.file_system.check_unlink_parent(&path, &pcb.lock().model.cred)?;
+        path.file_system.check_unlink_parent(&path, &cred)?;
         path.file_system.require_overlay_mutation()?;
         if path.file_system.remove_dir(&path) { Ok(0) } else { Err(AxError::DirectoryNotEmpty) }
     } else {
         if is_dir {
             return Err(AxError::IsADirectory);
         }
-        path.file_system.check_unlink_parent(&path, &pcb.lock().model.cred)?;
+        path.file_system.check_unlink_parent(&path, &cred)?;
         path.file_system.require_overlay_mutation()?;
         if path.file_system.remove_file(&path) { Ok(0) } else { Err(AxError::NotFound) }
     }
@@ -4669,6 +4675,7 @@ fn sys_linkat(
         return Err(linux_err(LinuxError::EXDEV));
     }
     new.file_system.require_overlay_mutation()?;
+    let _attributes = new.file_system.attribute_lock().lock();
     old.file_system.check_attr_change(&old)?;
     new.file_system.check_child_change(&new, true)?;
     if old.file_system.link(&old, &new) { Ok(0) } else { Err(AxError::Io) }
@@ -4714,6 +4721,7 @@ fn sys_renameat(
     if old.name == new.name {
         return Ok(0);
     }
+    let _attributes = old.file_system.attribute_lock().lock();
     old.file_system.check_child_change(&old, false)?;
     old.file_system.check_attr_change(&old)?;
     let new_exists = new.file_system.read_link(&new).is_some() || new.file_system.exists(&new);
@@ -4807,8 +4815,9 @@ fn sys_symlinkat(target_ptr: usize, newdirfd: usize, linkpath_ptr: usize) -> AxR
     };
     let linkpath = resolve_at_nofollow(newdirfd, &linkpath)?;
     linkpath.file_system.require_overlay_mutation()?;
-    linkpath.file_system.check_child_change(&linkpath, true)?;
     let cred = pcb.lock().model.cred;
+    let _attributes = linkpath.file_system.attribute_lock().lock();
+    linkpath.file_system.check_child_change(&linkpath, true)?;
     if linkpath.file_system.create_symlink_owned(&target, &linkpath, cred.fsuid, cred.fsgid) {
         Ok(0)
     } else if linkpath.file_system.exists(&linkpath) {
@@ -4871,7 +4880,7 @@ fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, _flags: usize) -> Ax
     }
     path.file_system.require_overlay_mutation()?;
     path.file_system.check_attr_change(&path)?;
-    path.file_system.set_mode(&path, mode as u32);
+    path.file_system.set_mode(&path, mode as u32)?;
     Ok(0)
 }
 
@@ -4888,8 +4897,8 @@ fn sys_fchmod(fd: usize, mode: usize) -> AxResult<isize> {
     }
     entry.file_system.require_overlay_mutation()?;
     entry.check_attr_change()?;
-    if let Some(file) = &entry.file { file.set_mode(mode as u32); }
-    else { entry.file_system.set_mode(&entry.path, mode as u32); }
+    if let Some(file) = &entry.file { file.set_mode(mode as u32)?; }
+    else { entry.file_system.set_mode(&entry.path, mode as u32)?; }
     Ok(0)
 }
 
@@ -4910,7 +4919,7 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, owner: usize, group: usize, _flag
     let gid = if group == usize::MAX { meta.gid } else { group as u32 };
     path.file_system.require_overlay_mutation()?;
     path.file_system.check_attr_change(&path)?;
-    path.file_system.set_owner(&path, uid, gid);
+    path.file_system.set_owner(&path, uid, gid)?;
     Ok(0)
 }
 
@@ -4927,8 +4936,8 @@ fn sys_fchown(fd: usize, owner: usize, group: usize) -> AxResult<isize> {
     let gid = if group == usize::MAX { meta.gid } else { group as u32 };
     entry.file_system.require_overlay_mutation()?;
     entry.check_attr_change()?;
-    if let Some(file) = &entry.file { file.set_owner(uid, gid); }
-    else { entry.file_system.set_owner(&entry.path, uid, gid); }
+    if let Some(file) = &entry.file { file.set_owner(uid, gid)?; }
+    else { entry.file_system.set_owner(&entry.path, uid, gid)?; }
     Ok(0)
 }
 

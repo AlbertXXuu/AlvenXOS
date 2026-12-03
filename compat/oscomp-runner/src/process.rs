@@ -334,7 +334,7 @@ pub struct FdEntry {
     pipe_status: Option<Arc<AtomicU32>>,
     /// Regular overlay files remain open independently of their names.
     pub file: Option<crate::memfs::FileHandle>,
-    pub directory_flags: Option<Arc<Mutex<crate::memfs::InodeFlags>>>,
+    pub directory_flags: Option<Arc<Mutex<crate::memfs::DirectoryFlags>>>,
 }
 
 impl FdEntry {
@@ -366,7 +366,7 @@ impl FdEntry {
 
     pub fn check_attr_change(&self) -> AxResult {
         if let Some(file) = &self.file { return file.check_attr_change(); }
-        if let Some(flags) = &self.directory_flags { return flags.lock().check_write(false); }
+        if let Some(flags) = &self.directory_flags { return flags.lock().flags.check_write(false); }
         Ok(())
     }
 

@@ -161,6 +161,13 @@ pub enum CreateKind { Regular, Directory, Special { file_type: u32, device: u32 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct InodeFlags(pub u32);
 
+/// Open directory descriptors keep this instance across rename and unlink.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct DirectoryFlags {
+    pub flags: InodeFlags,
+    pub owner: u32,
+}
+
 impl InodeFlags {
     const IMMUTABLE: u32 = 0x10;
     const APPEND: u32 = 0x20;
@@ -170,6 +177,11 @@ impl InodeFlags {
         if cred.fsuid != owner && cred.euid != 0 { return Err(LinuxError::EPERM.into()); }
         if requested & !(Self::IMMUTABLE | Self::APPEND | Self::NODUMP) != 0 {
             return Err(AxError::OperationNotSupported);
+        }
+        // While the immutable bit remains set, even a privileged caller
+        // must leave the rest of the inode attributes unchanged.
+        if self.0 & requested & Self::IMMUTABLE != 0 && requested != self.0 {
+            return Err(LinuxError::EPERM.into());
         }
         if cred.euid != 0 && (requested ^ self.0) & (Self::IMMUTABLE | Self::APPEND) != 0 {
             return Err(LinuxError::EPERM.into());
@@ -321,21 +333,26 @@ impl FileHandle {
         Ok(())
     }
 
-    pub fn set_mode(&self, mode: u32) {
-        self.0.lock().meta.mode = 0o100000 | (mode & 0o7777);
+    pub fn set_mode(&self, mode: u32) -> AxResult {
+        let mut inode = self.0.lock();
+        inode.flags.check_write(false)?;
+        inode.meta.mode = 0o100000 | (mode & 0o7777);
+        Ok(())
     }
 
-    pub fn set_owner(&self, uid: u32, gid: u32) {
+    pub fn set_owner(&self, uid: u32, gid: u32) -> AxResult {
         let mut file = self.0.lock();
+        file.flags.check_write(false)?;
         file.meta.uid = uid;
         file.meta.gid = gid;
+        Ok(())
     }
 }
 
 static NEXT_RAM_INO: AtomicU64 = AtomicU64::new(1 << 63);
 
 struct MemFs {
-    dir_flags: BTreeMap<String, Arc<Mutex<InodeFlags>>>,
+    dir_flags: BTreeMap<String, Arc<Mutex<DirectoryFlags>>>,
     path_times: BTreeMap<String, FileTimes>,
     special: BTreeMap<String, Arc<SpecialNode>>,
     files: BTreeMap<String, FileHandle>,
@@ -353,7 +370,7 @@ struct MemFs {
 impl MemFs {
     fn flags(&self, path: &str) -> InodeFlags {
         if let Some(file) = self.files.get(path) { return file.flags(); }
-        self.dir_flags.get(path).map(|value| *value.lock()).unwrap_or_default()
+        self.dir_flags.get(path).map(|value| value.lock().flags).unwrap_or_default()
     }
     fn install_regular(&mut self, path: &str, data: Vec<u8>, mode: u32, uid: u32, gid: u32) {
         let size = data.len() as u64;
@@ -383,7 +400,10 @@ impl MemFs {
 static MEMFS: LazyInit<Mutex<MemFs>> = LazyInit::new();
 static MOUNTS: Mutex<BTreeMap<String, Arc<Mount>>> = Mutex::new(BTreeMap::new());
 
+static ROOT_ATTR_LOCK: Mutex<()> = Mutex::new(());
+
 struct Mount {
+    attr_lock: Mutex<()>,
     path: String,
     fs: Mutex<MemFs>,
     kind: &'static str,
@@ -455,6 +475,7 @@ fn insert_mount(target: &str, kind: &'static str, readonly: bool, vfat: Option<c
     mounts.insert(
         target.to_string(),
         Arc::new(Mount {
+            attr_lock: Mutex::new(()),
             path: target.to_string(),
             fs: Mutex::new(fs),
             kind,
@@ -1064,10 +1085,19 @@ impl FileSystem {
         })
     }
 
-    pub fn directory_flags(&self, path: &str) -> Option<Arc<Mutex<InodeFlags>>> {
+    // Namespace changes check several inodes. Serialize them with SETFLAGS
+    // so the decision and directory entry update form a single operation.
+    pub fn attribute_lock(&self) -> &Mutex<()> {
+        self.0.as_ref().map_or(&ROOT_ATTR_LOCK, |mount| &mount.attr_lock)
+    }
+
+    pub fn directory_flags(&self, path: &str) -> Option<Arc<Mutex<DirectoryFlags>>> {
         if self.is_vfat() { return None; }
         let mut fs = self.overlay().lock();
-        Some(fs.dir_flags.entry(path.into()).or_default().clone())
+        let owner = fs.owners.get(path).map_or(0, |(uid, _)| *uid);
+        Some(fs.dir_flags.entry(path.into()).or_insert_with(||
+            Arc::new(Mutex::new(DirectoryFlags { flags: InodeFlags::default(), owner }))
+        ).clone())
     }
 
     pub fn inode_flags(&self, path: &str) -> InodeFlags { self.overlay().lock().flags(path) }
@@ -1080,26 +1110,23 @@ impl FileSystem {
         self.inode_flags(parent_of(child)).check_write(adding)
     }
 
-    pub fn set_mode(&self, path: &str, mode: u32) {
-        if let Some(file) = self.open_file(path) {
-            file.set_mode(mode);
-        } else {
-            self.overlay()
-                .lock()
-                .modes
-                .insert(path.to_string(), mode & 0o7777);
-        }
+    pub fn set_mode(&self, path: &str, mode: u32) -> AxResult {
+        if let Some(file) = self.open_file(path) { return file.set_mode(mode); }
+        let _attributes = self.attribute_lock().lock();
+        let mut fs = self.overlay().lock();
+        fs.flags(path).check_write(false)?;
+        fs.modes.insert(path.into(), mode & 0o7777);
+        Ok(())
     }
 
-    pub fn set_owner(&self, path: &str, uid: u32, gid: u32) {
-        if let Some(file) = self.open_file(path) {
-            file.set_owner(uid, gid);
-        } else {
-            self.overlay()
-                .lock()
-                .owners
-                .insert(path.to_string(), (uid, gid));
-        }
+    pub fn set_owner(&self, path: &str, uid: u32, gid: u32) -> AxResult {
+        if let Some(file) = self.open_file(path) { return file.set_owner(uid, gid); }
+        let _attributes = self.attribute_lock().lock();
+        let mut fs = self.overlay().lock();
+        fs.flags(path).check_write(false)?;
+        if let Some(dir) = fs.dir_flags.get(path) { dir.lock().owner = uid; }
+        fs.owners.insert(path.into(), (uid, gid));
+        Ok(())
     }
 
     pub fn check_special_parent(&self, path: &str, cred: crate::cred::Cred, remove: bool) -> AxResult {
@@ -1174,6 +1201,7 @@ impl FileSystem {
         if !directory && cred.fsuid != 0 && cred.fsgid != gid && mode & 0o010 != 0 {
             mode &= !0o2000;
         }
+        let _attributes = self.attribute_lock().lock();
         let mut fs = self.overlay().lock();
         if fs.dirs.contains(path) || fs.files.contains_key(path) || fs.special.contains_key(path) || fs.symlinks.contains_key(path) {
             return if exclusive { Err(AxError::AlreadyExists) } else { Ok(()) };
@@ -1189,7 +1217,7 @@ impl FileSystem {
         if directory {
             fs.dirs.insert(path.into());
             let flags = inherited.inherited();
-            if flags.0 != 0 { fs.dir_flags.insert(path.into(), Arc::new(Mutex::new(flags))); }
+            if flags.0 != 0 { fs.dir_flags.insert(path.into(), Arc::new(Mutex::new(DirectoryFlags { flags, owner: cred.fsuid }))); }
             fs.modes.insert(path.into(), mode & 0o7777);
             fs.owners.insert(path.into(), (cred.fsuid, gid));
         } else {
