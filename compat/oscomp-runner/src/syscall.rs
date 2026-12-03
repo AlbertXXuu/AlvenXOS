@@ -4729,7 +4729,7 @@ fn sys_utimensat(dirfd: usize, path_ptr: usize, times_ptr: usize, flags: usize) 
         if !matches!(entry.kind, FdKind::Dir | FdKind::File) { return Err(AxError::OperationNotSupported); }
         entry.file_system.set_times(&entry.path, &update, &cred)?;
     } else {
-        if path_ptr == 0 { return Err(AxError::BadFileDescriptor); }
+        if path_ptr == 0 { return Err(AxError::BadAddress); }
         let path = resolve_at_with(dirfd, if path.is_empty() { "." } else { &path }, flags & NOFOLLOW == 0)?;
         path.file_system.set_times(&path, &update, &cred)?;
     }
@@ -7013,6 +7013,7 @@ fn sys_setfsuid(uid: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let mut guard = pcb.lock();
     let old = guard.model.cred.fsuid;
+    if uid as u32 == u32::MAX { return Ok(old as isize); }
     if guard.model.cred.is_root() || uid as u32 == guard.model.cred.uid
         || uid as u32 == guard.model.cred.euid
         || uid as u32 == guard.model.cred.suid
@@ -7027,6 +7028,7 @@ fn sys_setfsgid(gid: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let mut guard = pcb.lock();
     let old = guard.model.cred.fsgid;
+    if gid as u32 == u32::MAX { return Ok(old as isize); }
     if guard.model.cred.is_root() || gid as u32 == guard.model.cred.gid
         || gid as u32 == guard.model.cred.egid
         || gid as u32 == guard.model.cred.sgid
