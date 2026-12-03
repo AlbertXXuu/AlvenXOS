@@ -171,9 +171,9 @@ impl Log for Logger {
 
         cfg_if::cfg_if! {
             if #[cfg(feature = "std")] {
-                __print_impl(with_color!(
+                ax_println!("{}", with_color!(
                     ColorCode::White,
-                    "[{time} {path}:{line}] {args}\n",
+                    "[{time} {path}:{line}] {args}",
                     time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.6f"),
                     path = path,
                     line = line,
@@ -186,9 +186,9 @@ impl Log for Logger {
                 if let Some(cpu_id) = cpu_id {
                     if let Some(tid) = tid {
                         // show CPU ID and task ID
-                        __print_impl(with_color!(
+                        ax_println!("{}", with_color!(
                             ColorCode::White,
-                            "[{:>3}.{:06} {cpu_id}:{tid} {path}:{line}] {args}\n",
+                            "[{:>3}.{:06} {cpu_id}:{tid} {path}:{line}] {args}",
                             now.as_secs(),
                             now.subsec_micros(),
                             cpu_id = cpu_id,
@@ -199,9 +199,9 @@ impl Log for Logger {
                         ));
                     } else {
                         // show CPU ID only
-                        __print_impl(with_color!(
+                        ax_println!("{}", with_color!(
                             ColorCode::White,
-                            "[{:>3}.{:06} {cpu_id} {path}:{line}] {args}\n",
+                            "[{:>3}.{:06} {cpu_id} {path}:{line}] {args}",
                             now.as_secs(),
                             now.subsec_micros(),
                             cpu_id = cpu_id,
@@ -212,9 +212,9 @@ impl Log for Logger {
                     }
                 } else {
                     // neither CPU ID nor task ID is shown
-                    __print_impl(with_color!(
+                    ax_println!("{}", with_color!(
                         ColorCode::White,
-                        "[{:>3}.{:06} {path}:{line}] {args}\n",
+                        "[{:>3}.{:06} {path}:{line}] {args}",
                         now.as_secs(),
                         now.subsec_micros(),
                         path = path,
