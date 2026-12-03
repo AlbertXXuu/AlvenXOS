@@ -764,6 +764,7 @@ fn sys_fork_with_stack(
         cwd: if share_fs { parent.cwd.clone() } else { Arc::new(Mutex::new(parent.cwd.lock().clone())) },
         umask: if share_fs { parent.umask.clone() } else { Arc::new(AtomicUsize::new(parent.umask.load(Ordering::Relaxed))) },
         exe_path: Arc::new(axstd::sync::Mutex::new(parent.exe_path.lock().clone())),
+        exe_backing: parent.exe_backing.clone(),
         argv: Arc::new(axstd::sync::Mutex::new(parent.argv.lock().clone())),
         children: Arc::new(axstd::sync::Mutex::new(Vec::new())),
         thread_group: Arc::new(axstd::sync::Mutex::new(process::ThreadGroup::new_child(
@@ -1014,6 +1015,7 @@ fn sys_clone(
         cwd: if flags & CLONE_FS as usize != 0 { parent.cwd.clone() } else { Arc::new(Mutex::new(parent.cwd.lock().clone())) },
         umask: if flags & CLONE_FS as usize != 0 { parent.umask.clone() } else { Arc::new(AtomicUsize::new(parent.umask.load(Ordering::Relaxed))) },
         exe_path: parent.exe_path.clone(),
+        exe_backing: parent.exe_backing.clone(),
         argv: parent.argv.clone(),
         children: Arc::new(axstd::sync::Mutex::new(Vec::new())),
         thread_group: thread_group.clone(),
@@ -1191,10 +1193,28 @@ fn build_initial_stack(
     Ok(sp)
 }
 
-fn find_executable(resolved: &memfs::ResolvedPath, envp: &[String]) -> Option<(String, Vec<u8>)> {
+struct ExecImage {
+    path: String,
+    bytes: Arc<Vec<u8>>,
+    backing: process::ExecBacking,
+}
+
+impl ExecImage {
+    fn open(fs: &memfs::FileSystem, path: &str) -> Option<Self> {
+        let (bytes, backing) = if let Some(file) = fs.open_file(path) {
+            (Arc::new(file.read_all()?), process::ExecBacking::File(file))
+        } else {
+            let bytes = Arc::new(fs.read_all(path)?);
+            (bytes.clone(), process::ExecBacking::Embedded(bytes))
+        };
+        Some(Self { path: String::from(path), bytes, backing })
+    }
+}
+
+fn find_executable(resolved: &memfs::ResolvedPath, envp: &[String]) -> Option<ExecImage> {
     let path = resolved.name.as_str();
-    if let Some(data) = resolved.file_system.read_all(path) {
-        return Some((String::from(path), data));
+    if let Some(image) = ExecImage::open(&resolved.file_system, path) {
+        return Some(image);
     }
     if path.contains('/') {
         return None;
@@ -1213,8 +1233,10 @@ fn find_executable(resolved: &memfs::ResolvedPath, envp: &[String]) -> Option<(S
     dirs.push(String::from("/usr/bin"));
     for d in dirs {
         let cand = alloc::format!("{}/{}", d, path);
-        if let Some(data) = memfs::read_all(&cand) {
-            return Some((cand, data));
+        if let Ok(resolved) = resolve_at(AT_FDCWD as usize, &cand) {
+            if let Some(image) = ExecImage::open(&resolved.file_system, &resolved.name) {
+                return Some(image);
+            }
         }
     }
     None
@@ -1229,15 +1251,29 @@ fn resolve_exec_image(
     mut filename: String,
     mut argv: Vec<String>,
     envp: &[String],
-) -> AxResult<(String, Vec<u8>, Vec<String>)> {
+) -> AxResult<(ExecImage, Vec<String>)> {
     const SHEBANG_MAX_BYTES: usize = 256;
     const SHEBANG_MAX_DEPTH: usize = 4;
 
     for _ in 0..=SHEBANG_MAX_DEPTH {
         let resolved = resolve_at(AT_FDCWD as usize, &filename)?;
-        let (path, data) = find_executable(&resolved, envp).ok_or(AxError::NotFound)?;
+        let current = if resolved.name.starts_with("/proc/") {
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            if crate::procfs::is_self_exe(&guard, &resolved.name) {
+                let backing = guard.exe_backing.clone().ok_or(AxError::NotFound)?;
+                let name = guard.exe_path.lock().clone();
+                Some((name, backing, guard.model.cred))
+            } else { None }
+        } else { None };
+        let image = if let Some((path, backing, cred)) = current {
+            ExecImage { path, bytes: backing.reexec(&cred)?, backing }
+        } else {
+            find_executable(&resolved, envp).ok_or(AxError::NotFound)?
+        };
+        let data = image.bytes.as_slice();
         if data.starts_with(b"\x7fELF") {
-            return Ok((path, data, argv));
+            return Ok((image, argv));
         }
         let prefix = data[..data.len().min(SHEBANG_MAX_BYTES)]
             .strip_prefix(b"#!")
@@ -1376,7 +1412,8 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
             read_cstr_array(&guard, envp_ptr, 256)?,
         )
     };
-    let (path, elf_data, argv) = resolve_exec_image(path, argv, &envp)?;
+    let (image, argv) = resolve_exec_image(path, argv, &envp)?;
+    let ExecImage { path, bytes: elf_data, backing } = image;
     axlog::info!("execve: path={}, argc={}, envc={}", path, argv.len(), envp.len());
 
     let mut new_aspace = axmm::new_user_aspace(
@@ -1487,8 +1524,10 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
             layout::user_stack_top().as_usize() - layout::USER_STACK_SIZE,
         );
         guard.user_stack_size = layout::USER_STACK_SIZE;
-        *guard.exe_path.lock() = path;
-        *guard.argv.lock() = argv;
+        // CLONE_VM/vfork may still have a peer running the previous image.
+        guard.exe_path = Arc::new(Mutex::new(path));
+        guard.exe_backing = Some(backing);
+        guard.argv = Arc::new(Mutex::new(argv));
 
         // 阶段 7 (1/2)：CLOEXEC。`close_on_exec()` 覆盖文件、pipe 端、socketpair
         // 端和 socket —— 它们都在同一张 fd 表里。

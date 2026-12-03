@@ -679,6 +679,33 @@ impl ThreadGroup {
 /// Maximum output capture buffer size (256 KB).
 pub const OUTPUT_BUF_SIZE: usize = 256 * 1024;
 
+/// Pin the executing inode across unlink, rename and fork. Kernel-injected
+/// test programs have no directory entry and keep their immutable input.
+#[derive(Clone, Debug)]
+pub enum ExecBacking {
+    File(crate::memfs::FileHandle),
+    Embedded(Arc<Vec<u8>>),
+}
+
+impl ExecBacking {
+    pub fn embedded(data: &[u8]) -> Self {
+        Self::Embedded(Arc::new(Vec::from(data)))
+    }
+
+    pub fn reexec(&self, cred: &crate::cred::Cred) -> AxResult<Arc<Vec<u8>>> {
+        match self {
+            Self::File(file) => {
+                let meta = file.metadata();
+                if meta.mode & 0o111 == 0 || !meta.allows(cred, 1) {
+                    return Err(AxError::PermissionDenied);
+                }
+                file.read_all().map(Arc::new).ok_or(AxError::NotFound)
+            }
+            Self::Embedded(data) => Ok(data.clone()),
+        }
+    }
+}
+
 /// Process Control Block.
 pub struct ProcessControlBlock {
     pub pid: Pid,
@@ -730,6 +757,7 @@ pub struct ProcessControlBlock {
     pub umask: Arc<AtomicUsize>,
     /// Path of the currently executing program (`/proc/self/exe`).
     pub exe_path: Arc<Mutex<String>>,
+    pub exe_backing: Option<ExecBacking>,
     pub argv: Arc<Mutex<Vec<String>>>,
     pub children: Arc<Mutex<Vec<Pid>>>,
     /// Thread-group bookkeeping, shared (`Arc`) by every thread of the group.
@@ -2231,6 +2259,7 @@ pub fn create_init_process(
         cwd: Arc::new(Mutex::new(crate::memfs::ResolvedPath::at_root("/"))),
         umask: Arc::new(AtomicUsize::new(0o022)),
         exe_path: Arc::new(Mutex::new(String::from("/init"))),
+        exe_backing: elf_data.map(ExecBacking::embedded),
         argv: Arc::new(Mutex::new(Vec::new())),
         children: Arc::new(Mutex::new(Vec::new())),
         thread_group: Arc::new(Mutex::new(ThreadGroup::new(pid))),
