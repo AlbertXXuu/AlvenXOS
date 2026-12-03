@@ -193,6 +193,7 @@ pub const SYS_TIMERFD_SETTIME: usize = 86;
 pub const SYS_TIMERFD_GETTIME: usize = 87;
 
 // Time
+pub const SYS_GETCPU: usize = 168;
 pub const SYS_GETTIMEOFDAY: usize = 169;
 pub const SYS_TIMES:       usize = 153;
 pub const SYS_CLOCK_GETTIME: usize = 113;
@@ -448,6 +449,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_FLOCK      => sys_flock(args[0], args[1]),
 
         // Time
+        SYS_GETCPU => sys_getcpu(args[0], args[1]),
         SYS_GETTIMEOFDAY => sys_gettimeofday(args[0], args[1]),
         SYS_TIMES      => sys_times(args[0]),
         SYS_CLOCK_GETTIME => sys_clock_gettime(args[0], args[1]),
@@ -5279,6 +5281,17 @@ fn sys_flock(fd: usize, operation: usize) -> AxResult<isize> {
 // ============================================================
 // Time syscalls
 // ============================================================
+
+/// Return the current logical CPU and its NUMA node. The platform has one node.
+fn sys_getcpu(cpu: usize, node: usize) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    if cpu != 0 {
+        write_user_bytes(&guard, cpu, &(axhal::percpu::this_cpu_id() as u32).to_le_bytes())?;
+    }
+    if node != 0 { write_user_bytes(&guard, node, &0u32.to_le_bytes())?; }
+    Ok(0)
+}
 
 /// sys_gettimeofday: Get the current time of day.
 fn sys_gettimeofday(tv: usize, tz: usize) -> AxResult<isize> {
