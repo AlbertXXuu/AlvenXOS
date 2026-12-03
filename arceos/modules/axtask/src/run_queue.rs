@@ -553,6 +553,12 @@ impl AxRunQueue {
         #[cfg(feature = "preempt")]
         next_task.set_preempt_pending(false);
         next_task.set_state(TaskState::Running);
+        #[cfg(feature = "sched-cfs")]
+        {
+            let now = axhal::time::monotonic_time_nanos();
+            prev_task.as_task_ref().account_runtime(now, false);
+            next_task.start_running(now);
+        }
         if prev_task.ptr_eq(&next_task) {
             return;
         }

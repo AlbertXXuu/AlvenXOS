@@ -4,15 +4,15 @@
 
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::ops::Deref;
-use core::sync::atomic::{AtomicIsize, Ordering};
+use core::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 
 use axsched::BaseScheduler;
 
 /// task for CFS
 pub struct CFSTask<T> {
     inner: T,
-    init_vruntime: AtomicIsize,
-    delta: AtomicIsize,
+    vruntime: AtomicU64,
+    running_since: AtomicU64,
     nice: AtomicIsize,
     id: AtomicIsize,
 }
@@ -37,8 +37,8 @@ impl<T> CFSTask<T> {
     pub const fn new(inner: T) -> Self {
         Self {
             inner,
-            init_vruntime: AtomicIsize::new(0_isize),
-            delta: AtomicIsize::new(0_isize),
+            vruntime: AtomicU64::new(0),
+            running_since: AtomicU64::new(0),
             nice: AtomicIsize::new(0_isize),
             id: AtomicIsize::new(0_isize),
         }
@@ -57,35 +57,40 @@ impl<T> CFSTask<T> {
         self.id.load(Ordering::Acquire)
     }
 
-    fn get_vruntime(&self) -> isize {
-        if self.nice.load(Ordering::Acquire) == 0 {
-            self.init_vruntime.load(Ordering::Acquire) + self.delta.load(Ordering::Acquire)
-        } else {
-            self.init_vruntime.load(Ordering::Acquire)
-                + self.delta.load(Ordering::Acquire) * 1024 / self.get_weight()
+    fn get_vruntime(&self) -> u64 {
+        self.vruntime.load(Ordering::Acquire)
+    }
+
+    fn set_vruntime(&self, value: u64) {
+        self.vruntime.store(value, Ordering::Release);
+    }
+
+    pub(crate) fn start_running(&self, now: u64) {
+        self.running_since.store(now, Ordering::Release);
+    }
+
+    /// A running task can yield or block repeatedly between timer ticks.
+    /// Charge only its actual CPU interval, using the weight in effect then.
+    pub(crate) fn account_runtime(&self, now: u64, keep_running: bool) {
+        let previous = self
+            .running_since
+            .swap(if keep_running { now } else { 0 }, Ordering::AcqRel);
+        if previous != 0 {
+            let elapsed = now.saturating_sub(previous);
+            let weighted = elapsed.saturating_mul(1024) / self.get_weight() as u64;
+            self.vruntime.fetch_add(weighted, Ordering::AcqRel);
         }
     }
 
-    fn set_vruntime(&self, v: isize) {
-        self.init_vruntime.store(v, Ordering::Release);
-    }
-
-    // Simple Implementation: no change in vruntime.
-    // Only modifying priority of current process is supported currently.
     fn set_priority(&self, nice: isize) {
-        let current_init_vruntime = self.get_vruntime();
-        self.init_vruntime
-            .store(current_init_vruntime, Ordering::Release);
-        self.delta.store(0, Ordering::Release);
+        if self.running_since.load(Ordering::Acquire) != 0 {
+            self.account_runtime(axhal::time::monotonic_time_nanos(), true);
+        }
         self.nice.store(nice, Ordering::Release);
     }
 
     fn set_id(&self, id: isize) {
         self.id.store(id, Ordering::Release);
-    }
-
-    fn task_tick(&self) {
-        self.delta.fetch_add(1, Ordering::Release);
     }
 
     /// Returns a reference to the inner task struct.
@@ -105,8 +110,8 @@ impl<T> Deref for CFSTask<T> {
 ///
 /// [1]: https://en.wikipedia.org/wiki/Completely_Fair_Scheduler
 pub struct CFScheduler<T> {
-    ready_queue: BTreeMap<(isize, isize), Arc<CFSTask<T>>>, // (vruntime, taskid)
-    min_vruntime: isize,
+    ready_queue: BTreeMap<(u64, isize), Arc<CFSTask<T>>>, // (vruntime, taskid)
+    min_vruntime: u64,
     id_pool: AtomicIsize,
 }
 
@@ -150,12 +155,13 @@ impl<T> BaseScheduler for CFScheduler<T> {
 
     fn put_prev_task(&mut self, prev: Self::SchedItem, _preempt: bool) {
         let taskid = self.id_pool.fetch_add(1, Ordering::Release);
+        prev.account_runtime(axhal::time::monotonic_time_nanos(), false);
         prev.set_id(taskid);
         self.ready_queue.insert((prev.get_vruntime(), taskid), prev);
     }
 
     fn task_tick(&mut self, current: &Self::SchedItem) -> bool {
-        current.task_tick();
+        current.account_runtime(axhal::time::monotonic_time_nanos(), true);
         let runtime = current.get_vruntime();
         if let Some(((next, _), _)) = self.ready_queue.first_key_value() {
             self.min_vruntime = self.min_vruntime.max(runtime.min(*next));
