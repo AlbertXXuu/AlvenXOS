@@ -65,7 +65,24 @@ const DEFAULT_LTP: &str = concat!(
     "fchmodat01:60,fchmodat02:60,fcntl05:60,fcntl08:60,fcntl12:60,readlinkat01:60,",
     "readlinkat02:60,sendfile02:60,sendfile03:60,sendfile04:60,sendfile05:60,sendfile06:60,",
     "sendfile07:60,sigaltstack02:60,utime06:60,utime07:60,clone01:60,vfork01:60,",
-    "execve01:60",
+    "execve01:60,",
+    // Additional pathname, credential, signal, timer and descriptor regressions.
+    "access02:60,access03:60,access04:60,chroot01:60,chroot02:60,chroot03:60,",
+    "chroot04:60,creat01:60,creat03:60,creat04:60,creat05:60,creat06:60,",
+    "creat07:60,creat08:60,fchmod06:60,fcntl02:60,fcntl03:60,fcntl04:60,",
+    "fcntl13:60,fcntl15:60,fcntl27:60,fcntl29:60,fcntl30:60,fsync02:330,",
+    "fsync03:60,getdents01:60,getdents02:60,getpriority01:60,getpriority02:60,gettid01:60,",
+    "gettid02:60,gettimeofday01:60,gettimeofday02:60,lseek07:60,lseek11:60,lstat01:60,",
+    "lstat02:60,mkdirat02:60,openat01:60,pwrite04:60,rename03:60,rename04:60,",
+    "rename05:60,rename06:60,rename07:60,rename08:60,rename09:60,rmdir02:60,",
+    "rmdir03:60,select01:60,select02:60,select03:60,select04:60,setgid01:60,",
+    "setgid02:60,setgid03:60,setregid01:60,setregid02:60,setregid03:60,setregid04:60,",
+    "setresgid02:60,setresgid03:60,setresuid01:60,setresuid02:60,setresuid03:60,setresuid04:60,",
+    "setresuid05:60,setreuid01:60,setreuid02:60,setreuid03:60,setreuid04:60,setreuid05:60,",
+    "setreuid06:60,setreuid07:60,signal01:60,signal02:60,signal03:60,signal04:60,",
+    "signal05:60,sigpending02:60,statfs02:60,statfs03:60,statvfs02:60,statx02:60,",
+    "statx03:60,symlink04:60,truncate02:60,truncate03:60,timerfd01:60,timerfd_gettime01:60,",
+    "timerfd_settime01:60,fcntl11:60,fcntl19:60,fcntl20:60,fcntl21:60,epoll_wait06:60",
 );
 #[cfg(not(target_arch = "riscv64"))]
 const DEFAULT_LTP: &str = "fork01:30,getpid01:30,getpid02:30,stat01:30,stat02:30,stat03:30";
