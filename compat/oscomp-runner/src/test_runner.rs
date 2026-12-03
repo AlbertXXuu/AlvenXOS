@@ -568,7 +568,7 @@ fn setup_environment(root: &str) -> Vec<(String, String)> {
     add_alias(&busybox, "/busybox");
     for applet in [
         "busybox", "sh", "sleep", "ls", "cp", "sort", "cat", "rm", "touch", "mkdir", "grep", "wc",
-        "awk", "basename", "true",
+        "awk", "basename", "true", "mkfs.vfat", "mkfs.ext2", "losetup",
     ] {
         add_alias(&busybox, &format!("/bin/{applet}"));
     }

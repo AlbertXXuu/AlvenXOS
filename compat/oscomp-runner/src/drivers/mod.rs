@@ -25,6 +25,7 @@
 extern crate alloc;
 
 pub mod blockdev;
+pub mod loopdev;
 pub mod chardev;
 pub mod irqstat;
 #[cfg(target_arch = "riscv64")]

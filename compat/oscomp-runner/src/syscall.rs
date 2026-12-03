@@ -3289,8 +3289,7 @@ fn write_file_vectors(
         FdKind::File | FdKind::Block(_) if entry.flags & (O_WRONLY | O_RDWR) == 0 => {
             return Err(AxError::BadFileDescriptor);
         }
-        FdKind::File => {}
-        FdKind::Block(_) => return Err(AxError::ReadOnlyFilesystem),
+        FdKind::File | FdKind::Block(_) => {}
         FdKind::Dir => return Err(AxError::BadFileDescriptor),
         _ => return Err(linux_err(LinuxError::ESPIPE)),
     }
@@ -3302,6 +3301,12 @@ fn write_file_vectors(
     let data = gather_vector_data(&iovecs, count)?;
     let copied = data.len();
     let mut cursor = (offset == -1).then(|| entry.offset.lock());
+    if let FdKind::Block(node) = entry.kind {
+        let start = cursor.as_deref().copied().unwrap_or(offset as u64);
+        let n = node.write_at(start, &data)?;
+        if let Some(cursor) = &mut cursor { **cursor += n as u64; }
+        return Ok(n as isize);
+    }
     let position = if append || entry.flags & O_APPEND != 0 {
         None
     } else {
@@ -3495,8 +3500,14 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             let n = node.driver.write(&buf)?;
             Ok(n as isize)
         }
-        // Keep raw writes from invalidating the read-only root disk cache.
-        FdKind::Block(_) => Err(AxError::ReadOnlyFilesystem),
+        FdKind::Block(node) => {
+            if entry.flags & (O_WRONLY | O_RDWR) == 0 { return Err(AxError::BadFileDescriptor); }
+            drop(pcb_guard);
+            let mut cursor = entry.offset.lock();
+            let n = node.write_at(*cursor, &buf)?;
+            *cursor += n as u64;
+            Ok(n as isize)
+        }
         FdKind::EventFd(ref event) => {
             drop(pcb_guard);
             let value = u64::from_ne_bytes(buf[..8].try_into().unwrap());
@@ -3522,8 +3533,7 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
     let count = crate::uaccess::clamp_rw_count(count);
     let entry = positioned_fd_entry(fd)?;
     match entry.kind {
-        FdKind::File => {}
-        FdKind::Block(_) => return Err(AxError::ReadOnlyFilesystem),
+        FdKind::File | FdKind::Block(_) => {}
         FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_) | FdKind::SocketPair { .. } => {
             return Err(linux_err(LinuxError::ESPIPE));
         }
@@ -3535,6 +3545,7 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
     }
     let pcb = current_pcb();
     let buf = read_user_vec(&pcb.lock(), buf_ptr, count)?;
+    if let FdKind::Block(node) = entry.kind { return Ok(node.write_at(offset as u64, &buf)? as isize); }
     let position = (entry.flags & O_APPEND == 0).then_some(offset as u64);
     let (written, _) = entry.write_file_at(position, &buf)?;
     Ok(written as isize)
@@ -3756,7 +3767,10 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
             return fd.map(|f| f as isize).ok_or(AxError::TooManyOpenFiles);
         }
         if let Some(node) = crate::drivers::blockdev::lookup(&path) {
-            // The read-only disk rejects writes at the I/O entry points.
+            if node.major == crate::drivers::loopdev::MAJOR && flags & process::O_PATH == 0 {
+                let access = match flags & 3 { O_RDONLY => 4, O_WRONLY => 2, O_RDWR => 6, _ => return Err(AxError::InvalidInput) };
+                if !pcb_guard.model.cred.allows_mode(0o660, 0, 0, access) { return Err(AxError::PermissionDenied); }
+            }
             let fd = {
                 let mut fd_table = pcb_guard.fd_table.lock();
                 fd_table.alloc_entry(flags, path, FdKind::Block(node))
@@ -4094,6 +4108,8 @@ fn sys_lseek(fd: usize, offset: i64, whence: usize) -> AxResult<isize> {
     Ok(new_offset as isize)
 }
 
+mod loop_ioctl;
+
 /// sys_ioctl: Terminal window size and non-blocking mode are meaningful even
 /// without a real tty; other requests are rejected instead of pretending.
 fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
@@ -4122,6 +4138,7 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
 
     let entry = fd_entry_of(fd)?;
     // The command encodes sizeof(long), but Linux copies an int on RV64.
+    if request >> 8 == 0x4c { return loop_ioctl::ioctl(&entry, request, arg); }
     const FS_IOC_GETFLAGS: usize = 0x8008_6601;
     const FS_IOC_SETFLAGS: usize = 0x4008_6602;
     if matches!(request, FS_IOC_GETFLAGS | FS_IOC_SETFLAGS) {
@@ -4436,7 +4453,7 @@ fn char_stat(node: &crate::drivers::chardev::CharNode) -> StatInfo {
 fn block_stat(node: &crate::drivers::blockdev::BlockNode) -> StatInfo {
     StatInfo {
         times: memfs::FileTimes::default(),
-        ino: 0x300 + u64::from(node.minor),
+        ino: 0x300 + node.rdev(),
         mode: S_IFBLK | 0o660,
         nlink: 1,
         uid: 0,
@@ -5101,7 +5118,7 @@ fn sys_mount(
             let source = resolve_at(AT_FDCWD as usize, &source)?;
             let disk = crate::drivers::blockdev::lookup(&source)
                 .and_then(|node| node.device())
-                .ok_or_else(|| linux_err(LinuxError::ENODEV))?;
+                .ok_or_else(|| linux_err(LinuxError::ENOTBLK))?;
             let volume = crate::vfat::Volume::mount(disk, flags & MS_RDONLY == 0)?;
             memfs::mount_vfat(&target, volume)?;
         }

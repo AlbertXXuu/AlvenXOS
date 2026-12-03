@@ -314,6 +314,7 @@ static CONSOLE_NODE: CharNode = CharNode {
 
 /// `/dev` 里的字符设备节点表（顺序即 `/proc/devices` 的展示顺序）。
 static NODES: &[&CharNode] = &[
+    &super::loopdev::CONTROL,
     #[cfg(target_arch = "riscv64")]
     &super::rtc::NODE,
     &NULL_NODE,

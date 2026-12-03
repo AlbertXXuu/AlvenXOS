@@ -9,10 +9,12 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 const SECTOR_SIZE: usize = 512;
 
+enum Backing { Virtio(Arc<Mutex<AxDisk>>), File(Arc<crate::process::FdEntry>) }
+
 /// An addressable region of a disk, in bytes.
 pub struct DiskRegion {
     path: &'static str,
-    disk: Arc<Mutex<AxDisk>>,
+    disk: Backing,
     start: u64,
     len: u64,
     fat_writable: bool,
@@ -20,6 +22,10 @@ pub struct DiskRegion {
 }
 
 impl DiskRegion {
+    pub(super) fn file(path: &'static str, fd: Arc<crate::process::FdEntry>, start: u64, len: u64, writable: bool) -> Arc<Self> {
+        Arc::new(Self { path, disk: Backing::File(fd), start, len, fat_writable: writable, mounted: AtomicBool::new(false) })
+    }
+
     pub fn path(&self) -> &'static str {
         self.path
     }
@@ -33,7 +39,15 @@ impl DiskRegion {
         if length == 0 {
             return Ok(0);
         }
-        let mut disk = self.disk.lock();
+        let physical = match &self.disk {
+            Backing::File(fd) => {
+                let data = fd.read_file_at(self.start + offset, length)?;
+                buf[..data.len()].copy_from_slice(&data);
+                return Ok(data.len());
+            }
+            Backing::Virtio(disk) => disk,
+        };
+        let mut disk = physical.lock();
         let mut done = 0;
         while done < length {
             let n = disk
@@ -70,7 +84,11 @@ impl DiskRegion {
         if offset > self.len || (buf.len() as u64) > self.len - offset {
             return Err(AxError::from(axerrno::LinuxError::ENOSPC));
         }
-        let mut disk = self.disk.lock();
+        let physical = match &self.disk {
+            Backing::File(fd) => return fd.write_file_at(Some(self.start + offset), buf).map(|(n, _)| n),
+            Backing::Virtio(disk) => disk,
+        };
+        let mut disk = physical.lock();
         disk.set_position(self.start + offset);
         let mut done = 0;
         while done < buf.len() {
@@ -84,7 +102,10 @@ impl DiskRegion {
     }
 
     pub(crate) fn flush_fat(&self) -> AxResult {
-        self.disk.lock().flush().map_err(|_| AxError::Io)
+        match &self.disk {
+            Backing::Virtio(disk) => disk.lock().flush().map_err(|_| AxError::Io),
+            Backing::File(_) => Ok(()),
+        }
     }
 }
 
@@ -105,7 +126,17 @@ impl BlockNode {
     }
 
     pub fn device(&self) -> Option<Arc<DiskRegion>> {
-        DEVICES.lock()[self.minor as usize].clone()
+        if self.major == super::loopdev::MAJOR { super::loopdev::device(self.minor as usize) }
+        else { DEVICES.lock()[self.minor as usize].clone() }
+    }
+
+    pub fn write_at(&self, offset: u64, data: &[u8]) -> AxResult<usize> {
+        if self.major != super::loopdev::MAJOR { return Err(AxError::ReadOnlyFilesystem); }
+        let disk = self.device().ok_or(axerrno::LinuxError::ENXIO)?;
+        if !disk.fat_writable { return Err(AxError::ReadOnlyFilesystem); }
+        let count = disk.len.saturating_sub(offset).min(data.len() as u64) as usize;
+        if count == 0 { return if data.is_empty() { Ok(0) } else { Err(axerrno::LinuxError::ENOSPC.into()) }; }
+        disk.write_fat_at(offset, &data[..count])
     }
 
     pub fn size_bytes(&self) -> u64 {
@@ -113,7 +144,7 @@ impl BlockNode {
     }
 
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> AxResult<usize> {
-        self.device().ok_or(AxError::NotFound)?.read_at(offset, buf)
+        self.device().ok_or(axerrno::LinuxError::ENXIO)?.read_at(offset, buf)
     }
 }
 
@@ -144,13 +175,11 @@ static DEVICES: Mutex<[Option<Arc<DiskRegion>>; NODES.len()]> =
     Mutex::new([const { None }; NODES.len()]);
 
 pub fn nodes() -> impl Iterator<Item = &'static BlockNode> {
-    NODES.iter().filter(|node| node.device().is_some())
+    NODES.iter().filter(|node| node.device().is_some()).chain(super::loopdev::NODES.iter())
 }
 
 pub fn lookup(path: &str) -> Option<&'static BlockNode> {
-    NODES
-        .iter()
-        .find(|node| node.path == path && node.device().is_some())
+    nodes().find(|node| node.path == path)
 }
 
 /// Read the primary MBR entries. Extended and GPT partition tables require a
@@ -200,7 +229,7 @@ pub fn register_root(disk: Arc<Mutex<AxDisk>>) -> Arc<DiskRegion> {
     };
     let root = Arc::new(DiskRegion {
         path: NODES[0].path,
-        disk: disk.clone(),
+        disk: Backing::Virtio(disk.clone()),
         start: 0,
         len,
         fat_writable: false,
@@ -213,7 +242,7 @@ pub fn register_root(disk: Arc<Mutex<AxDisk>>) -> Arc<DiskRegion> {
             devices[index + 1] = range.map(|(start, len, fat_writable)| {
                 Arc::new(DiskRegion {
                     path: NODES[index + 1].path,
-                    disk: disk.clone(),
+                    disk: Backing::Virtio(disk.clone()),
                     start,
                     len,
                     fat_writable,
