@@ -217,6 +217,7 @@ fn run_elf_test_inner(
         robust_list_head: 0,
         fd_table: Arc::new(Mutex::new(process::FdTable::new())),
         cwd: Arc::new(Mutex::new(crate::memfs::ResolvedPath::at_root(cwd))),
+        umask: Arc::new(core::sync::atomic::AtomicUsize::new(0o022)),
         exe_path: Arc::new(Mutex::new(alloc::format!("/{}", test_name))),
         argv: Arc::new(Mutex::new(argv.clone())),
         children: Arc::new(Mutex::new(alloc::vec::Vec::new())),

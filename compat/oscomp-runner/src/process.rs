@@ -499,6 +499,7 @@ pub struct ProcessControlBlock {
     pub robust_list_head: usize,
     pub fd_table: Arc<Mutex<FdTable>>,
     pub cwd: Arc<Mutex<crate::memfs::ResolvedPath>>,
+    pub umask: Arc<AtomicUsize>,
     /// Path of the currently executing program (`/proc/self/exe`).
     pub exe_path: Arc<Mutex<String>>,
     pub argv: Arc<Mutex<Vec<String>>>,
@@ -1947,6 +1948,7 @@ pub fn create_init_process(
         robust_list_head: 0,
         fd_table: Arc::new(Mutex::new(FdTable::new())),
         cwd: Arc::new(Mutex::new(crate::memfs::ResolvedPath::at_root("/"))),
+        umask: Arc::new(AtomicUsize::new(0o022)),
         exe_path: Arc::new(Mutex::new(String::from("/init"))),
         argv: Arc::new(Mutex::new(Vec::new())),
         children: Arc::new(Mutex::new(Vec::new())),

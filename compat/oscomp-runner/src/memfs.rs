@@ -26,6 +26,14 @@ pub struct Meta {
     pub gid: u32,
 }
 
+impl Meta {
+    pub fn allows(&self, cred: &crate::cred::Cred, mask: u32) -> bool {
+        if cred.fsuid == 0 { return true; }
+        let shift = if cred.fsuid == self.uid { 6 } else if cred.fsgid == self.gid { 3 } else { 0 };
+        (self.mode >> shift) & mask == mask
+    }
+}
+
 struct MemFs {
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
@@ -558,7 +566,8 @@ impl FileSystem {
             });
         }
         if g.dirs.contains(path) {
-            let perm = *g.modes.get(path).unwrap_or(&0o755);
+            let default = if self.0.is_none() && matches!(path, "/tmp" | "/var/tmp") { 0o1777 } else { 0o755 };
+            let perm = *g.modes.get(path).unwrap_or(&default);
             return Some(Meta {
                 size: 512,
                 is_dir: true,
@@ -645,34 +654,41 @@ impl FileSystem {
     }
 
 
-    /// Create an empty overlay file if it does not exist.
-    pub fn create_file(&self, path: &str, exclusive: bool) -> AxResult {
+    /// Create a directory or regular file with the caller's filesystem IDs.
+    /// Keep new contents and inode attributes under the same overlay lock.
+    pub fn create_user_node(&self, path: &str, directory: bool, exclusive: bool,
+                            mut mode: u32, cred: crate::cred::Cred) -> AxResult {
+        let parent = self.metadata(parent_of(path)).ok_or(AxError::NotFound)?;
+        if !parent.is_dir {
+            return Err(AxError::NotADirectory);
+        }
+        if !parent.allows(&cred, 3) {
+            return Err(AxError::PermissionDenied);
+        }
         if let Some((volume, relative)) = self.vfat_path(path) {
-            return volume.create_file(relative, exclusive);
+            return if directory { volume.create_dir(relative) } else { volume.create_file(relative, exclusive) };
         }
-        let mut g = self.overlay().lock();
-        if g.files.contains_key(path) {
-            g.removed.remove(path);
-            return Ok(());
+        let gid = if parent.mode & 0o2000 != 0 {
+            if directory { mode |= 0o2000; }
+            parent.gid
+        } else {
+            cred.fsgid
+        };
+        if !directory && cred.fsuid != 0 && cred.fsgid != gid && mode & 0o010 != 0 {
+            mode &= !0o2000;
         }
-        let parent = parent_of(path);
-        let parent_ok = g.dirs.contains(parent);
-        let removed = g.removed.contains(path);
-        drop(g);
-
-        if !parent_ok && !self.is_dir(parent) {
-            return Err(AxError::Io);
+        let mut fs = self.overlay().lock();
+        if fs.dirs.contains(path) || fs.files.contains_key(path) || fs.symlinks.contains_key(path) || fs.links.contains_key(path) {
+            return if exclusive { Err(AxError::AlreadyExists) } else { Ok(()) };
         }
-        if removed || self.read_base(path).is_none() {
-            let mut g = self.overlay().lock();
-            g.files.insert(path.to_string(), Vec::new());
-            g.removed.remove(path);
-        } else if let Some(data) = self.read_base(path) {
-            // Preserve ext4 contents on first write.
-            let mut g = self.overlay().lock();
-            g.files.insert(path.to_string(), data);
-            g.removed.remove(path);
+        if directory {
+            fs.dirs.insert(path.into());
+        } else {
+            fs.files.insert(path.into(), Vec::new());
         }
+        fs.modes.insert(path.into(), mode & 0o7777);
+        fs.owners.insert(path.into(), (cred.fsuid, gid));
+        fs.removed.remove(path);
         Ok(())
     }
 

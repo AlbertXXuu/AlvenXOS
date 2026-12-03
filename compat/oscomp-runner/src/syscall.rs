@@ -354,7 +354,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_SETNS      => sys_setns(args[0], args[1]),
         SYS_SETPRIORITY => sys_setpriority(args[0], args[1], args[2] as isize),
         SYS_GETPRIORITY => sys_getpriority(args[0], args[1]),
-        SYS_UMASK      => Ok(0),
+        SYS_UMASK      => Ok(current_pcb().lock().umask.swap(args[0] & 0o777, Ordering::Relaxed) as isize),
         // 阶段 8: process groups / sessions.
         SYS_SETPGID    => sys_setpgid(args[0], args[1]),
         SYS_GETPGID    => sys_getpgid(args[0]),
@@ -619,7 +619,7 @@ fn current_tgid() -> Pid {
 /// file descriptor table, and other resources.
 /// Returns 0 to the child, child's PID to the parent.
 fn sys_fork() -> AxResult<isize> {
-    sys_fork_with_stack(0, crate::task::SIGCHLD)
+    sys_fork_with_stack(0, crate::task::SIGCHLD, false)
 }
 
 fn copy_user_pages(
@@ -647,7 +647,7 @@ fn copy_user_pages(
     Ok(())
 }
 
-fn sys_fork_with_stack(stack: usize, parent_signal: usize) -> AxResult<isize> {
+fn sys_fork_with_stack(stack: usize, parent_signal: usize, share_fs: bool) -> AxResult<isize> {
     // 阶段 5：孩子属于"进程"，所以子进程的 `ppid` 是父进程的 TGID（从 worker
     // 线程 fork 出来的孩子，父进程仍然是整个线程组）。资源仍然从调用者自己的
     // PCB 上读：同一线程组的 PCB 共享同一批 `Arc`。
@@ -738,7 +738,8 @@ fn sys_fork_with_stack(stack: usize, parent_signal: usize) -> AxResult<isize> {
         clear_child_tid: 0,
         robust_list_head: 0,
         fd_table: Arc::new(axstd::sync::Mutex::new(child_fd_table)),
-        cwd: Arc::new(axstd::sync::Mutex::new(parent.cwd.lock().clone())),
+        cwd: if share_fs { parent.cwd.clone() } else { Arc::new(Mutex::new(parent.cwd.lock().clone())) },
+        umask: if share_fs { parent.umask.clone() } else { Arc::new(AtomicUsize::new(parent.umask.load(Ordering::Relaxed))) },
         exe_path: Arc::new(axstd::sync::Mutex::new(parent.exe_path.lock().clone())),
         argv: Arc::new(axstd::sync::Mutex::new(parent.argv.lock().clone())),
         children: Arc::new(axstd::sync::Mutex::new(Vec::new())),
@@ -872,7 +873,7 @@ fn sys_clone(
     }
     let is_thread = flags & CLONE_THREAD as usize != 0;
     if !is_thread && flags & CLONE_VM as usize == 0 {
-        return sys_fork_with_stack(stack, flags & 0xff);
+        return sys_fork_with_stack(stack, flags & 0xff, flags & CLONE_FS as usize != 0);
     }
 
     // Thread-like clone: share the address space, fd table and cwd.
@@ -973,7 +974,8 @@ fn sys_clone(
         } else {
             Arc::new(axstd::sync::Mutex::new(parent.fd_table.lock().fork()))
         },
-        cwd: parent.cwd.clone(),
+        cwd: if flags & CLONE_FS as usize != 0 { parent.cwd.clone() } else { Arc::new(Mutex::new(parent.cwd.lock().clone())) },
+        umask: if flags & CLONE_FS as usize != 0 { parent.umask.clone() } else { Arc::new(AtomicUsize::new(parent.umask.load(Ordering::Relaxed))) },
         exe_path: parent.exe_path.clone(),
         argv: parent.argv.clone(),
         children: Arc::new(axstd::sync::Mutex::new(Vec::new())),
@@ -3233,6 +3235,9 @@ fn resolve_at_nofollow(dirfd: usize, path: &str) -> AxResult<memfs::ResolvedPath
 }
 
 fn resolve_at_with(dirfd: usize, path: &str, follow_final: bool) -> AxResult<memfs::ResolvedPath> {
+    if path.split('/').any(|name| name.len() > 255) {
+        return Err(linux_err(LinuxError::ENAMETOOLONG));
+    }
     if path.is_empty() {
         return Err(AxError::NotFound);
     }
@@ -3257,7 +3262,7 @@ fn resolve_at_with(dirfd: usize, path: &str, follow_final: bool) -> AxResult<mem
 }
 
 /// sys_openat: Open a file relative to a directory fd.
-fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxResult<isize> {
+fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let path = {
         let guard = pcb.lock();
@@ -3354,12 +3359,17 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
         if !file_system.is_dir(parent) {
             return Err(AxError::NotFound);
         }
-        file_system.create_file(&path, flags & O_EXCL != 0)?;
+        let mode = mode & !pcb_guard.umask.load(Ordering::Relaxed);
+        file_system.create_user_node(&path, false, flags & O_EXCL != 0, mode as u32, pcb_guard.model.cred)?;
     } else if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
         return Err(AxError::AlreadyExists);
     }
 
     let meta = file_system.metadata(&path).ok_or(AxError::NotFound)?;
+    if existed && flags & process::O_PATH == 0 {
+        let access = match flags & 3 { 0 => 4, 1 => 2, _ => 6 };
+        if !meta.allows(&pcb_guard.model.cred, access) { return Err(AxError::PermissionDenied); }
+    }
     if meta.is_dir {
         if flags & (O_WRONLY | O_RDWR) != 0 {
             return Err(AxError::IsADirectory);
@@ -4078,7 +4088,8 @@ fn sys_chdir(path_ptr: usize) -> AxResult<isize> {
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at(AT_FDCWD as usize, &path)?;
-    if !path.file_system.is_dir(&path) {
+    let meta = path.file_system.metadata(&path).ok_or(AxError::NotFound)?;
+    if !meta.is_dir {
         return Err(AxError::NotADirectory);
     }
     let guard = pcb.lock();
@@ -4126,7 +4137,7 @@ fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> AxResult<isize> {
     Ok(0)
 }
 
-fn sys_mkdirat(dirfd: usize, path_ptr: usize, _mode: usize) -> AxResult<isize> {
+fn sys_mkdirat(dirfd: usize, path_ptr: usize, mode: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let path = {
         let guard = pcb.lock();
@@ -4137,7 +4148,9 @@ fn sys_mkdirat(dirfd: usize, path_ptr: usize, _mode: usize) -> AxResult<isize> {
         return Err(AxError::AlreadyExists);
     }
     path.file_system.require_writable()?;
-    path.file_system.create_dir(&path)?;
+    let guard = pcb.lock();
+    let mode = mode & !guard.umask.load(Ordering::Relaxed);
+    path.file_system.create_user_node(&path, true, true, mode as u32, guard.model.cred)?;
     Ok(0)
 }
 
