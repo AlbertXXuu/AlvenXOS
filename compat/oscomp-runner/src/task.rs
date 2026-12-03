@@ -313,15 +313,26 @@ pub fn current_add_signal(signum: usize) {
     axlog::debug!("Signal {} delivered to pid {}, pending={:#x}", signum, current_pid(), pending.bits());
 }
 
-/// Send a signal to a specific process.
-///
-/// 维度二：作业控制信号（`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`）与
-/// `SIGCONT` 不走 pending 位图，而是直接驱动状态机：
-///
-/// * 停止信号 → [`stop_group`]：整组进入 `Stopped`，线程在下一次返回用户态时
-///   挂起，父进程的 `wait4(WUNTRACED)` 能收到；
-/// * `SIGCONT` → [`continue_group`]：清掉停机状态、记一次 `WCONTINUED` 事件，
-///   然后**继续**走位图投递，这样用户装了 `SIGCONT` handler 也能收到。
+/// Apply group effects that occur when a job-control signal is generated.
+/// The terminal stop signals may be blocked, caught, or ignored; their default
+/// action is evaluated at delivery. SIGSTOP cannot be caught or blocked.
+fn prepare_job_signal(tgid: Pid, signum: usize) -> bool {
+    if signum == SIGCONT {
+        continue_group(tgid);
+    } else if signal_stops(signum) {
+        for (_, member) in process::process_manager().lock().threads_of(tgid) {
+            let guard = member.lock();
+            guard.pending_signals.lock().remove(SIGCONT as i32);
+            guard.model.rt_pending.lock().clear(SIGCONT as i32);
+        }
+        if signum == SIGSTOP {
+            stop_group(tgid, signum);
+            return true;
+        }
+    }
+    false
+}
+
 pub fn send_signal_to(pid: Pid, signum: usize) -> bool {
     send_signal_info_to(pid, signum, None)
 }
@@ -333,14 +344,7 @@ pub fn send_signal_info_to(pid: Pid, signum: usize, info: Option<crate::cred::Si
     let tgid = pcb.lock().tgid;
     drop(pm);
 
-    if signal_stops(signum) {
-        stop_group(tgid, signum);
-        return true;
-    }
-    if signum == SIGCONT {
-        continue_group(tgid);
-        // 落到下面：SIGCONT 仍然要能递送给用户 handler。
-    }
+    if prepare_job_signal(tgid, signum) { return true; }
 
     let pcb = process::process_manager().lock().get(pid);
     let Some(pcb) = pcb else { return false };
@@ -372,14 +376,7 @@ pub fn send_signal_to_group(tgid: Pid, signum: usize) -> bool {
         return false;
     }
 
-    // 维度二：停止 / 继续信号先驱动状态机，再考虑位图投递。
-    if signal_stops(signum) {
-        stop_group(tgid, signum);
-        return true;
-    }
-    if signum == SIGCONT {
-        continue_group(tgid);
-    }
+    if prepare_job_signal(tgid, signum) { return true; }
 
     for (tid, pcb) in &threads {
         let pcb_guard = pcb.lock();
@@ -506,7 +503,7 @@ pub fn has_interrupting_signal() -> bool {
         let signum = index + 1;
         deliverable.contains(signum as i32)
             && (signal_has_user_handler(action.handler)
-                || (action.handler == SIG_DFL && signal_default_terminates(signum)))
+                || (action.handler == SIG_DFL && (signal_default_terminates(signum) || signal_stops(signum))))
     })
 }
 
@@ -1111,6 +1108,14 @@ pub fn continue_group(tgid: Pid) -> usize {
             if g.state == process::ProcessState::Exited {
                 continue;
             }
+            {
+                let mut pending = g.pending_signals.lock();
+                let mut info = g.model.rt_pending.lock();
+                for sig in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
+                    pending.remove(sig as i32);
+                    info.clear(sig as i32);
+                }
+            }
             let was_stopped = matches!(
                 g.state,
                 process::ProcessState::Stopped | process::ProcessState::Traced
@@ -1165,15 +1170,31 @@ pub fn group_has_stopped_member(tgid: Pid) -> bool {
 pub fn stop_self_if_requested() {
     loop {
         let pcb = current_pcb();
-        let (job_sig, trace_stop, kill_pending, ppid, wq) = {
+        let (job_sig, trace_stop, kill_pending, ppid, wq, default_stop) = {
             let g = pcb.lock();
-            let kill = g.pending_signals.lock().bits() & signal_to_bit(SIGKILL) != 0;
-            (g.model.stop_signal, g.model.ptrace.stop, kill, g.ppid, g.wait_queue.clone())
+            let mut pending = g.pending_signals.lock();
+            let bits = pending.bits();
+            let kill = bits & signal_to_bit(SIGKILL) != 0;
+            let mut default_stop = None;
+            if bits & (signal_to_bit(SIGTSTP) | signal_to_bit(SIGTTIN) | signal_to_bit(SIGTTOU)) != 0 {
+                let mask = g.signal_mask.lock();
+                let actions = g.signal_actions.lock();
+                for sig in [SIGTSTP, SIGTTIN, SIGTTOU] {
+                    if pending.contains(sig as i32) && !mask.contains(sig as i32) && actions[sig - 1].handler == SIG_DFL {
+                        pending.remove(sig as i32);
+                        g.model.rt_pending.lock().clear(sig as i32);
+                        default_stop = Some((g.tgid, sig));
+                        break;
+                    }
+                }
+            }
+            (g.model.stop_signal, g.model.ptrace.stop, kill, g.ppid, g.wait_queue.clone(), default_stop)
         };
 
-        if kill_pending {
-            // 维度二的隐藏 bug：SIGKILL 必须能杀掉已停的进程。
-            exit_current_and_run_next_by_signal(SIGKILL);
+        if kill_pending { exit_current_and_run_next_by_signal(SIGKILL); }
+        if let Some((tgid, sig)) = default_stop {
+            if job_sig == 0 { stop_group(tgid, sig); }
+            continue;
         }
 
         if job_sig == 0 && trace_stop == crate::cred::TraceStop::None {
