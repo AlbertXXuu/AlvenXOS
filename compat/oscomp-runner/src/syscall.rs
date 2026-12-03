@@ -1263,7 +1263,7 @@ fn resolve_exec_image(
             if crate::procfs::is_self_exe(&guard, &resolved.name) {
                 let backing = guard.exe_backing.clone().ok_or(AxError::NotFound)?;
                 let name = guard.exe_path.lock().clone();
-                Some((name, backing, guard.model.cred))
+                Some((name, backing, guard.model.cred.clone()))
             } else { None }
         } else { None };
         let image = if let Some((path, backing, cred)) = current {
