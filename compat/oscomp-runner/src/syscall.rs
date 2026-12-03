@@ -3818,10 +3818,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         file.as_ref().map(|inode| inode.acquire(memfs::FileUse::Write)).transpose()?
     } else { None };
     if truncate {
-        match &file {
-            Some(inode) => inode.truncate(0)?,
-            None => file_system.truncate(&path, 0)?,
-        }
+        file_system.truncate_checked(&path, file.as_ref(), 0, |_| Ok(()))?;
     }
 
     let fd = fd_table.alloc_entry(flags, path, FdKind::File).ok_or(AxError::TooManyOpenFiles)?;
