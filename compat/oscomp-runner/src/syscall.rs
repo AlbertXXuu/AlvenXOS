@@ -2760,7 +2760,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         Err(error) => return Err(error),
     };
     if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
-    if count == 0 && !matches!(entry.kind, FdKind::Stdin | FdKind::Epoll(_)) {
+    if count == 0 && !matches!(entry.kind, FdKind::Stdin | FdKind::Epoll(_) | FdKind::TimerFd(_)) {
         return Ok(0);
     }
 
@@ -2866,24 +2866,22 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         }
         // 维度四：timerfd —— 读到期的次数。
         FdKind::TimerFd(tf) => {
-            loop {
-                let next = tf.next_ms.load(Ordering::Acquire);
-                if next != 0 && now_ms() >= next {
-                    let interval = tf.interval_ms.load(Ordering::Acquire);
-                    if interval > 0 {
-                        tf.next_ms.store(next + interval, Ordering::Release);
-                    } else {
-                        tf.next_ms.store(0, Ordering::Release);
-                    }
-                    tf.expirations.fetch_add(1, Ordering::AcqRel);
-                    break;
+            if count < 8 { return Err(AxError::InvalidInput); }
+            let n = loop {
+                let mut state = tf.state.lock();
+                let remaining = state.refresh();
+                if state.expirations != 0 { break core::mem::take(&mut state.expirations); }
+                drop(state);
+                if entry.flags & process::O_NONBLOCK != 0 { return Err(AxError::WouldBlock); }
+                if crate::task::has_interrupting_signal() || crate::task::pending_group_exit_code().is_some() {
+                    return Err(linux_err(LinuxError::EINTR));
                 }
-                axtask::sleep(core::time::Duration::from_millis(1));
-            }
-            let n = tf.expirations.swap(0, Ordering::AcqRel);
+                // A different descriptor can rearm the same timer during the wait.
+                let delay = if remaining == 0 { 1_000_000 } else { remaining.min(1_000_000) };
+                axtask::sleep(core::time::Duration::from_nanos(delay));
+            };
             let pcb = current_pcb();
-            let guard = pcb.lock();
-            write_user_bytes(&guard, buf_ptr, &n.to_le_bytes())?;
+            write_user_bytes(&pcb.lock(), buf_ptr, &n.to_le_bytes())?;
             Ok(8)
         }
         // 维度四：signalfd —— 把 pending 信号读成 `signalfd_siginfo`。
@@ -7288,113 +7286,72 @@ fn sys_eventfd2(initval: usize, flags: usize) -> AxResult<isize> {
     Ok(fd as isize)
 }
 
-/// `timerfd_create(2)`。
+/// Create a timer bound to a clock implemented by this kernel.
 fn sys_timerfd_create(clockid: usize, flags: usize) -> AxResult<isize> {
-    const TFD_CLOEXEC: usize = 0o2000000;
-    let obj = Arc::new(process::TimerFdObj {
-        clockid: clockid as i32,
-        interval_ms: AtomicU64::new(0),
-        next_ms: AtomicU64::new(0),
-        expirations: AtomicU64::new(0),
-    });
-    let fd_flags = if flags & TFD_CLOEXEC != 0 { O_CLOEXEC } else { 0 };
+    let supported = (O_CLOEXEC | process::O_NONBLOCK) as usize;
+    if flags & !supported != 0 || !matches!(clockid, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
+        return Err(AxError::InvalidInput);
+    }
+    let obj = Arc::new(process::TimerFdObj { clockid, state: Mutex::new(Default::default()) });
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let mut table = guard.fd_table.lock();
-    let fd = table
-        .alloc_entry(
-            fd_flags,
-            String::from("anon_inode:[timerfd]"),
-            FdKind::TimerFd(obj),
-        )
-        .ok_or_else(|| linux_err(LinuxError::EMFILE))?;
+    let fd = guard.fd_table.lock().alloc_entry(flags as u32 | O_RDWR,
+        String::from("anon_inode:[timerfd]"), FdKind::TimerFd(obj)).ok_or(AxError::TooManyOpenFiles)?;
     Ok(fd as isize)
 }
 
-/// 读一个 `itimerspec`（32 字节）为 `(interval_ms, value_ms)`。
-fn read_itimerspec(
-    guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
-    ptr: usize,
-) -> AxResult<(u64, u64)> {
-    let raw = read_user_vec(guard, ptr, 32)?;
-    let isec = i64::from_le_bytes(raw[0..8].try_into().unwrap()).max(0) as u64;
-    let insec = i64::from_le_bytes(raw[8..16].try_into().unwrap()).max(0) as u64;
-    let vsec = i64::from_le_bytes(raw[16..24].try_into().unwrap()).max(0) as u64;
-    let vnsec = i64::from_le_bytes(raw[24..32].try_into().unwrap()).max(0) as u64;
-    Ok((
-        isec * 1000 + insec / 1_000_000,
-        vsec * 1000 + vnsec / 1_000_000,
-    ))
+fn timerfd_object(fd: usize) -> AxResult<Arc<process::TimerFdObj>> {
+    match fd_entry_of(fd)?.kind {
+        FdKind::TimerFd(timer) => Ok(timer),
+        _ => Err(AxError::InvalidInput),
+    }
 }
 
+fn timer_timespec_ns(bytes: &[u8]) -> AxResult<u64> {
+    let seconds = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let ns = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    if seconds < 0 || !(0..1_000_000_000).contains(&ns) { return Err(AxError::InvalidInput); }
+    Ok((seconds as u64).saturating_mul(1_000_000_000).saturating_add(ns as u64).min(i64::MAX as u64))
+}
 
-/// `timerfd_settime(2)`：`flags & 1` 表示 `TFD_TIMER_ABSTIME`。
-fn sys_timerfd_settime(fd: usize, flags: usize, new_ptr: usize, old_ptr: usize) -> AxResult<isize> {
-    let obj = {
-        let pcb = current_pcb();
-        let guard = pcb.lock();
-        let table = guard.fd_table.lock();
-        match table.get(fd).map(|e| e.kind.clone()) {
-            Some(FdKind::TimerFd(o)) => o,
-            Some(_) => return Err(linux_err(LinuxError::EINVAL)),
-            None => return Err(AxError::BadFileDescriptor),
-        }
-    };
-    let (interval, value) = {
-        let pcb = current_pcb();
-        let guard = pcb.lock();
-        let pair = read_itimerspec(&guard, new_ptr)?;
-        if old_ptr != 0 {
-            let old_interval = obj.interval_ms.load(Ordering::Acquire);
-            let remaining = obj.next_ms.load(Ordering::Acquire).saturating_sub(now_ms());
-            let mut raw = [0u8; 32];
-            raw[0..8].copy_from_slice(&(old_interval / 1000).to_le_bytes());
-            raw[8..16]
-                .copy_from_slice(&((old_interval % 1000) * 1_000_000).to_le_bytes());
-            raw[16..24].copy_from_slice(&(remaining / 1000).to_le_bytes());
-            raw[24..32].copy_from_slice(&((remaining % 1000) * 1_000_000).to_le_bytes());
-            write_user_bytes(&guard, old_ptr, &raw)?;
-        }
-        pair
-    };
-    obj.interval_ms.store(interval, Ordering::Release);
-    if value == 0 {
-        obj.next_ms.store(0, Ordering::Release);
-    } else if flags & 1 != 0 {
-        obj.next_ms.store(value, Ordering::Release);
-    } else {
-        obj.next_ms.store(now_ms() + value, Ordering::Release);
+fn timer_spec(state: &mut process::TimerFdState) -> [u8; 32] {
+    let remaining = state.refresh();
+    let mut raw = [0; 32];
+    for (pair, value) in raw.chunks_exact_mut(16).zip([state.interval, remaining]) {
+        pair[..8].copy_from_slice(&(value / 1_000_000_000).to_le_bytes());
+        pair[8..].copy_from_slice(&(value % 1_000_000_000).to_le_bytes());
     }
+    raw
+}
+
+fn sys_timerfd_settime(fd: usize, flags: usize, new_ptr: usize, old_ptr: usize) -> AxResult<isize> {
+    const ABSTIME: usize = 1;
+    const CANCEL_ON_SET: usize = 2;
+    if flags & !(ABSTIME | CANCEL_ON_SET) != 0 { return Err(AxError::InvalidInput); }
+    let pcb = current_pcb();
+    let raw = read_user_vec(&pcb.lock(), new_ptr, 32)?;
+    let interval = timer_timespec_ns(&raw[..16])?;
+    let value = timer_timespec_ns(&raw[16..])?;
+    let timer = timerfd_object(fd)?;
+    let old = {
+        let mut state = timer.state.lock();
+        let old = timer_spec(&mut state);
+        state.interval = interval;
+        state.expirations = 0;
+        state.absolute_realtime = flags & ABSTIME != 0 && timer.clockid == CLOCK_REALTIME;
+        state.deadline = if value == 0 || flags & ABSTIME != 0 { value }
+            else { state.now().saturating_add(value) };
+        old
+    };
+    if old_ptr != 0 { write_user_bytes(&pcb.lock(), old_ptr, &old)?; }
     Ok(0)
 }
 
 fn sys_timerfd_gettime(fd: usize, cur_ptr: usize) -> AxResult<isize> {
-    let (interval, next) = {
-        let pcb = current_pcb();
-        let guard = pcb.lock();
-        let table = guard.fd_table.lock();
-        match table.get(fd).map(|e| e.kind.clone()) {
-            Some(FdKind::TimerFd(o)) => (
-                o.interval_ms.load(Ordering::Acquire),
-                o.next_ms.load(Ordering::Acquire),
-            ),
-            Some(_) => return Err(linux_err(LinuxError::EINVAL)),
-            None => return Err(AxError::BadFileDescriptor),
-        }
-    };
-    let remaining = if next == 0 {
-        0
-    } else {
-        next.saturating_sub(now_ms())
-    };
+    let timer = timerfd_object(fd)?;
+    let raw = timer_spec(&mut timer.state.lock());
     let pcb = current_pcb();
-    let guard = pcb.lock();
-    let mut raw = [0u8; 32];
-    raw[0..8].copy_from_slice(&(interval / 1000).to_le_bytes());
-    raw[8..16].copy_from_slice(&((interval % 1000) * 1_000_000).to_le_bytes());
-    raw[16..24].copy_from_slice(&(remaining / 1000).to_le_bytes());
-    raw[24..32].copy_from_slice(&((remaining % 1000) * 1_000_000).to_le_bytes());
-    write_user_bytes(&guard, cur_ptr, &raw)?;
+    write_user_bytes(&pcb.lock(), cur_ptr, &raw)?;
     Ok(0)
 }
 
@@ -7501,10 +7458,9 @@ fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
             rev |= POLLOUT;
         }
         FdKind::TimerFd(o) => {
-            let next = o.next_ms.load(Ordering::Acquire);
-            if next != 0 && now_ms() >= next {
-                rev |= POLLIN;
-            }
+            let mut state = o.state.lock();
+            state.refresh();
+            if state.expirations != 0 { rev |= POLLIN; }
         }
         FdKind::SignalFd(_) | FdKind::Epoll(_) => {}
         // 没有输入设备：`read` 立即 EOF，所以"可读"。

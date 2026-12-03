@@ -268,17 +268,41 @@ pub struct EventFdObj {
     pub semaphore: bool,
 }
 
-/// `timerfd(2)` 的内核对象。
-///
-/// 时间是单调时钟毫秒数；`next_ms == 0` 表示"没有武装"。`read` 返回自上
-/// 一次读取以来到期的次数（这就是 `timerfd` 的全部语义）。
+/// A timer and its unread expiration count are shared by duplicate descriptors.
 #[derive(Debug)]
 pub struct TimerFdObj {
-    pub clockid: i32,
-    pub interval_ms: AtomicU64,
-    pub next_ms: AtomicU64,
-    /// 已经到期但还没被 `read` 取走的次数。
-    pub expirations: AtomicU64,
+    pub clockid: usize,
+    pub state: Mutex<TimerFdState>,
+}
+
+#[derive(Debug, Default)]
+pub struct TimerFdState {
+    pub interval: u64,
+    pub deadline: u64,
+    pub expirations: u64,
+    pub absolute_realtime: bool,
+}
+
+impl TimerFdState {
+    pub fn now(&self) -> u64 {
+        let now = if self.absolute_realtime { axhal::time::wall_time() }
+            else { axhal::time::monotonic_time() };
+        now.as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    /// Fold all elapsed periods into the pending count without losing the
+    /// original phase. Polling and gettime observe this count without consuming it.
+    pub fn refresh(&mut self) -> u64 {
+        let now = self.now();
+        if self.deadline != 0 && now >= self.deadline {
+            let elapsed = now - self.deadline;
+            let ticks = if self.interval == 0 { 1 } else { 1 + elapsed / self.interval };
+            self.expirations = self.expirations.saturating_add(ticks);
+            self.deadline = if self.interval == 0 { 0 }
+                else { now.saturating_add(self.interval - elapsed % self.interval) };
+        }
+        self.deadline.saturating_sub(now)
+    }
 }
 
 /// `signalfd(2)` 的内核对象：只保存关心的信号掩码，真正的 pending 数据还是
@@ -331,7 +355,7 @@ pub struct FdEntry {
     pub file_system: crate::memfs::FileSystem,
     pub special: Option<Arc<crate::memfs::SpecialNode>>,
     pub mount_writer: Option<Arc<crate::memfs::MountWriter>>,
-    pipe_status: Option<Arc<AtomicU32>>,
+    shared_status: Option<Arc<AtomicU32>>,
     /// Regular overlay files remain open independently of their names.
     pub file: Option<crate::memfs::FileHandle>,
     pub proc_snapshot: Option<Arc<Vec<u8>>>,
@@ -340,7 +364,7 @@ pub struct FdEntry {
 
 impl FdEntry {
     pub fn new(fd: usize, flags: u32, path: String, kind: FdKind) -> Self {
-        let pipe_status = matches!(kind, FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_))
+        let shared_status = matches!(kind, FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_) | FdKind::TimerFd(_))
             .then(|| Arc::new(AtomicU32::new(flags & (O_NONBLOCK | O_APPEND))));
         Self {
             fd,
@@ -355,12 +379,12 @@ impl FdEntry {
             directory_flags: None,
             special: None,
             mount_writer: None,
-            pipe_status,
+            shared_status,
         }
     }
 
     pub fn effective_flags(&self) -> u32 {
-        match &self.pipe_status {
+        match &self.shared_status {
             Some(status) => (self.flags & !(O_NONBLOCK | O_APPEND)) | status.load(Ordering::Acquire),
             None => self.flags,
         }
@@ -440,7 +464,7 @@ impl FdEntry {
             file_system: self.file_system.clone(),
             special: self.special.clone(),
             mount_writer: self.mount_writer.clone(),
-            pipe_status: self.pipe_status.clone(),
+            shared_status: self.shared_status.clone(),
             file: self.file.clone(),
             proc_snapshot: self.proc_snapshot.clone(),
             directory_flags: self.directory_flags.clone(),
@@ -1050,7 +1074,7 @@ impl FdTable {
         const CHANGEABLE: u32 = O_APPEND | O_NONBLOCK;
         if let Some(entry) = self.table[fd].as_mut() {
             entry.flags = (entry.flags & !CHANGEABLE) | (flags & CHANGEABLE);
-            if let Some(status) = &entry.pipe_status { status.store(flags & CHANGEABLE, Ordering::Release); }
+            if let Some(status) = &entry.shared_status { status.store(flags & CHANGEABLE, Ordering::Release); }
         } else if let Some(sock) = self.sockets.get_mut(&fd) {
             sock.socket.set_nonblocking(flags & O_NONBLOCK != 0)?;
             sock.flags = (sock.flags & !O_APPEND) | (flags & O_APPEND);
