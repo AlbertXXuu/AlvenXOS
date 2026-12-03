@@ -204,7 +204,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         return Some(ProcEntry { is_dir: true, size: 512 });
     }
     // 维度五：`/proc/sys/kernel/pid_max`、`/proc/sys/kernel/threads-max`。
-    if path == "/proc/sys/kernel/pid_max" || path == "/proc/sys/kernel/threads-max" {
+    if matches!(path, "/proc/sys/kernel/pid_max" | "/proc/sys/kernel/threads-max" | "/proc/sys/kernel/hostname" | "/proc/sys/kernel/domainname") {
         return Some(ProcEntry { is_dir: false, size: 6 });
     }
     // 维度五：`/proc/<pid>/task` 目录与 `/proc/<pid>/task/<tid>` 子目录。
@@ -328,6 +328,8 @@ pub fn entries(
         return Some(alloc::vec![
             (String::from("pid_max"), false),
             (String::from("threads-max"), false),
+            (String::from("hostname"), false),
+            (String::from("domainname"), false),
         ]);
     }
     if let Some((pid, "")) = other_entry(guard, path) {
@@ -403,6 +405,13 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
     }
     if path == "/proc/sys/fs/pipe-max-size" {
         return Some(alloc::format!("{}\n", crate::process::PIPE_MAX_SIZE).into_bytes());
+    }
+    if matches!(path, "/proc/sys/kernel/hostname" | "/proc/sys/kernel/domainname") {
+        let names = guard.model.uts.lock();
+        let name = if path.ends_with("/hostname") { &names.nodename } else { &names.domainname };
+        let mut out = name[..name.iter().position(|b| *b == 0).unwrap_or(64)].to_vec();
+        out.push(b'\n');
+        return Some(out);
     }
     if path == "/proc/sys/kernel/pid_max" || path == "/proc/sys/kernel/threads-max" {
         return Some(b"32768\n".to_vec());

@@ -236,6 +236,9 @@ pub const SYS_SOCKETPAIR:  usize = 199;
 
 // Other
 pub const SYS_GETTID:     usize = 178;
+const CLONE_NEWUTS: usize = 0x0400_0000;
+const SYS_SETHOSTNAME: usize = 161;
+const SYS_SETDOMAINNAME: usize = 162;
 pub const SYS_UNAME:      usize = 160;
 pub const SYS_PIPE2:      usize = 59;
 pub const SYS_MOUNT:      usize = 40;
@@ -511,6 +514,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         // Other
         SYS_GETTID     => sys_gettid(),
         SYS_UNAME      => sys_uname(args[0]),
+        SYS_SETHOSTNAME | SYS_SETDOMAINNAME => sys_set_uts_name(args[0], args[1], sys_num == SYS_SETDOMAINNAME),
         SYS_SET_TID_ADDRESS => sys_set_tid_address(args[0]),
         SYS_PRCTL      => sys_prctl(args[0], args[1], args[2], args[3]),
         #[cfg(target_arch = "riscv64")]
@@ -649,7 +653,7 @@ fn current_tgid() -> Pid {
 /// file descriptor table, and other resources.
 /// Returns 0 to the child, child's PID to the parent.
 fn sys_fork() -> AxResult<isize> {
-    sys_fork_with_stack(0, crate::task::SIGCHLD, false, None)
+    sys_fork_with_stack(0, crate::task::SIGCHLD, 0, None)
 }
 
 fn copy_user_pages(
@@ -678,11 +682,12 @@ fn copy_user_pages(
 }
 
 fn sys_fork_with_stack(
-    stack: usize, parent_signal: usize, share_fs: bool, vfork: Option<Arc<process::VforkCompletion>>,
+    stack: usize, parent_signal: usize, flags: usize, vfork: Option<Arc<process::VforkCompletion>>,
 ) -> AxResult<isize> {
     // 阶段 5：孩子属于"进程"，所以子进程的 `ppid` 是父进程的 TGID（从 worker
     // 线程 fork 出来的孩子，父进程仍然是整个线程组）。资源仍然从调用者自己的
     // PCB 上读：同一线程组的 PCB 共享同一批 `Arc`。
+    let share_fs = flags & CLONE_FS as usize != 0;
     let parent_pid = current_tgid();
     // wait4 takes the process table before inspecting child PCBs.
     let child_pid = process::process_manager().lock().alloc_pid();
@@ -789,7 +794,7 @@ fn sys_fork_with_stack(
         vfork_completion: vfork.clone(),
         capture_output: false,
         output_buf: Arc::new(axstd::sync::Mutex::new(alloc::vec::Vec::new())),
-        model: parent.model.fork_copy(false),
+        model: parent.model.fork_copy(false, flags & CLONE_NEWUTS != 0),
     }));
 
     // Register the child on the **leader**'s children list: children belong to
@@ -894,6 +899,9 @@ fn sys_clone(
     // Flags this implementation cannot honour must be rejected instead of being
     // silently dropped: `CLONE_PIDFD` promises a pidfd in the user buffer, and a
     // caller that believes it got one would `close()`/`poll()` garbage.
+    if flags & CLONE_NEWUTS != 0 && !current_pcb().lock().model.cred.is_root() {
+        return Err(linux_err(LinuxError::EPERM));
+    }
     if flags & CLONE_PIDFD as usize != 0 {
         return Err(linux_err(LinuxError::EINVAL));
     }
@@ -906,7 +914,7 @@ fn sys_clone(
     }
     let vfork = (flags & CLONE_VFORK as usize != 0).then(|| Arc::new(process::VforkCompletion::new()));
     if !is_thread && flags & CLONE_VM as usize == 0 {
-        return sys_fork_with_stack(stack, flags & 0xff, flags & CLONE_FS as usize != 0, vfork);
+        return sys_fork_with_stack(stack, flags & 0xff, flags, vfork);
     }
 
     // Thread-like clone: share the address space, fd table and cwd.
@@ -1049,7 +1057,7 @@ fn sys_clone(
         },
         capture_output: parent.capture_output,
         output_buf: parent.output_buf.clone(),
-        model: parent.model.fork_copy(is_thread),
+        model: parent.model.fork_copy(is_thread, flags & CLONE_NEWUTS != 0),
     }));
     let parent_tgid = parent.tgid;
     drop(parent);
@@ -5501,9 +5509,11 @@ fn sys_uname(buf_ptr: usize) -> AxResult<isize> {
     // sysname
     let sysname = b"Linux\0";
     buf[0..sysname.len()].copy_from_slice(sysname);
-    // nodename
-    let nodename = b"oscomp\0";
-    buf[65..65 + nodename.len()].copy_from_slice(nodename);
+    {
+        let names = pcb_guard.model.uts.lock();
+        buf[65..130].copy_from_slice(&names.nodename);
+        buf[325..390].copy_from_slice(&names.domainname);
+    }
     // release
     let release = crate::config::KERNEL_RELEASE.as_bytes();
     buf[130..130 + release.len()].copy_from_slice(release);
@@ -5519,6 +5529,18 @@ fn sys_uname(buf_ptr: usize) -> AxResult<isize> {
     let machine = b"unknown\0";
     buf[260..260 + machine.len()].copy_from_slice(machine);
     crate::uaccess::copy_to_user(&mut pcb_guard.aspace.lock(), buf_ptr, &buf)?;
+    Ok(0)
+}
+
+fn sys_set_uts_name(ptr: usize, len: usize, domain: bool) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    if !guard.model.cred.is_root() { return Err(linux_err(LinuxError::EPERM)); }
+    if len > 64 { return Err(AxError::InvalidInput); }
+    let mut name = [0; 65];
+    if len != 0 { name[..len].copy_from_slice(&read_user_vec(&guard, ptr, len)?); }
+    let mut names = guard.model.uts.lock();
+    if domain { names.domainname = name; } else { names.nodename = name; }
     Ok(0)
 }
 
@@ -6793,8 +6815,15 @@ fn sys_capset(_header: usize, _data: usize) -> AxResult<isize> {
     Err(linux_err(LinuxError::EPERM))
 }
 
-fn sys_unshare(_flags: usize) -> AxResult<isize> {
-    Err(linux_err(LinuxError::ENOSYS))
+fn sys_unshare(flags: usize) -> AxResult<isize> {
+    if flags == 0 { return Ok(0); }
+    if flags != CLONE_NEWUTS { return Err(linux_err(LinuxError::ENOSYS)); }
+    let pcb = current_pcb();
+    let mut guard = pcb.lock();
+    if !guard.model.cred.is_root() { return Err(linux_err(LinuxError::EPERM)); }
+    let names = guard.model.uts.lock().clone();
+    guard.model.uts = Arc::new(Mutex::new(names));
+    Ok(0)
 }
 
 fn sys_setns(_fd: usize, _nstype: usize) -> AxResult<isize> {

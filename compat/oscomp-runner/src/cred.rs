@@ -636,6 +636,24 @@ impl SchedSettings {
     }
 }
 
+/// The names returned by uname are shared by members of one UTS namespace.
+#[derive(Clone, Debug)]
+pub struct UtsNames {
+    pub nodename: [u8; 65],
+    pub domainname: [u8; 65],
+}
+
+impl UtsNames {
+    fn initial() -> Arc<Mutex<Self>> {
+        static INITIAL: Mutex<Option<Arc<Mutex<UtsNames>>>> = Mutex::new(None);
+        INITIAL.lock().get_or_insert_with(|| {
+            let mut nodename = [0; 65];
+            nodename[..6].copy_from_slice(b"oscomp");
+            Arc::new(Mutex::new(Self { nodename, domainname: [0; 65] }))
+        }).clone()
+    }
+}
+
 /// 一个进程（线程）的全部"模型侧"状态。
 ///
 /// 单独打包成一个结构而不是把十几个字段摊进 [`crate::process::ProcessControlBlock`]，
@@ -647,6 +665,7 @@ pub struct ProcModel {
     // ---- 维度一：实体 ----
     /// 凭证（`getuid` 家族、信号权限、execve 的 setuid 位）。
     pub cred: Cred,
+    pub uts: Arc<Mutex<UtsNames>>,
     /// 资源限制（`prlimit64`，并真正参与 `fork`/`open` 的判定）。
     pub rlimits: Arc<Mutex<Rlimits>>,
     /// 所属会话（含**控制终端**与前台进程组）。同一会话的进程共享这个 `Arc`。
@@ -692,6 +711,7 @@ impl Default for ProcModel {
     fn default() -> Self {
         Self {
             cred: Cred::root(),
+            uts: UtsNames::initial(),
             stop_reported: false,
             rlimits: Arc::new(Mutex::new(Rlimits::new())),
             session: Arc::new(Mutex::new(Session::new(0, 0))),
@@ -728,9 +748,10 @@ impl ProcModel {
     /// * 会话 **共享** `Arc`（同一会话的 ctty 与前台组必须看到同一份数据）；
     /// * 实时信号队列新建（pending 信号不继承，Linux 语义）；
     /// * 停机/ptrace 状态清空（子进程不是被追踪者，除非显式 `PTRACE_TRACEME`）。
-    pub fn fork_copy(&self, share_limits: bool) -> Self {
+    pub fn fork_copy(&self, share_limits: bool, new_uts: bool) -> Self {
         Self {
             cred: self.cred.clone(),
+            uts: if new_uts { Arc::new(Mutex::new(self.uts.lock().clone())) } else { self.uts.clone() },
             stop_reported: false,
             rlimits: if share_limits { self.rlimits.clone() } else { Arc::new(Mutex::new(*self.rlimits.lock())) },
             session: self.session.clone(),
@@ -757,6 +778,7 @@ impl ProcModel {
     pub fn exec_keep(&self) -> Self {
         Self {
             cred: self.cred.clone(),
+            uts: self.uts.clone(),
             stop_reported: false,
             rlimits: self.rlimits.clone(),
             session: self.session.clone(),
