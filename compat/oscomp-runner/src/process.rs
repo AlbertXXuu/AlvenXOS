@@ -1253,6 +1253,8 @@ impl ChildEvent {
 
 pub struct ProcessManager {
     processes: BTreeMap<Pid, Arc<Mutex<ProcessControlBlock>>>,
+    /// Like the PCB table, group membership persists until reap.
+    members: BTreeSet<(Pid, Pid)>,
     next_pid: Pid,
     /// 维度一：会话表（`sid -> Session`）。
     ///
@@ -1359,7 +1361,12 @@ impl ProcessManager {
     }
 
     pub fn new() -> Self {
-        Self { processes: BTreeMap::new(), next_pid: 1, sessions: BTreeMap::new() }
+        Self {
+            processes: BTreeMap::new(),
+            members: BTreeSet::new(),
+            next_pid: 1,
+            sessions: BTreeMap::new(),
+        }
     }
 
     /// 取（必要时创建）会话 `sid` 的共享对象。
@@ -1511,7 +1518,10 @@ impl ProcessManager {
             let p = pcb.lock();
             (p.pid, p.tgid)
         };
-        self.processes.insert(pid, pcb);
+        if let Some(old) = self.processes.insert(pid, pcb) {
+            self.members.remove(&(old.lock().tgid, pid));
+        }
+        self.members.insert((tgid, pid));
         if pid == tgid {
             PROC_PIDS.lock().insert(pid);
         }
@@ -1535,10 +1545,9 @@ impl ProcessManager {
     /// Used by `kill()` to broadcast a process-directed signal over the whole
     /// group, and by `exit_group()` bookkeeping.
     pub fn threads_of(&self, tgid: Pid) -> Vec<(Pid, Arc<Mutex<ProcessControlBlock>>)> {
-        self.processes
-            .iter()
-            .filter(|(_, pcb)| pcb.lock().tgid == tgid)
-            .map(|(pid, pcb)| (*pid, pcb.clone()))
+        self.members
+            .range((tgid, 0)..=(tgid, Pid::MAX))
+            .filter_map(|&(_, tid)| self.get(tid).map(|pcb| (tid, pcb)))
             .collect()
     }
 
@@ -1549,10 +1558,8 @@ impl ProcessManager {
     /// the leader keeps the wakeup working when the leader's PCB has already been
     /// reaped and only worker threads (possibly blocked in `wait4()`) are left.
     pub fn group_wait_queue(&self, tgid: Pid) -> Option<Arc<axtask::WaitQueue>> {
-        let pcb = self
-            .processes
-            .values()
-            .find(|pcb| pcb.lock().tgid == tgid)?;
+        let &(_, tid) = self.members.range((tgid, 0)..=(tgid, Pid::MAX)).next()?;
+        let pcb = self.get(tid)?;
         let queue = pcb.lock().wait_queue.clone();
         Some(queue)
     }
@@ -1681,8 +1688,12 @@ impl ProcessManager {
         let Some(pcb) = self.processes.remove(&pid) else {
             return 0;
         };
+        let (tgid, ppid) = {
+            let task = pcb.lock();
+            (task.tgid, task.ppid)
+        };
+        self.members.remove(&(tgid, pid));
         PROC_PIDS.lock().remove(&pid);
-        let ppid = pcb.lock().ppid;
         if ppid != pid {
             if let Some(parent) = self.processes.get(&ppid) {
                 parent.lock().children.lock().retain(|&c| c != pid);
