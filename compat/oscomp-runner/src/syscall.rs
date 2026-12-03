@@ -5550,11 +5550,48 @@ fn read_timespec(ptr: usize) -> AxResult<core::time::Duration> {
     Ok(core::time::Duration::new(secs as u64, nsecs as u32))
 }
 
+fn interruptible_sleep(deadline: core::time::Duration, rem_ptr: usize) -> AxResult<isize> {
+    if deadline <= axhal::time::monotonic_time() { return Ok(0); }
+    let pcb = current_pcb();
+    let (signals, wait) = {
+        let p = pcb.lock();
+        let signals = p.pending_signals.clone();
+        let mut state = signals.lock();
+        let wait = state.timed_sleep.get_or_insert_with(|| process::IoSleep {
+            queue: Arc::new(axtask::WaitQueue::new()),
+            task: p.model.task_ref.clone(),
+            interrupted: Arc::new(core::sync::atomic::AtomicBool::new(false)),
+        }).clone();
+        state.io_sleep = Some(wait.clone());
+        drop(state);
+        (signals, wait)
+    };
+    let wall_deadline = deadline.saturating_add(core::time::Duration::from_nanos(axhal::time::epochoffset_nanos()));
+    let result = loop {
+        wait.interrupted.store(false, Ordering::Release);
+        crate::task::stop_self_if_requested();
+        let left = deadline.saturating_sub(axhal::time::monotonic_time());
+        if left.is_zero() { break Ok(0); }
+        if crate::task::has_interrupting_signal() || crate::task::pending_group_exit_code().is_some() {
+            if rem_ptr != 0 {
+                let mut value = [0;16];
+                value[..8].copy_from_slice(&left.as_secs().to_le_bytes());
+                value[8..].copy_from_slice(&u64::from(left.subsec_nanos()).to_le_bytes());
+                if let Err(error) = write_user_bytes(&pcb.lock(), rem_ptr, &value) { break Err(error); }
+            }
+            break Err(linux_err(LinuxError::EINTR));
+        }
+        wait.queue.wait_deadline_if(wall_deadline, || !wait.interrupted.load(Ordering::Acquire));
+    };
+    signals.lock().io_sleep = None;
+    result
+}
+
 fn sys_clock_nanosleep(
     clockid: usize,
     flags: usize,
     req_ptr: usize,
-    _rem_ptr: usize,
+    rem_ptr: usize,
 ) -> AxResult<isize> {
     const TIMER_ABSTIME: usize = 1;
     if flags & !TIMER_ABSTIME != 0 {
@@ -5569,29 +5606,22 @@ fn sys_clock_nanosleep(
     }
 
     let requested = read_timespec(req_ptr)?;
-    let delay = if flags & TIMER_ABSTIME != 0 {
-        requested.saturating_sub(clock_now(clockid)?)
-    } else {
+    let now = axhal::time::monotonic_time();
+    let absolute = flags & TIMER_ABSTIME != 0;
+    let deadline = if absolute && matches!(clockid, CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
         requested
+    } else if absolute {
+        now.saturating_add(requested.saturating_sub(clock_now(clockid)?))
+    } else {
+        now.saturating_add(requested)
     };
-    if !delay.is_zero() {
-        axtask::sleep(delay);
-    }
-    Ok(0)
+    // Absolute sleeps leave the user's remaining-time storage untouched.
+    interruptible_sleep(deadline, if absolute {0} else {rem_ptr})
 }
 
-/// sys_nanosleep: Sleep for a specified time.
-///
-/// The duration is copied out of user space first (holding the PCB/aspace lock
-/// only while reading). The lock MUST be released before blocking: sleeping
-/// with the PCB lock held would deadlock every other task that touches this
-/// process (signal delivery, child exit, the parent's `wait`).
-fn sys_nanosleep(req_ptr: usize, _rem_ptr: usize) -> AxResult<isize> {
+fn sys_nanosleep(req_ptr: usize, rem_ptr: usize) -> AxResult<isize> {
     let duration = read_timespec(req_ptr)?;
-    if !duration.is_zero() {
-        axtask::sleep(duration);
-    }
-    Ok(0)
+    interruptible_sleep(axhal::time::monotonic_time().saturating_add(duration), rem_ptr)
 }
 
 // ============================================================

@@ -102,13 +102,24 @@ impl WaitQueue {
         duration: core::time::Duration,
         condition: F,
     ) -> Option<bool> {
+        self.wait_deadline_if(axhal::time::wall_time().saturating_add(duration), condition)
+    }
+
+    /// Same atomic predicate and enqueue, but preserve an existing deadline
+    /// across signal rechecks instead of adding time spent entering the queue.
+    #[cfg(feature = "irq")]
+    pub fn wait_deadline_if<F: FnOnce() -> bool>(
+        &self,
+        deadline: core::time::Duration,
+        condition: F,
+    ) -> Option<bool> {
         let mut rq = current_run_queue::<NoPreemptIrqSave>();
         let current = crate::current();
         let wq = self.queue.lock();
         if !condition() {
             return None;
         }
-        let deadline = axhal::time::wall_time() + duration;
+        if deadline <= axhal::time::wall_time() { return Some(true); }
         crate::timers::set_alarm_wakeup(deadline, current.clone());
         rq.blocked_resched(wq);
         let timed_out = current.in_wait_queue();

@@ -919,8 +919,11 @@ impl ExecBacking {
 pub struct PendingSignals {
     signals: axtask::SigSet,
     pub io_sleep: Option<IoSleep>,
+    /// Reuse the thread-local timed wait across periodic nanosleeps.
+    pub timed_sleep: Option<IoSleep>,
 }
 
+#[derive(Clone)]
 pub struct IoSleep {
     pub queue: Arc<axtask::WaitQueue>,
     pub task: axtask::WeakTaskRef,
@@ -929,7 +932,7 @@ pub struct IoSleep {
 
 impl Default for PendingSignals {
     fn default() -> Self {
-        Self { signals: axtask::SigSet::new(), io_sleep: None }
+        Self { signals: axtask::SigSet::new(), io_sleep: None, timed_sleep: None }
     }
 }
 
