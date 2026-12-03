@@ -5568,7 +5568,7 @@ fn read_timespec(ptr: usize) -> AxResult<core::time::Duration> {
 fn interruptible_sleep(deadline: core::time::Duration, rem_ptr: usize) -> AxResult<isize> {
     if deadline <= axhal::time::monotonic_time() { return Ok(0); }
     let pcb = current_pcb();
-    let (signals, wait) = {
+    let (signals, wait, mut check_signal) = {
         let p = pcb.lock();
         let signals = p.pending_signals.clone();
         let mut state = signals.lock();
@@ -5577,26 +5577,33 @@ fn interruptible_sleep(deadline: core::time::Duration, rem_ptr: usize) -> AxResu
             task: p.model.task_ref.clone(),
             interrupted: Arc::new(core::sync::atomic::AtomicBool::new(false)),
         }).clone();
+        wait.interrupted.store(false, Ordering::Release);
         state.io_sleep = Some(wait.clone());
+        let needs_check = !state.is_empty() || matches!(p.state, ProcessState::Stopped | ProcessState::Traced)
+            || p.thread_group.lock().exit_requested().is_some();
         drop(state);
-        (signals, wait)
+        (signals, wait, needs_check)
     };
     let wall_deadline = deadline.saturating_add(core::time::Duration::from_nanos(axhal::time::epochoffset_nanos()));
     let result = loop {
-        wait.interrupted.store(false, Ordering::Release);
-        crate::task::stop_self_if_requested();
-        let left = deadline.saturating_sub(axhal::time::monotonic_time());
-        if left.is_zero() { break Ok(0); }
-        if crate::task::has_interrupting_signal() || crate::task::pending_group_exit_code().is_some() {
-            if rem_ptr != 0 {
-                let mut value = [0;16];
-                value[..8].copy_from_slice(&left.as_secs().to_le_bytes());
-                value[8..].copy_from_slice(&u64::from(left.subsec_nanos()).to_le_bytes());
-                if let Err(error) = write_user_bytes(&pcb.lock(), rem_ptr, &value) { break Err(error); }
+        if check_signal {
+            wait.interrupted.store(false, Ordering::Release);
+            crate::task::stop_self_if_requested();
+            if crate::task::has_interrupting_signal() || crate::task::pending_group_exit_code().is_some() {
+                let left = deadline.saturating_sub(axhal::time::monotonic_time());
+                if left.is_zero() { break Ok(0); }
+                if rem_ptr != 0 {
+                    let mut value = [0;16];
+                    value[..8].copy_from_slice(&left.as_secs().to_le_bytes());
+                    value[8..].copy_from_slice(&u64::from(left.subsec_nanos()).to_le_bytes());
+                    if let Err(error) = write_user_bytes(&pcb.lock(), rem_ptr, &value) { break Err(error); }
+                }
+                break Err(linux_err(LinuxError::EINTR));
             }
-            break Err(linux_err(LinuxError::EINTR));
         }
-        wait.queue.wait_deadline_if(wall_deadline, || !wait.interrupted.load(Ordering::Acquire));
+        let timed_out = wait.queue.wait_deadline_if(wall_deadline, || !wait.interrupted.load(Ordering::Acquire));
+        if timed_out == Some(true) { break Ok(0); }
+        check_signal = true;
     };
     signals.lock().io_sleep = None;
     result
