@@ -6171,61 +6171,61 @@ fn sys_rt_sigtimedwait(
         let raw = read_user_vec(&g, set_ptr, 8)?;
         u64::from_le_bytes(raw[0..8].try_into().unwrap())
     };
-    let max_iters = if timeout_ptr != 0 {
-        let d = read_timespec(timeout_ptr)?;
-        Some(((d.as_millis() / 10) + 1) as u64)
-    } else {
-        None
-    };
-    let mut iters = 0u64;
-
+    // The caller normally blocks the signals it is waiting for. Its
+    // asynchronous delivery mask must not exclude them from a synchronous wait.
+    let want = want & !(crate::task::signal_to_bit(crate::task::SIGKILL)
+        | crate::task::signal_to_bit(crate::task::SIGSTOP));
+    let timeout = if timeout_ptr == 0 { None } else { Some(read_timespec(timeout_ptr)?) };
+    let started = axhal::time::monotonic_time();
     loop {
         let taken = {
             let g = pcb.lock();
-            let mask = g.signal_mask.lock().bits();
-            let cand = want & !mask;
+            let mut rt = g.model.rt_pending.lock();
+            let mut pending = g.pending_signals.lock();
+            let mut requested = want;
             let mut found = None;
-            if cand != 0 {
-                {
-                    let mut rt = g.model.rt_pending.lock();
-                    for s in 1..=64usize {
-                        if cand & (1u64 << (s - 1)) == 0 {
-                            continue;
-                        }
-                        if let Some(info) = rt.take(Some(s as i32), mask) {
-                            found = Some(info);
-                            break;
-                        }
+            while requested != 0 {
+                let signo = requested.trailing_zeros() as i32 + 1;
+                if let Some(info) = rt.take(Some(signo), 0) {
+                    // For standard signals the bitmap and optional siginfo
+                    // describe one coalesced event. RT payloads remain queued.
+                    if signo < 32 {
+                        rt.clear(signo);
+                        pending.remove(signo);
                     }
+                    found = Some(info);
+                    break;
                 }
-                if found.is_none() {
-                    let mut p = g.pending_signals.lock();
-                    let bits = p.bits() & cand;
-                    if bits != 0 {
-                        let signo = bits.trailing_zeros() + 1;
-                        p.remove(signo as i32);
-                        found = Some(crate::cred::SigInfo::user(signo as i32, 0, 0));
-                    }
+                if pending.contains(signo) {
+                    pending.remove(signo);
+                    found = Some(crate::cred::SigInfo::user(signo, 0, 0));
+                    break;
                 }
+                requested &= requested - 1;
             }
             found
         };
-
         if let Some(info) = taken {
             if info_ptr != 0 {
-                let g = pcb.lock();
-                write_siginfo(&g, info_ptr, &info)?;
+                write_siginfo(&pcb.lock(), info_ptr, &info)?;
             }
             return Ok(info.signo as isize);
         }
 
-        if let Some(m) = max_iters {
-            if iters >= m {
+        let tick = core::time::Duration::from_nanos(crate::timer::TICK_INTERVAL_NANOS);
+        let delay = if let Some(timeout) = timeout {
+            let elapsed = axhal::time::monotonic_time().saturating_sub(started);
+            if elapsed >= timeout {
                 return Err(linux_err(LinuxError::EAGAIN));
             }
+            (timeout - elapsed).min(tick)
+        } else {
+            tick
+        };
+        if crate::task::pending_group_exit_code().is_some() || crate::task::has_interrupting_signal() {
+            return Err(linux_err(LinuxError::EINTR));
         }
-        iters += 1;
-        axtask::sleep(core::time::Duration::from_millis(10));
+        axtask::sleep(delay);
     }
 }
 
