@@ -93,7 +93,22 @@ const DEFAULT_LTP: &str = concat!(
     "alarm02:60,alarm03:60,alarm05:60,alarm06:60,alarm07:60,sigaction01:60,",
     "sigaction02:60,sigsuspend01:60,sigprocmask01:60,tgkill01:60,tgkill02:60,utsname01:60,",
     "utsname02:60,utsname03:60,utsname04:60,execve02:60,execve03:60,execve04:60,",
-    "execve05:60",
+    "execve05:60,",
+    // System V shared memory and message queues on the original RV64 images.
+    "shmat01:90,shmat02:90,shmctl01:90,shmctl02:90,shmctl03:90,shmctl04:90,",
+    "shmctl06:90,shmctl07:90,shmdt01:90,shmdt02:90,shmget02:90,shmget03:90,",
+    "shmget04:90,msgget01:90,msgget02:90,msgsnd01:90,msgsnd02:90,msgsnd05:90,",
+    "msgsnd06:90,msgrcv01:90,msgrcv02:90,msgrcv05:90,msgrcv06:90,msgrcv07:90,",
+    "msgctl01:90,msgctl02:90,msgctl03:90,msgctl04:90,msgctl05:90,msgctl06:90,",
+    // Descriptor, filesystem, credential, timer and scheduling semantics.
+    "fsync01:330,fsync04:330,fstatfs01:90,fstatfs02:90,lchown01:90,lchown02:90,",
+    "utime01:90,utime02:90,utime03:90,utime04:90,utime05:90,utimensat01:90,",
+    "utimes01:90,setfsuid01:90,setfsuid02:90,setfsuid03:90,setfsgid01:90,setfsgid02:90,",
+    "chmod07:90,statfs01:90,socketpair01:90,socketpair02:90,clock_nanosleep01:90,clock_nanosleep02:90,",
+    "clock_nanosleep03:90,clock_nanosleep04:90,fpathconf01:90,pathconf01:90,pathconf02:90,readlink03:90,",
+    "getrandom01:90,getrandom02:90,getrandom03:90,posix_fadvise01:90,posix_fadvise02:90,posix_fadvise03:90,",
+    "posix_fadvise04:90,sched_rr_get_interval02:90,sched_rr_get_interval03:90,fcntl26:90,signalfd01:90,signalfd4_01:90,",
+    "signalfd4_02:90",
 );
 #[cfg(not(target_arch = "riscv64"))]
 const DEFAULT_LTP: &str = "fork01:30,getpid01:30,getpid02:30,stat01:30,stat02:30,stat03:30";
