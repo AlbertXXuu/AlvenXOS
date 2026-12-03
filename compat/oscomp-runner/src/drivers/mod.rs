@@ -27,6 +27,8 @@ extern crate alloc;
 pub mod blockdev;
 pub mod chardev;
 pub mod irqstat;
+#[cfg(target_arch = "riscv64")]
+pub mod rtc;
 
 use alloc::format;
 use alloc::string::{String, ToString};

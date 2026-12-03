@@ -313,7 +313,9 @@ static CONSOLE_NODE: CharNode = CharNode {
 };
 
 /// `/dev` 里的字符设备节点表（顺序即 `/proc/devices` 的展示顺序）。
-static NODES: [&CharNode; 7] = [
+static NODES: &[&CharNode] = &[
+    #[cfg(target_arch = "riscv64")]
+    &super::rtc::NODE,
     &NULL_NODE,
     &ZERO_NODE,
     &FULL_NODE,
@@ -325,7 +327,7 @@ static NODES: [&CharNode; 7] = [
 
 /// 所有字符设备节点。
 pub fn nodes() -> &'static [&'static CharNode] {
-    &NODES
+    NODES
 }
 
 /// 按路径查节点（`open("/dev/zero")` 的入口）。

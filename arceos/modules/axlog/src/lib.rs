@@ -50,6 +50,9 @@
 
 extern crate log;
 
+#[cfg(feature = "kernel-log")]
+pub mod kmsg;
+
 use core::fmt::{self, Write};
 use core::str::FromStr;
 
@@ -153,6 +156,8 @@ impl Log for Logger {
             return;
         }
 
+        #[cfg(feature = "kernel-log")]
+        kmsg::append(record);
         let level = record.level();
         let line = record.line().unwrap_or(0);
         let path = record.target();

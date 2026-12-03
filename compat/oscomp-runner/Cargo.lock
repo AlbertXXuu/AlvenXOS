@@ -1242,6 +1242,7 @@ dependencies = [
  "axsync",
  "axtask",
  "bitflags 2.13.0",
+ "chrono",
  "crate_interface",
  "ext4-view",
  "fatfs",

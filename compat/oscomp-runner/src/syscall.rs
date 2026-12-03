@@ -192,6 +192,7 @@ pub const SYS_NANOSLEEP: usize = 101;
 pub const SYS_GETITIMER: usize = 102;
 pub const SYS_SETITIMER: usize = 103;
 pub const SYS_GETRUSAGE: usize = 165;
+pub const SYS_SYSLOG: usize = 116;
 pub const SYS_SYSINFO: usize = 179;
 
 // System V shared memory
@@ -428,6 +429,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_SETITIMER => sys_itimer(args[0], Some(args[1]), args[2]),
         SYS_CLOCK_NANOSLEEP => sys_clock_nanosleep(args[0], args[1], args[2], args[3]),
         SYS_GETRUSAGE  => sys_getrusage(args[0], args[1]),
+        SYS_SYSLOG     => sys_syslog(args[0] as i32, args[1], args[2] as i32),
         SYS_SYSINFO    => sys_sysinfo(args[0]),
         SYS_UTIMENSAT  => Ok(0),
 
@@ -3528,6 +3530,18 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
 
     let entry = fd_entry_of(fd)?;
     match request {
+        #[cfg(target_arch = "riscv64")]
+        crate::drivers::rtc::RTC_RD_TIME => {
+            let FdKind::Char(node) = entry.kind else {
+                return Err(linux_err(LinuxError::ENOTTY));
+            };
+            if !core::ptr::eq(node, &crate::drivers::rtc::NODE) {
+                return Err(linux_err(LinuxError::ENOTTY));
+            }
+            let time = crate::drivers::rtc::read_time()?;
+            write_user_bytes(&current_pcb().lock(), arg, &time)?;
+            Ok(0)
+        }
         // 阶段 8：两个块设备 ioctl。非块设备 fd 上调用返回 ENOTTY，
         // 与 Linux 一致（`ioctl(2)`: "inappropriate ioctl for device"）。
         BLKGETSIZE64 | BLKSSZGET => {
@@ -4442,6 +4456,36 @@ fn sys_itimer(which: usize, new_ptr: Option<usize>, old_ptr: usize) -> AxResult<
         crate::uaccess::copy_to_user(&mut aspace.lock(), old_ptr, &bytes)
     })?;
     Ok(0)
+}
+
+fn sys_syslog(action: i32, buf: usize, len: i32) -> AxResult<isize> {
+    use axlog::kmsg;
+    if !current_pcb().lock().model.cred.is_root() {
+        return Err(linux_err(LinuxError::EPERM));
+    }
+    match action {
+        0 | 1 => Ok(0), // CLOSE / OPEN
+        3 | 4 => { // READ_ALL / READ_CLEAR
+            if len < 0 || buf == 0 {
+                return Err(AxError::InvalidInput);
+            }
+            let mut bytes = alloc::vec![0; (len as usize).min(kmsg::CAPACITY)];
+            let (n, cursor) = kmsg::snapshot(&mut bytes);
+            write_user_bytes(&current_pcb().lock(), buf, &bytes[..n])?;
+            if action == 4 && len > 0 {
+                kmsg::clear_until(cursor);
+            }
+            Ok(n as isize)
+        }
+        5 => {
+            let (_, end) = kmsg::snapshot(&mut []);
+            kmsg::clear_until(end);
+            Ok(0)
+        }
+        10 => Ok(kmsg::CAPACITY as isize), // SIZE_BUFFER
+        2 | 6..=9 => Err(AxError::Unsupported),
+        _ => Err(AxError::InvalidInput),
+    }
 }
 
 const CLOCK_REALTIME: usize = 0;
