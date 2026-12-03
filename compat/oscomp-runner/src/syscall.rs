@@ -5006,7 +5006,7 @@ fn sys_ftruncate(fd: usize, length: usize) -> AxResult<isize> {
         }
         table.get(fd).cloned().ok_or(AxError::BadFileDescriptor)?
     };
-    if entry.flags & O_PATH != 0 {
+    if entry.flags & process::O_PATH != 0 {
         return Err(AxError::BadFileDescriptor);
     }
     if !matches!(entry.kind, FdKind::File) || entry.flags & (O_WRONLY | O_RDWR) == 0 {
