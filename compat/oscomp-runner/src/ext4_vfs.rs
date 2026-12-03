@@ -3,7 +3,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -14,7 +14,30 @@ use lazyinit::LazyInit;
 
 const BLOCK_SIZE: u64 = 512;
 
-struct Ext4Volume(Ext4);
+struct Ext4Volume {
+    fs: Ext4,
+    // Nodes are recreated on path lookup. Retain a few large immutable files
+    // across opens so concurrent executables do not reread the same disk blocks.
+    recent: VecDeque<(String, Arc<Vec<u8>>)>,
+}
+
+impl Ext4Volume {
+    fn contents(&mut self, path: &str) -> VfsResult<Arc<Vec<u8>>> {
+        if let Some(index) = self.recent.iter().position(|(name, _)| name == path) {
+            let entry = self.recent.remove(index).unwrap();
+            let data = entry.1.clone();
+            self.recent.push_front(entry);
+            return Ok(data);
+        }
+        let data = Arc::new(self.fs.read(path).map_err(as_vfs_err)?);
+        // At most 16 MiB retained per mounted read-only EXT4 volume.
+        if (32 * 1024..=4 * 1024 * 1024).contains(&data.len()) {
+            if self.recent.len() == 4 { self.recent.pop_back(); }
+            self.recent.push_front((path.to_string(), data.clone()));
+        }
+        Ok(data)
+    }
+}
 
 // The reader is Send and Ext4 is constructed inside this adapter. Its Rc
 // handles and mutably borrowed caches are only accessed under the volume lock
@@ -49,7 +72,7 @@ pub struct Ext4FileSystem {
 
 impl Ext4FileSystem {
     pub fn new(reader: impl Ext4Read + Send + 'static) -> Result<Self, Ext4Error> {
-        let volume = Arc::new(Mutex::new(Ext4Volume(Ext4::load(Box::new(reader))?)));
+        let volume = Arc::new(Mutex::new(Ext4Volume { fs: Ext4::load(Box::new(reader))?, recent: VecDeque::new() }));
         let root_dir = Arc::new(Ext4DirNode {
             path: String::from("/"),
             volume,
@@ -76,7 +99,7 @@ pub struct Ext4FileNode {
     size: u64,
     volume: Arc<Mutex<Ext4Volume>>,
     /// Cached file content to avoid repeated slow ext4 reads.
-    cache: Mutex<Option<Vec<u8>>>,
+    cache: Mutex<Option<Arc<Vec<u8>>>>,
 }
 
 fn as_vfs_err(e: ext4_view::Ext4Error) -> VfsError {
@@ -154,7 +177,7 @@ impl VfsNodeOps for Ext4DirNode {
         };
 
         let child_path = join_path(&self.path, first);
-        let metadata = self.volume.lock().0.metadata(&child_path);
+        let metadata = self.volume.lock().fs.metadata(&child_path);
         match metadata {
             Ok(meta) => {
                 let node: VfsNodeRef = if meta.is_dir() {
@@ -220,7 +243,7 @@ impl VfsNodeOps for Ext4DirNode {
 
     fn read_dir(&self, start_idx: usize, dirents: &mut [VfsDirEntry]) -> VfsResult<usize> {
         let volume = self.volume.lock();
-        let entries = volume.0.read_dir(&self.path).map_err(as_vfs_err)?;
+        let entries = volume.fs.read_dir(&self.path).map_err(as_vfs_err)?;
 
         let mut count = 0;
         for entry in entries.skip(start_idx) {
@@ -258,26 +281,7 @@ impl VfsNodeOps for Ext4FileNode {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
         let mut cache = self.cache.lock();
         if cache.is_none() {
-            let volume = self.volume.lock();
-            let mut file = volume.0.open(&self.path).map_err(as_vfs_err)?;
-            let mut data = alloc::vec![0u8; self.size as usize];
-            let mut total = 0usize;
-            
-            // Read the entire file
-            while total < data.len() {
-                let n = file.read_bytes(&mut data[total..]).map_err(as_vfs_err)?;
-                if n == 0 {
-                    break;
-                }
-                total += n;
-            }
-            
-            if total == 0 && self.size > 0 {
-                return Err(VfsError::Io);
-            }
-            
-            data.truncate(total);
-            *cache = Some(data);
+            *cache = Some(self.volume.lock().contents(&self.path)?);
         }
 
         let data = cache.as_ref().unwrap();
