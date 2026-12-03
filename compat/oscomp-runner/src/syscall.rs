@@ -4974,6 +4974,9 @@ fn sys_fchown(fd: usize, owner: usize, group: usize) -> AxResult<isize> {
 
 /// sys_truncate: Truncate a file to a specified length.
 fn sys_truncate(path_ptr: usize, length: usize) -> AxResult<isize> {
+    if (length as isize) < 0 {
+        return Err(AxError::InvalidInput);
+    }
     let pcb = current_pcb();
     let path = {
         let guard = pcb.lock();
@@ -4991,17 +4994,25 @@ fn sys_truncate(path_ptr: usize, length: usize) -> AxResult<isize> {
 
 /// sys_ftruncate: Truncate a file to a specified length by fd.
 fn sys_ftruncate(fd: usize, length: usize) -> AxResult<isize> {
-    let entry = fd_entry_of(fd)?;
-    if matches!(entry.kind, FdKind::Dir) {
-        return Err(AxError::IsADirectory);
+    if (length as isize) < 0 {
+        return Err(AxError::InvalidInput);
     }
-    if !matches!(entry.kind, FdKind::File) {
+    let pcb = current_pcb();
+    let entry = {
+        let guard = pcb.lock();
+        let table = guard.fd_table.lock();
+        if table.get_socket(fd).is_some() {
+            return Err(AxError::InvalidInput);
+        }
+        table.get(fd).cloned().ok_or(AxError::BadFileDescriptor)?
+    };
+    if entry.flags & O_PATH != 0 {
+        return Err(AxError::BadFileDescriptor);
+    }
+    if !matches!(entry.kind, FdKind::File) || entry.flags & (O_WRONLY | O_RDWR) == 0 {
         return Err(AxError::InvalidInput);
     }
     entry.file_system.require_writable()?;
-    if entry.file_system.is_vfat() && entry.flags & (O_WRONLY | O_RDWR) == 0 {
-        return Err(AxError::InvalidInput);
-    }
     entry.truncate_file(length)?;
     Ok(0)
 }

@@ -508,9 +508,9 @@ fn setup_environment(root: &str) -> Vec<(String, String)> {
     for (path, data) in [
         (
             "/etc/passwd",
-            "root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n",
+            "root:x:0:0:root:/:/bin/sh\ndaemon:x:1:1:daemon:/usr/sbin:/bin/false\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n",
         ),
-        ("/etc/group", "root:x:0:\nnogroup:x:65534:\n"),
+        ("/etc/group", "root:x:0:\ndaemon:x:1:\nnogroup:x:65534:\n"),
     ] {
         if !fs.exists(path) {
             if let Err(err) = fs.write_at(path, Some(0), data.as_bytes()) {
