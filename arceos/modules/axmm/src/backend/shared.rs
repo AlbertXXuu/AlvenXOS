@@ -34,6 +34,7 @@ impl SharedPages {
 
     pub(super) fn read(&self, offset: usize, output: &mut [u8]) {
         let base = offset / PAGE_SIZE_4K * PAGE_SIZE_4K;
+        debug_assert!(output.len() <= PAGE_SIZE_4K - (offset - base));
         let frames = self.frames.lock();
         if let Some(&frame) = frames.get(&base) {
             // The shared backing pins this frame, including after another
