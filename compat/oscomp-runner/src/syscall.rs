@@ -1319,6 +1319,13 @@ pub fn setup_initial_elf(
 ///   POSIX requires.
 /// * **fd table identity** -- threads keep sharing it; no copying happens here.
 fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> AxResult<isize> {
+    replace_process_image(path_ptr, argv_ptr, envp_ptr)?;
+    // trap_return never unwinds this stack. Keep every owned loader buffer
+    // and PCB reference in the fallible function above so success drops them.
+    crate::trap::trap_return();
+}
+
+fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> AxResult<()> {
     let pcb = current_pcb();
     let (path, argv, envp) = {
         let guard = pcb.lock();
@@ -1475,7 +1482,7 @@ fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> AxResult<isi
     // location again; tell this task (and only this task) about it.
     crate::task::set_current_trap_ctx_vaddr(layout::trap_context_base());
 
-    crate::trap::trap_return();
+    Ok(())
 }
 
 /// Find an exited (zombie) child of the current process.
