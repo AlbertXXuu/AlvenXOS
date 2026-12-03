@@ -18,7 +18,7 @@
 //! | `/proc/interrupts` | 阶段 8：中断源与触发次数（[`crate::drivers::irqstat`]） |
 //! | `/proc`, `/proc/self`, `/proc/thread-self`, `/proc/<tgid>` | directories |
 //!
-//! A parent may also inspect its direct children through `/proc/<pid>/stat`.
+//! Numeric process directories expose public statistics through `/proc/<pid>/stat`.
 //! Other per-process files are limited to the caller. Everything is read-only.
 //!
 //! The helpers take the already-locked [`ProcessControlBlock`] on purpose: the
@@ -61,7 +61,7 @@ fn split<'a>(
     let (own, is_thread) = match dir {
         "self" => (true, false),
         "thread-self" => (true, true),
-        other => (other.parse::<usize>().ok() == Some(guard.tgid), false),
+        other => (other == guard.tgid.to_string(), false),
     };
     if !own {
         return None;
@@ -69,17 +69,15 @@ fn split<'a>(
     Some((name, is_thread))
 }
 
-/// Numeric child directories expose the process statistics that a parent can
-/// inspect while waiting for a state change.
-fn child_entry<'a>(guard: &ProcessControlBlock, path: &'a str) -> Option<(usize, &'a str)> {
+/// Parse a numeric directory or public stat file belonging to another leader.
+fn other_entry<'a>(guard: &ProcessControlBlock, path: &'a str) -> Option<(usize, &'a str)> {
     let rest = path.strip_prefix("/proc/")?;
-    let (pid, name) = rest.split_once('/').unwrap_or((rest, ""));
-    let pid = pid.parse::<usize>().ok()?;
-    if (name.is_empty() || name == "stat") && guard.children.lock().contains(&pid) {
-        Some((pid, name))
-    } else {
-        None
+    let (component, name) = rest.split_once('/').unwrap_or((rest, ""));
+    let pid = component.parse::<usize>().ok()?;
+    if pid == guard.tgid || component != pid.to_string() || !(name.is_empty() || name == "stat") {
+        return None;
     }
+    Some((pid, name))
 }
 
 /// The program name as `/proc/<pid>/comm` reports it: the basename of the
@@ -88,9 +86,11 @@ fn comm_of(guard: &MutexGuard<'_, ProcessControlBlock>) -> String {
     let exe = guard.exe_path.lock().clone();
     let base = exe.rsplit('/').next().unwrap_or(&exe);
     let mut name = String::from(base);
-    if name.len() > 15 {
-        name.truncate(15);
+    let mut end = name.len().min(15);
+    while !name.is_char_boundary(end) {
+        end -= 1;
     }
+    name.truncate(end);
     name
 }
 
@@ -176,8 +176,11 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         }
         return None;
     }
-    if let Some((_, name)) = child_entry(guard, path) {
-        return Some(ProcEntry { is_dir: name.is_empty(), size: if name.is_empty() { 512 } else { 0 } });
+    if let Some((pid, name)) = other_entry(guard, path) {
+        return crate::process::proc_pid_exists(pid).then_some(ProcEntry {
+            is_dir: name.is_empty(),
+            size: if name.is_empty() { 512 } else { 0 },
+        });
     }
     if matches!(path, "/proc/sys/fs/pipe-user-pages-soft" | "/proc/sys/fs/pipe-max-size") {
         return Some(ProcEntry { is_dir: false, size: 0 });
@@ -228,8 +231,7 @@ pub fn entries(
             (String::from("self"), true),
             (String::from("thread-self"), true),
         ];
-        names.push((guard.tgid.to_string(), true));
-        names.extend(guard.children.lock().iter().map(|pid| (pid.to_string(), true)));
+        names.extend(crate::process::proc_pids().into_iter().map(|pid| (pid.to_string(), true)));
         // System-wide files live next to the PID entries.
         names.push((String::from("meminfo"), false));
         names.push((String::from("mounts"), false));
@@ -264,8 +266,9 @@ pub fn entries(
             (String::from("threads-max"), false),
         ]);
     }
-    if let Some((_, "")) = child_entry(guard, path) {
-        return Some(alloc::vec![(String::from("stat"), false)]);
+    if let Some((pid, "")) = other_entry(guard, path) {
+        return crate::process::proc_pid_exists(pid)
+            .then(|| alloc::vec![(String::from("stat"), false)]);
     }
     let (name, _) = split(guard, path)?;
     if name == "fd" {
@@ -286,34 +289,32 @@ pub fn entries(
     ])
 }
 
-/// Sample a child without holding the caller's PCB lock or the process table
-/// lock. The child can exit or change credentials after its directory is opened.
+/// Drop the caller's PCB before sampling another process. Public job-control
+/// and state fields stay visible even when its address fields are restricted.
 pub fn read_content(path: &str) -> axerrno::AxResult<Option<Vec<u8>>> {
     if !path.starts_with("/proc/") {
         return Ok(None);
     }
     let caller = crate::task::current_pcb();
-    let (child, parent_tgid, cred) = {
+    let (pid, reader) = {
         let guard = caller.lock();
-        match child_entry(&guard, path) {
-            Some((pid, "stat")) => (pid, guard.tgid, guard.model.cred),
-            _ => return Ok(content(&guard, path)),
+        match other_entry(&guard, path) {
+            Some((pid, "stat")) => (pid, guard.model.cred),
+            _ => return Ok(content(&guard, path, true)),
         }
     };
-    let target = crate::process::process_manager().lock().get(child)
+    let target = crate::process::process_manager().lock().get(pid)
         .ok_or(axerrno::AxError::NotFound)?;
     let target = target.lock();
-    if target.ppid != parent_tgid {
-        return Err(axerrno::AxError::NotFound);
-    }
-    if !cred.is_root() && cred != target.model.cred {
-        return Err(axerrno::AxError::PermissionDenied);
-    }
-    Ok(content(&target, path))
+    let owner = target.model.cred;
+    let may_read_addresses = reader.fsuid == 0 || (target.model.dumpable
+        && [owner.uid, owner.euid, owner.suid].iter().all(|&id| id == reader.fsuid)
+        && [owner.gid, owner.egid, owner.sgid].iter().all(|&id| id == reader.fsgid));
+    Ok(content(&target, path, may_read_addresses))
 }
 
 /// Contents of a synthetic `/proc` file.
-pub fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option<Vec<u8>> {
+fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_addresses: bool) -> Option<Vec<u8>> {
     // System-wide file, not tied to a process (see `lookup()`).
     if path == "/proc/meminfo" {
         return Some(meminfo());
@@ -418,12 +419,12 @@ pub fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Optio
                 starttime = starttime,
                 vsize = vsize,
                 rss = rss,
-                stack = guard.user_stack_base.as_usize(),
+                stack = if read_addresses { guard.user_stack_base.as_usize() } else { 0 },
                 pending = pending,
                 blocked = blocked,
-                heap = guard.heap_base.as_usize(),
-                brk = guard.brk.as_usize(),
-                args = guard.user_stack_base.as_usize() + 0x1000,
+                heap = if read_addresses { guard.heap_base.as_usize() } else { 0 },
+                brk = if read_addresses { guard.brk.as_usize() } else { 0 },
+                args = if read_addresses { guard.user_stack_base.as_usize() + 0x1000 } else { 0 },
             ));
             out.push('\n');
         }

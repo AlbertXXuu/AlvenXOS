@@ -9,7 +9,7 @@
 extern crate alloc;
 
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     string::String,
     sync::Arc,
     vec::Vec,
@@ -580,6 +580,8 @@ pub struct ThreadGroup {
     /// inherited from the parent at `fork()`/`clone()`, so a process group
     /// outlives its leader's children.
     pub pgid: Pid,
+    /// Successful exec closes the parent's setpgid window.
+    pub has_execed: bool,
     /// 阶段 8: session ID (`getsid()`).
     ///
     /// A new session is created by `setsid()`, which also makes the caller the
@@ -618,6 +620,7 @@ impl ThreadGroup {
             tgid,
             pgid,
             sid,
+            has_execed: false,
             threads: alloc::vec![tgid],
             exit_group: false,
             group_exit_code: 0,
@@ -1147,6 +1150,18 @@ pub struct ProcessManager {
 
 use lazyinit::LazyInit;
 
+// Procfs resolves directories while the VFS holds the caller's PCB. Keep the
+// leader names separately so lookup never nests the process table under a PCB.
+static PROC_PIDS: Mutex<BTreeSet<Pid>> = Mutex::new(BTreeSet::new());
+
+pub fn proc_pid_exists(pid: Pid) -> bool {
+    PROC_PIDS.lock().contains(&pid)
+}
+
+pub fn proc_pids() -> Vec<Pid> {
+    PROC_PIDS.lock().iter().copied().collect()
+}
+
 static PROCESS_MANAGER: LazyInit<Mutex<ProcessManager>> = LazyInit::new();
 
 pub fn process_manager() -> &'static Mutex<ProcessManager> {
@@ -1311,8 +1326,14 @@ impl ProcessManager {
     }
 
     pub fn add(&mut self, pcb: Arc<Mutex<ProcessControlBlock>>) {
-        let pid = pcb.lock().pid;
+        let (pid, tgid) = {
+            let p = pcb.lock();
+            (p.pid, p.tgid)
+        };
         self.processes.insert(pid, pcb);
+        if pid == tgid {
+            PROC_PIDS.lock().insert(pid);
+        }
     }
 
     pub fn get(&self, pid: Pid) -> Option<Arc<Mutex<ProcessControlBlock>>> {
@@ -1479,6 +1500,7 @@ impl ProcessManager {
         let Some(pcb) = self.processes.remove(&pid) else {
             return 0;
         };
+        PROC_PIDS.lock().remove(&pid);
         let ppid = pcb.lock().ppid;
         if ppid != pid {
             if let Some(parent) = self.processes.get(&ppid) {

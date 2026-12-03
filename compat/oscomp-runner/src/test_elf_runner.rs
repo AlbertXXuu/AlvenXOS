@@ -68,13 +68,21 @@ fn run_elf_test_inner(
 
     // 阶段 4：init 必须存在并先占住 PID 1，否则第一个测试进程会变成"伪
     // init"。main() 启动时已经创建过它，这里只是防御性再确认一次（幂等）。
-    if let Err(e) = process::ensure_init_process() {
-        axlog::warn!("[run_elf_test] cannot ensure init process: {:?}", e);
-    }
+    let init = match process::ensure_init_process() {
+        Ok(init) => init,
+        Err(e) => {
+            axlog::warn!("[run_elf_test] cannot ensure init process: {:?}", e);
+            return 1;
+        }
+    };
 
-    // Allocate a new PID
+    // A launched job leads its own process group in init's existing session.
+    // Suite cleanup tracks its descendants independently of POSIX job control.
     let pid = process::process_manager().lock().alloc_pid();
-    let mut model = crate::cred::ProcModel::fresh(pid, pid, 0);
+    let session = init.lock().model.session.clone();
+    let sid = session.lock().sid;
+    let mut model = crate::cred::ProcModel::fresh(sid, pid, 0);
+    model.session = session;
     model.suite_root = suite.as_ref().map(|_| pid);
     axlog::info!("[run_elf_test] pid={}, test={}", pid, test_name);
 
@@ -222,7 +230,9 @@ fn run_elf_test_inner(
         exe_path: Arc::new(Mutex::new(alloc::format!("/{}", test_name))),
         argv: Arc::new(Mutex::new(argv.clone())),
         children: Arc::new(Mutex::new(alloc::vec::Vec::new())),
-        thread_group: Arc::new(Mutex::new(process::ThreadGroup::new(pid))),
+        thread_group: Arc::new(Mutex::new(process::ThreadGroup::new_child(
+            pid, pid, sid, crate::task::SIGCHLD,
+        ))),
         page_table_root: Arc::new(Mutex::new(page_table_root)),
         signal_actions: Arc::new(Mutex::new([process::SigAction::default(); process::MAX_SIGNUM])),
         signal_mask: Arc::new(Mutex::new(axtask::SigSet::new())),

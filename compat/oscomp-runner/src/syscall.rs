@@ -1466,6 +1466,7 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         // exec 后的 SIGTRAP"的基础）。
         let kept = guard.model.exec_keep();
         guard.model = kept;
+        guard.thread_group.lock().has_execed = true;
         // The new image leaves any address space shared by CLONE_VM peers.
         // Only the old address space's last live owner drops its attachments.
         let old_attachments = core::mem::take(&mut guard.shm_attachments);
@@ -1793,42 +1794,39 @@ fn sys_getppid() -> AxResult<isize> {
 /// all (it would have to leave its own session) -- those are the rules
 /// `job control` relies on, and the ones a shell's `setpgid()` calls hit.
 fn sys_setpgid(pid: usize, pgid: usize) -> AxResult<isize> {
+    let pid = pid as i32;
+    let pgid = pgid as i32;
+    if pgid < 0 {
+        return Err(linux_err(LinuxError::EINVAL));
+    }
     let caller = current_tgid();
-    let target = if pid == 0 { caller } else { pid };
-
-    let target_pcb = process::process_manager()
-        .lock()
-        .get(target)
-        .ok_or(AxError::NoSuchProcess)?;
-    let (target_tgid, target_ppid, target_pgid, target_sid) = {
-        let guard = target_pcb.lock();
-        let group = guard.thread_group.lock();
-        (guard.tgid, guard.ppid, group.pgid, group.sid)
+    let target = if pid == 0 { caller } else { pid as usize };
+    let pm = process::process_manager().lock();
+    let target_pcb = pm.get(target).ok_or(AxError::NoSuchProcess)?;
+    let (target_tgid, target_pgid, target_sid) = {
+        let p = target_pcb.lock();
+        if p.pid != p.tgid || (p.tgid != caller && p.ppid != caller) {
+            return Err(AxError::NoSuchProcess);
+        }
+        let group = p.thread_group.lock();
+        (p.tgid, group.pgid, group.sid)
     };
 
-    // Only itself or one of its (not yet re-parented) children.
-    if target_tgid != caller && target_ppid != caller {
+    if target_tgid != caller && pm.group_of(caller).ok_or(AxError::NoSuchProcess)?.1 != target_sid {
         return Err(linux_err(LinuxError::EPERM));
     }
-
-    let new_pgid = if pgid == 0 { target_tgid } else { pgid };
-
-    // A session leader is the leader of its process group by definition; moving
-    // it elsewhere would tear it out of its own session.
-    if target_tgid == target_sid && target_pgid == target_sid {
+    let new_pgid = if pgid == 0 { target_tgid } else { pgid as usize };
+    let same_session_group = new_pgid == target_tgid || new_pgid == target_pgid
+        || pm.pgroup_in_session(new_pgid, target_sid);
+    let target_guard = target_pcb.lock();
+    let mut group = target_guard.thread_group.lock();
+    if target_tgid != caller && group.has_execed {
+        return Err(linux_err(LinuxError::EACCES));
+    }
+    if target_tgid == group.sid || !same_session_group {
         return Err(linux_err(LinuxError::EPERM));
     }
-
-    // The destination group must already exist in the same session. Joining a
-    // group that the target itself is about to create is of course fine.
-    if new_pgid != target_pgid && new_pgid != target_tgid {
-        let pm = process::process_manager().lock();
-        if !pm.pgroup_in_session(new_pgid, target_sid) {
-            return Err(linux_err(LinuxError::EPERM));
-        }
-    }
-
-    target_pcb.lock().thread_group.lock().pgid = new_pgid;
+    group.pgid = new_pgid;
     crate::trace_log!(
         "setpgid: pid{} -> pid{} group {} (was {})",
         caller,
@@ -1867,34 +1865,18 @@ fn sys_getsid(pid: usize) -> AxResult<isize> {
 fn sys_setsid() -> AxResult<isize> {
     let tgid = current_tgid();
     let pcb = current_pcb();
-    let group = pcb.lock().thread_group.clone();
-
-    // 已经是进程组 leader -> EPERM（Linux 语义）。
-    {
-        let g = group.lock();
-        if g.pgid == tgid {
-            return Err(linux_err(LinuxError::EPERM));
-        }
+    // Serialize session identity and group membership with setpgid.
+    let mut pm = process::process_manager().lock();
+    let mut task = pcb.lock();
+    let group = task.thread_group.clone();
+    let mut group = group.lock();
+    if group.pgid == tgid {
+        return Err(linux_err(LinuxError::EPERM));
     }
-
-    // 维度一：`setsid` 不是"改两个数字"，而是**新建一个会话实体**。
-    // 新会话一开始没有控制终端（`ctty == None`），首进程就是自己；
-    // `TIOCSCTTY` 负责把某个 tty 绑上来。
-    let sess = process::process_manager().lock().session_of(tgid, tgid);
-    {
-        let mut s = sess.lock();
-        s.ctty = None;
-        s.foreground = tgid;
-    }
-    {
-        let mut g = group.lock();
-        g.sid = tgid;
-        g.pgid = tgid;
-    }
-    {
-        let mut p = pcb.lock();
-        p.model.session = sess;
-    }
+    let session = pm.session_of(tgid, tgid);
+    group.sid = tgid;
+    group.pgid = tgid;
+    task.model.session = session;
     crate::trace_log!("setsid: pid{} is now session leader (no controlling tty)", tgid);
     Ok(tgid as isize)
 }
