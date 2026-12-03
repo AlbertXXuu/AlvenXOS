@@ -90,6 +90,7 @@ pub const SYS_PPOLL:      usize = 73;
 pub const SYS_EPOLL_CREATE1: usize = 20;
 pub const SYS_EPOLL_CTL:     usize = 21;
 pub const SYS_EPOLL_PWAIT:   usize = 22;
+pub const SYS_EPOLL_PWAIT2:  usize = 441;
 
 // Process
 pub const SYS_EXIT:       usize = 93;
@@ -400,12 +401,10 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_LSEEK      => sys_lseek(args[0], args[1] as i64, args[2]),
         // The Linux ioctl command is an unsigned 32-bit argument on LP64.
         SYS_IOCTL      => sys_ioctl(args[0], args[1] as u32 as usize, args[2]),
-        SYS_PPOLL      => sys_ppoll(args[0], args[1], args[2], args[3], args[4]),
+        SYS_PPOLL => with_poll_sigmask(args[3], args[4], || sys_ppoll(args[0], args[1], args[2])),
         SYS_EPOLL_CREATE1 => sys_epoll_create1(args[0] as u32),
         SYS_EPOLL_CTL => sys_epoll_ctl(args[0] as i32, args[1] as i32, args[2] as i32, args[3]),
-        SYS_EPOLL_PWAIT => sys_epoll_pwait(
-            args[0] as i32, args[1], args[2] as i32, args[3] as i32, args[4], args[5],
-        ),
+        SYS_EPOLL_PWAIT | SYS_EPOLL_PWAIT2 => sys_epoll_pwait(args, sys_num == SYS_EPOLL_PWAIT2),
         SYS_STATFS     => sys_statfs(args[0], args[1]),
         SYS_FSTAT      => sys_fstat(args[0], args[1]),
         SYS_NEWFSTATAT => sys_newfstatat(args[0], args[1], args[2], args[3]),
@@ -2366,23 +2365,41 @@ fn poll_fd(
 }
 
 /// Poll for readiness with a relative monotonic timeout.
-fn sys_ppoll(
-    fds_ptr: usize,
-    nfds: usize,
-    timeout_ptr: usize,
-    sigmask_ptr: usize,
+/// Keep the temporary mask active through signal selection on EINTR. The
+/// signal frame carries the old mask, just as it does for rt_sigsuspend.
+fn with_poll_sigmask(
+    mask_ptr: usize,
     sigset_size: usize,
+    wait: impl FnOnce() -> AxResult<isize>,
 ) -> AxResult<isize> {
-    if nfds > process::MAX_FD {
+    if mask_ptr == 0 {
+        return wait();
+    }
+    if sigset_size != size_of::<u64>() {
         return Err(AxError::InvalidInput);
     }
-    if sigmask_ptr != 0 {
-        if sigset_size != 8 {
-            return Err(AxError::InvalidInput);
-        }
-        // Signal masking and ppoll restart must be atomic. Use the current
-        // thread mask until the temporary-mask path can preserve that rule.
-        return Err(AxError::OperationNotSupported);
+    let pcb = current_pcb();
+    let previous = {
+        let guard = pcb.lock();
+        let bytes = read_user_vec(&guard, mask_ptr, size_of::<u64>())?;
+        let unmaskable = signal_to_bit(crate::task::SIGKILL) | signal_to_bit(crate::task::SIGSTOP);
+        let mut mask = guard.signal_mask.lock();
+        let previous = mask.bits();
+        mask.set_bits(u64::from_le_bytes(bytes[..].try_into().unwrap()) & !unmaskable);
+        previous
+    };
+    let result = wait();
+    if result == Err(linux_err(LinuxError::EINTR)) && crate::task::has_interrupting_signal() {
+        pcb.lock().suspend_saved_mask = Some(previous);
+    } else {
+        pcb.lock().signal_mask.lock().set_bits(previous);
+    }
+    result
+}
+
+fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize) -> AxResult<isize> {
+    if nfds > process::MAX_FD {
+        return Err(AxError::InvalidInput);
     }
     let timeout = if timeout_ptr == 0 {
         None
@@ -2571,26 +2588,29 @@ fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event_ptr: usize) -> AxResult<isiz
     Ok(0)
 }
 
-fn sys_epoll_pwait(
+fn sys_epoll_pwait(args: [usize; 6], timespec_timeout: bool) -> AxResult<isize> {
+    let timeout = if timespec_timeout {
+        if args[3] == 0 { None } else { Some(read_timespec(args[3])?) }
+    } else {
+        let ms = args[3] as i32;
+        (ms >= 0).then(|| core::time::Duration::from_millis(ms as u64))
+    };
+    with_poll_sigmask(args[4], args[5], || {
+        epoll_wait(args[0] as i32, args[1], args[2] as i32, timeout)
+    })
+}
+
+fn epoll_wait(
     epfd: i32,
     events_ptr: usize,
     maxevents: i32,
-    timeout_ms: i32,
-    sigmask_ptr: usize,
-    sigset_size: usize,
+    timeout: Option<core::time::Duration>,
 ) -> AxResult<isize> {
     use axhal::paging::MappingFlags;
     let maxevents = usize::try_from(maxevents).map_err(|_| AxError::InvalidInput)?;
     let event_bytes = maxevents.checked_mul(EPOLL_EVENT_SIZE)
         .filter(|&size| size != 0 && size <= i32::MAX as usize)
         .ok_or(AxError::InvalidInput)?;
-    if sigmask_ptr != 0 {
-        if sigset_size != 8 {
-            return Err(AxError::InvalidInput);
-        }
-        return Err(AxError::OperationNotSupported);
-    }
-    let timeout = (timeout_ms >= 0).then(|| core::time::Duration::from_millis(timeout_ms as u64));
     let started = axhal::time::monotonic_time();
     let pcb = current_pcb();
     let (epoll, aspace) = {
