@@ -320,6 +320,22 @@ pub fn resolve_from(
     ResolvedPath { name, file_system }
 }
 
+fn move_dir_entries<T>(entries: &mut BTreeMap<String, T>, old: &str, new: &str) {
+    let names: Vec<_> = entries.keys().filter(|path| under(path, old)).cloned().collect();
+    for path in names {
+        let value = entries.remove(&path).unwrap();
+        entries.insert(alloc::format!("{}{}", new, &path[old.len()..]), value);
+    }
+}
+
+fn move_dir_names(entries: &mut BTreeSet<String>, old: &str, new: &str) {
+    let names: Vec<_> = entries.iter().filter(|path| under(path, old)).cloned().collect();
+    for path in names {
+        entries.remove(&path);
+        entries.insert(alloc::format!("{}{}", new, &path[old.len()..]));
+    }
+}
+
 fn parent_of(path: &str) -> &str {
     if path == "/" {
         return "/";
@@ -813,6 +829,52 @@ impl FileSystem {
             file.resize(len, 0);
             Ok(())
         })
+    }
+
+    /// Move a directory owned by the RAM overlay and its complete namespace.
+    pub fn rename_directory(&self, old: &str, new: &str) -> AxResult {
+        if old == "/" || new == "/" { return Err(LinuxError::EBUSY.into()); }
+        if under(new, old) { return Err(AxError::InvalidInput); }
+        if !self.is_dir(parent_of(new)) {
+            return Err(if self.exists(parent_of(new)) { AxError::NotADirectory } else { AxError::NotFound });
+        }
+        if self.0.is_none() && axstd::fs::metadata(old).is_ok() {
+            // A lower-layer subtree cannot be moved by rekeying its upper entries.
+            return Err(LinuxError::EXDEV.into());
+        }
+        let lower_dst = self.0.is_none() && axstd::fs::metadata(new).is_ok();
+        let dst_entries = self.list_dir(new);
+        if lower_dst && dst_entries.as_ref().is_some_and(|entries| !entries.is_empty()) {
+            return Err(AxError::DirectoryNotEmpty);
+        }
+        let mut g = self.overlay().lock();
+        if !g.dirs.contains(old) { return Err(AxError::NotFound); }
+        if g.files.contains_key(new) || g.symlinks.contains_key(new) || g.links.contains_key(new)
+            || (lower_dst && !g.removed.contains(new) && dst_entries.is_none()) {
+            return Err(AxError::NotADirectory);
+        }
+        let is_child = |name: &String| name != new && under(name, new);
+        if g.dirs.iter().any(is_child) || g.files.keys().any(is_child)
+            || g.symlinks.keys().any(is_child) || g.links.keys().any(is_child) {
+            return Err(AxError::DirectoryNotEmpty);
+        }
+        g.modes.remove(new);
+        g.owners.remove(new);
+        g.removed.remove(new);
+        move_dir_names(&mut g.dirs, old, new);
+        move_dir_names(&mut g.removed, old, new);
+        move_dir_entries(&mut g.files, old, new);
+        move_dir_entries(&mut g.symlinks, old, new);
+        move_dir_entries(&mut g.links, old, new);
+        move_dir_entries(&mut g.modes, old, new);
+        move_dir_entries(&mut g.owners, old, new);
+        // Hard links store the backing path. A relative symlink keeps its text.
+        for target in g.links.values_mut() {
+            if under(target, old) {
+                *target = alloc::format!("{}{}", new, &target[old.len()..]);
+            }
+        }
+        Ok(())
     }
 
     pub fn rename(&self, old: &str, new: &str) -> bool {

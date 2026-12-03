@@ -4183,6 +4183,13 @@ fn sys_renameat(
     if old.name == new.name {
         return Ok(0);
     }
+    if old.file_system.read_link(&old).is_none() && old.file_system.is_dir(&old) {
+        old.file_system.rename_directory(&old, &new)?;
+        return Ok(0);
+    }
+    if new.file_system.read_link(&new).is_none() && new.file_system.is_dir(&new) {
+        return Err(AxError::IsADirectory);
+    }
     if old.file_system.rename(&old, &new) { Ok(0) } else { Err(AxError::Io) }
 }
 
