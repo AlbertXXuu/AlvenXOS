@@ -35,6 +35,20 @@ pub struct AddrSpace {
     compressed_read_next: Option<VirtAddr>,
 }
 
+/// Kernel accounting for one user VMA. Page counts exclude the permanent
+/// zero page and nonresident compressed pages.
+pub struct MappingStats {
+    pub start: VirtAddr,
+    pub end: VirtAddr,
+    pub flags: MappingFlags,
+    pub shared: bool,
+    pub file: Option<Arc<crate::FileMapping>>,
+    pub resident: usize,
+    /// Only anonymous-private mappings have complete dirty tracking.
+    pub private_dirty: Option<usize>,
+    pub shared_dirty: Option<usize>,
+}
+
 impl AddrSpace {
     /// Returns the address space base.
     pub const fn base(&self) -> VirtAddr {
@@ -305,6 +319,49 @@ impl AddrSpace {
         )
     }
 
+    /// Maps file data with a retained identity for procfs.
+    pub fn map_file(&mut self, start: VirtAddr, size: usize, flags: MappingFlags,
+                    mut backend: Backend, file: crate::FileMapping) -> AxResult {
+        backend.set_file(Some(Arc::new(file)));
+        self.map_with_backend(start, size, flags, backend)
+    }
+
+    /// Counts resident PTEs without faulting pages into the address space.
+    pub fn mapping_stats(&self) -> AxResult<Vec<MappingStats>> {
+        let mut stats = Vec::new();
+        for area in self.areas.iter().filter(|a| a.flags().contains(MappingFlags::USER)) {
+            let backend = area.backend();
+            let anonymous = matches!(backend, Backend::Lazy {
+                backing: LazyBacking::Anonymous, file: None, .. });
+            let range = VirtAddrRange { start: area.start(), end: area.end() };
+            let mut resident = 0;
+            let mut private_dirty = 0;
+            let mut shared_dirty = 0;
+            if matches!(backend, Backend::Linear { .. }) {
+                continue; // device and supervisor linear maps are not process RSS
+            }
+            backend.for_each_resident(range, |page| {
+                let (frame, _, _) = self.pt.query(page).map_err(|_| AxError::BadState)?;
+                if frame != zero_frame() {
+                    resident += 1;
+                    // Private anonymous demand reads use the global zero
+                    // frame. A real page is installed for a user or kernel
+                    // write, including pages brought back from compression.
+                    if anonymous {
+                        if crate::cow::ref_count(frame) == 1 { private_dirty += 1; }
+                        else { shared_dirty += 1; }
+                    }
+                }
+                Ok(())
+            })?;
+            stats.push(MappingStats { start: range.start, end: range.end, flags: area.flags(),
+                shared: backend.is_shared(), file: backend.file().cloned(), resident,
+                private_dirty: anonymous.then_some(private_dirty),
+                shared_dirty: anonymous.then_some(shared_dirty) });
+        }
+        Ok(stats)
+    }
+
     fn map_with_backend(
         &mut self,
         start: VirtAddr,
@@ -455,7 +512,7 @@ impl AddrSpace {
         self.compressed_read_next = None;
 
         for area in self.areas.iter() {
-            let Backend::Lazy { resident, backing: LazyBacking::Anonymous } = area.backend() else {
+            let Backend::Lazy { resident, backing: LazyBacking::Anonymous, .. } = area.backend() else {
                 continue;
             };
             let mut next = range.start.max(area.start());

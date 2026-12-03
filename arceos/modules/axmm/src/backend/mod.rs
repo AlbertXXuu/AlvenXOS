@@ -49,6 +49,17 @@ pub(crate) fn pte_flags(flags: MappingFlags) -> MappingFlags {
     }
 }
 
+/// File identity and byte offset at the original VMA base. Splits and fork
+/// retain this record so a partial unmap cannot change the displayed offset.
+#[derive(Clone)]
+pub struct FileMapping {
+    pub base: VirtAddr,
+    pub offset: usize,
+    pub device: (u32, u32),
+    pub inode: u64,
+    pub path: ::alloc::string::String,
+}
+
 /// A unified enum type for different memory mapping backends.
 ///
 /// - **Linear**: used for linear mappings. The target physical frames are
@@ -67,12 +78,13 @@ pub enum Backend {
         pa_va_offset: usize,
     },
     /// Eager allocation mapping backend.
-    Alloc,
+    Alloc { file: Option<Arc<FileMapping>> },
     /// On-demand allocation mapping backend.
     Lazy {
         /// Virtual pages that currently have a physical frame. Descriptors
         /// split by mprotect/munmap share this index within one address space.
         resident: Arc<SpinNoIrq<BTreeSet<VirtAddr>>>,
+        file: Option<Arc<FileMapping>>,
         /// Page contents and ownership policy.
         backing: LazyBacking,
     },
@@ -85,7 +97,7 @@ impl MappingBackend for Backend {
     fn map(&self, start: VirtAddr, size: usize, flags: MappingFlags, pt: &mut PageTable) -> bool {
         match *self {
             Self::Linear { pa_va_offset } => self.map_linear(start, size, flags, pt, pa_va_offset),
-            Self::Alloc => self.map_alloc(start, size, pte_flags(flags), pt),
+            Self::Alloc { .. } => self.map_alloc(start, size, pte_flags(flags), pt),
             Self::Lazy { .. } => true,
         }
     }
@@ -93,8 +105,8 @@ impl MappingBackend for Backend {
     fn unmap(&self, start: VirtAddr, size: usize, pt: &mut PageTable) -> bool {
         match self {
             Self::Linear { pa_va_offset } => self.unmap_linear(start, size, pt, *pa_va_offset),
-            Self::Alloc => self.unmap_alloc(start, size, pt),
-            Self::Lazy { resident, backing } => {
+            Self::Alloc { .. } => self.unmap_alloc(start, size, pt),
+            Self::Lazy { resident, backing, .. } => {
                 let release = !matches!(backing, LazyBacking::Shared { .. });
                 Self::unmap_lazy(start, size, pt, &mut resident.lock(), release)
             }
@@ -111,7 +123,7 @@ impl MappingBackend for Backend {
         let mut cursor = page_table.cursor();
         match self {
             Self::Linear { .. } => cursor.protect_region(start, size, new_flags).is_ok(),
-            Self::Alloc => cursor.protect_region(start, size, pte_flags(new_flags)).is_ok(),
+            Self::Alloc { .. } => cursor.protect_region(start, size, pte_flags(new_flags)).is_ok(),
             Self::Lazy { resident, .. } => resident
                 .lock()
                 .range(start..start + size)
@@ -130,15 +142,37 @@ impl MappingBackend for Backend {
 }
 
 impl Backend {
-    pub(crate) fn new_shared(base: VirtAddr, frames: Arc<SharedPages>, offset: usize, may_write: bool) -> Self {
+    /// Creates a demand-paged shared backend.
+    pub fn new_shared(base: VirtAddr, frames: Arc<SharedPages>, offset: usize, may_write: bool) -> Self {
         Self::new_lazy(LazyBacking::Shared { frames, base, offset, may_write })
     }
 
-    pub(crate) fn fork_lazy(&self) -> Self {
+    pub(crate) fn file(&self) -> Option<&Arc<FileMapping>> {
         match self {
+            Self::Alloc { file } | Self::Lazy { file, .. } => file.as_ref(),
+            Self::Linear { .. } => None,
+        }
+    }
+
+    pub(crate) fn set_file(&mut self, origin: Option<Arc<FileMapping>>) {
+        match self {
+            Self::Alloc { file } | Self::Lazy { file, .. } => *file = origin,
+            Self::Linear { .. } => {}
+        }
+    }
+
+    /// Creates private demand pages from the original executable bytes.
+    pub fn new_image(source: Arc<dyn PageSource>) -> Self {
+        Self::new_lazy(LazyBacking::Image(source))
+    }
+
+    pub(crate) fn fork_lazy(&self) -> Self {
+        let mut child = match self {
             Self::Lazy { backing, .. } => Self::new_lazy(backing.clone()),
             _ => Self::new_lazy(LazyBacking::Anonymous),
-        }
+        };
+        child.set_file(self.file().cloned());
+        child
     }
 
     pub(crate) fn is_shared(&self) -> bool {
@@ -178,7 +212,7 @@ impl Backend {
                     visit(page)?;
                 }
             }
-            Self::Alloc => {
+            Self::Alloc { .. } => {
                 for page in PageIter4K::new(range.start, range.end).ok_or(AxError::InvalidInput)? {
                     visit(page)?;
                 }
@@ -231,7 +265,7 @@ impl Backend {
                 alloc::map_zeroed_page(page, flags, page_table).is_some()
             }
             LazyBacking::Anonymous
-                if flags.contains(MappingFlags::USER) && access.contains(MappingFlags::READ) =>
+                if flags.contains(MappingFlags::USER) && access.intersects(MappingFlags::READ | MappingFlags::EXECUTE) =>
             {
                 page_table.cursor().map(
                     page,

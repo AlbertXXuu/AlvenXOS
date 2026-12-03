@@ -1314,20 +1314,20 @@ fn resolve_exec_image(
 /// Locate the ELF interpreter.  The competition disk keeps glibc/musl DSOs
 /// under `/glibc/lib` and `/musl/lib` instead of the literal `/lib` recorded
 /// in PT_INTERP, so search both layouts.
-fn find_loader(interp: &str) -> Option<Vec<u8>> {
+fn find_loader(interp: &str) -> Option<(String, Vec<u8>)> {
     if let Some(d) = memfs::read_all(interp) {
-        return Some(d);
+        return Some((interp.into(), d));
     }
     let base = interp.rsplit('/').next().unwrap_or(interp);
     for dir in ["/glibc/lib", "/musl/lib", "/lib", "/usr/lib", "/lib64"] {
         let p = alloc::format!("{}/{}", dir, base);
         if let Some(d) = memfs::read_all(&p) {
-            return Some(d);
+            return Some((p, d));
         }
     }
     // The RV64 musl tree ships its combined libc and loader as libc.so.
     if interp == "/lib/ld-musl-riscv64-sf.so.1" {
-        return memfs::read_all("/musl/lib/libc.so");
+        return memfs::read_all("/musl/lib/libc.so").map(|bytes| ("/musl/lib/libc.so".into(), bytes));
     }
     None
 }
@@ -1354,13 +1354,13 @@ pub fn setup_initial_elf(
 
     let main_type = crate::elf_loader::elf_type(elf_data)?;
     let main_bias = if main_type == 3 { 0x1_0000 } else { 0 };
-    let main_img = crate::elf_loader::load_elf_image(elf_data, aspace, main_bias)?;
+    let main_img = crate::elf_loader::load_elf_image(path, elf_data, aspace, main_bias)?;
 
     let (entry, interp_base) = if let Some(interp) = main_img.interp.clone() {
-        let interp_data = find_loader(&interp).ok_or(AxError::NotFound)?;
+        let (loader_path, interp_data) = find_loader(&interp).ok_or(AxError::NotFound)?;
         let itype = crate::elf_loader::elf_type(&interp_data)?;
         let ibias = if itype == 3 { 0x4000_0000 } else { 0 };
-        let img = crate::elf_loader::load_elf_image(&interp_data, aspace, ibias)?;
+        let img = crate::elf_loader::load_elf_image(&loader_path, &interp_data, aspace, ibias)?;
         (img.entry, ibias)
     } else {
         (main_img.entry, 0)
@@ -1438,13 +1438,13 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
 
     let main_type = crate::elf_loader::elf_type(&elf_data)?;
     let main_bias = if main_type == 3 { 0x1_0000 } else { 0 };
-    let main_img = crate::elf_loader::load_elf_image(&elf_data, &mut new_aspace, main_bias)?;
+    let main_img = crate::elf_loader::load_elf_image(&path, &elf_data, &mut new_aspace, main_bias)?;
 
     let (entry_point, interp_base) = if let Some(interp) = main_img.interp.clone() {
-        let interp_data = find_loader(&interp).ok_or(AxError::NotFound)?;
+        let (loader_path, interp_data) = find_loader(&interp).ok_or(AxError::NotFound)?;
         let itype = crate::elf_loader::elf_type(&interp_data)?;
         let ibias = if itype == 3 { 0x4000_0000 } else { 0 };
-        let img = crate::elf_loader::load_elf_image(&interp_data, &mut new_aspace, ibias)?;
+        let img = crate::elf_loader::load_elf_image(&loader_path, &interp_data, &mut new_aspace, ibias)?;
         axlog::info!("execve: interpreter {} at bias={:#x}", interp, ibias);
         (img.entry, ibias)
     } else {
@@ -1959,6 +1959,7 @@ fn sys_mmap(
 
     // Validate and stage the file before replacing any existing mapping.
     let mut shared_file = None;
+    let mut mapped_file = None;
     let file = if is_anonymous {
         None
     } else {
@@ -1980,6 +1981,8 @@ fn sys_mmap(
             return Err(AxError::PermissionDenied);
         }
         offset.checked_add(aligned_length).ok_or(LinuxError::EOVERFLOW)?;
+        mapped_file = Some((entry.file_system.mapping_device(), entry.file_metadata().map_or(0, |m| m.ino),
+                            entry.path.clone()));
         if flags & MAP_SHARED == 0 {
             Some(entry.read_file_at(offset as u64, aligned_length)?)
         } else {
@@ -2043,9 +2046,15 @@ fn sys_mmap(
             .ok_or(AxError::NoMemory)?
     };
 
-    if let Some((pages, file_offset, may_write)) = shared_file {
-        aspace.map_shared_range(start, aligned_length, map_flags, pages, file_offset, may_write)?;
-        if flags & MAP_POPULATE != 0 && map_flags != MappingFlags::USER {
+    if let Some((device, inode, path)) = mapped_file {
+        let origin = axmm::FileMapping { base: start, offset, device, inode, path };
+        let shared = shared_file.is_some();
+        let backend = match shared_file {
+            Some((pages, file_offset, may_write)) => axmm::Backend::new_shared(start, pages, file_offset, may_write),
+            None => axmm::Backend::new_alloc(true),
+        };
+        aspace.map_file(start, aligned_length, map_flags, backend, origin)?;
+        if shared && flags & MAP_POPULATE != 0 && map_flags != MappingFlags::USER {
             aspace.prefault_shared(start, aligned_length);
         }
     } else if flags & MAP_SHARED != 0 {
@@ -3558,9 +3567,14 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         if flags & O_DIRECTORY != 0 {
             return Err(AxError::NotADirectory);
         }
+        let snapshot = crate::procfs::smaps_snapshot(&pcb_guard, &path)?;
         let fd = {
             let mut fd_table = pcb_guard.fd_table.lock();
-            fd_table.alloc_entry(flags, path, FdKind::File)
+            let fd = fd_table.alloc_entry(flags, path, FdKind::File);
+            if let Some(entry) = fd.and_then(|fd| fd_table.get_mut(fd)) {
+                entry.proc_snapshot = snapshot;
+            }
+            fd
         };
         return fd.map(|f| f as isize).ok_or(AxError::TooManyOpenFiles);
     }

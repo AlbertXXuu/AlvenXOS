@@ -10,8 +10,8 @@ mod aspace;
 mod backend;
 mod cow;
 
-pub use self::aspace::AddrSpace;
-pub use self::backend::{Backend, PageSource, SharedPages};
+pub use self::aspace::{AddrSpace, MappingStats};
+pub use self::backend::{Backend, FileMapping, PageSource, SharedPages};
 pub use self::cow::ref_count as frame_ref_count;
 
 use axerrno::{AxError, AxResult};

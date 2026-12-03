@@ -334,6 +334,7 @@ pub struct FdEntry {
     pipe_status: Option<Arc<AtomicU32>>,
     /// Regular overlay files remain open independently of their names.
     pub file: Option<crate::memfs::FileHandle>,
+    pub proc_snapshot: Option<Arc<Vec<u8>>>,
     pub directory_flags: Option<Arc<Mutex<crate::memfs::DirectoryFlags>>>,
 }
 
@@ -350,6 +351,7 @@ impl FdEntry {
             kind,
             file_system: crate::memfs::FileSystem::default(),
             file: None,
+            proc_snapshot: None,
             directory_flags: None,
             special: None,
             mount_writer: None,
@@ -386,6 +388,9 @@ impl FdEntry {
     }
 
     pub fn read_file_at(&self, offset: u64, count: usize) -> AxResult<Vec<u8>> {
+        if let Some(snapshot) = &self.proc_snapshot {
+            return Ok(crate::memfs::read_range(snapshot, offset, count).to_vec());
+        }
         match &self.file {
             Some(file) => file.read_at(offset, count),
             None => self.file_system.read_at(&self.path, offset, count),
@@ -437,6 +442,7 @@ impl FdEntry {
             mount_writer: self.mount_writer.clone(),
             pipe_status: self.pipe_status.clone(),
             file: self.file.clone(),
+            proc_snapshot: self.proc_snapshot.clone(),
             directory_flags: self.directory_flags.clone(),
         }
     }

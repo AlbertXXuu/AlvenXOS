@@ -34,6 +34,44 @@ use axstd::sync::MutexGuard;
 
 use crate::process::ProcessControlBlock;
 
+/// Take a coherent VMA snapshot for one open file description. Generating
+/// it on every short read would move line boundaries under the shared cursor.
+pub fn smaps_snapshot(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str)
+    -> axerrno::AxResult<Option<alloc::sync::Arc<Vec<u8>>>>
+{
+    use axhal::paging::MappingFlags as F;
+    use memory_addr::MemoryAddr;
+    use crate::process::layout;
+    use core::fmt::Write;
+    if !matches!(split(guard, path), Some(("smaps", _))) { return Ok(None); }
+    let mut out = String::new();
+    for area in guard.aspace.lock().mapping_stats()? {
+        let start = area.start.as_usize();
+        let end = area.end.as_usize();
+        let (offset, (major, minor), ino, name) = if let Some(file) = &area.file {
+            (file.offset + (area.start - file.base), file.device, file.inode, file.path.as_str())
+        } else if area.shared {
+            // Anonymous shared memory has its own shmem identity.
+            (0, (0, 1), 0, "")
+        } else {
+            let name = if area.start >= guard.heap_base && area.start < guard.brk.align_up_4k() {
+                "[heap]"
+            } else if area.start >= guard.user_stack_base && area.start < guard.user_stack_base + guard.user_stack_size {
+                "[stack]"
+            } else if area.start == layout::sigtrampoline() { "[sigpage]" } else { "" };
+            (0, (0, 0), 0, name)
+        };
+        let perm = |flag, ch| if area.flags.contains(flag) { ch } else { '-' };
+        let _ = writeln!(out, "{start:08x}-{end:08x} {}{}{}{} {offset:08x} {major:02x}:{minor:02x} {ino} {}",
+            perm(F::READ, 'r'), perm(F::WRITE, 'w'), perm(F::EXECUTE, 'x'),
+            if area.shared { 's' } else { 'p' }, name.replace('\n', "\\012"));
+        let _ = writeln!(out, "Size: {} kB\nRss: {} kB", (end - start) / 1024, area.resident * 4);
+        if let Some(pages) = area.private_dirty { let _ = writeln!(out, "Private_Dirty: {} kB", pages * 4); }
+        if let Some(pages) = area.shared_dirty { let _ = writeln!(out, "Shared_Dirty: {} kB", pages * 4); }
+    }
+    Ok(Some(alloc::sync::Arc::new(out.into_bytes())))
+}
+
 /// What a `/proc` path names.
 pub struct ProcEntry {
     /// `true` for `/proc`, `/proc/self`, ... , `false` for the files.
@@ -198,7 +236,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         // 也是 0。这里返回 0 而不是真的去生成一份内容来数字节 —— 生成过程会
         // 去读 fd 表、信号掩码等（`FDSize`/`SigBlk`），在 `open` 的调用栈上
         // 持有 PCB 锁时调用很容易变成重入。真正的内容由 `read` 生成。
-        "cmdline" | "comm" | "mounts" | "stat" | "status" => Some(ProcEntry {
+        "cmdline" | "comm" | "mounts" | "smaps" | "stat" | "status" => Some(ProcEntry {
             is_dir: false,
             size: 0,
         }),
@@ -286,6 +324,7 @@ pub fn entries(
         (String::from("mounts"), false),
         (String::from("stat"), false),
         (String::from("status"), false),
+        (String::from("smaps"), false),
     ])
 }
 

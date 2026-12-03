@@ -214,6 +214,7 @@ pub fn elf_type(data: &[u8]) -> AxResult<u16> {
 /// `bias` is added to every `p_vaddr`; use 0 for ET_EXEC and a free base for
 /// ET_DYN objects.
 pub fn load_elf_image(
+    path: &str,
     data: &[u8],
     aspace: &mut AddrSpace,
     bias: usize,
@@ -275,21 +276,29 @@ pub fn load_elf_image(
                 let start = vaddr.align_down_4k();
                 let size = align_up_4k(segment_end) - start.as_usize();
                 let flags = elf_flags_to_mapping(phdr.p_flags);
+                let filesystem = crate::memfs::filesystem(path);
+                let origin = axmm::FileMapping { base: start, offset: file_off & !(PAGE_SIZE_4K - 1),
+                    path: path.into(), device: filesystem.mapping_device(),
+                    inode: filesystem.metadata(path).map_or(0, |m| m.ino) };
+                let file_pages = if filesz == 0 { 0 } else {
+                    align_up_4k(segment_start + filesz) - start.as_usize()
+                };
                 if !fixups.is_empty() {
                     let source = Arc::new(lazy_reloc::ImagePages::new(segment_start, bytes, fixups)?);
-                    aspace.map_image(start, size, flags, source)?;
+                    if file_pages > 0 {
+                        aspace.map_file(start, file_pages, flags, axmm::Backend::new_image(source.clone()), origin)?;
+                    }
+                    if size > file_pages {
+                        aspace.map_image(start + file_pages, size - file_pages, flags, source)?;
+                    }
                     continue;
                 }
-                aspace.map_alloc(start, size, flags, true)?;
-                aspace.write(vaddr, bytes)?;
-                if memsz > filesz {
-                    let zero = alloc::vec![0u8; PAGE_SIZE_4K];
-                    let mut done = filesz;
-                    while done < memsz {
-                        let n = (memsz - done).min(PAGE_SIZE_4K);
-                        aspace.write(vaddr + done, &zero[..n])?;
-                        done += n;
-                    }
+                if file_pages > 0 {
+                    aspace.map_file(start, file_pages, flags, axmm::Backend::new_alloc(true), origin)?;
+                    aspace.write(vaddr, bytes)?;
+                }
+                if size > file_pages {
+                    aspace.map_alloc(start + file_pages, size - file_pages, flags, false)?;
                 }
             }
             _ => {}

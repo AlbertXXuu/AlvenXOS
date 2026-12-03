@@ -489,6 +489,7 @@ static MOUNTS: Mutex<BTreeMap<String, Arc<Mount>>> = Mutex::new(BTreeMap::new())
 static ROOT_ATTR_LOCK: Mutex<()> = Mutex::new(());
 
 struct Mount {
+    minor: u32,
     attr_lock: Mutex<()>,
     path: String,
     fs: Mutex<MemFs>,
@@ -558,9 +559,11 @@ fn insert_mount(target: &str, kind: &'static str, readonly: bool, vfat: Option<c
     let dirs = BTreeSet::from([target.to_string()]);
     let mut fs = MemFs::new(dirs);
     if kind == "tmpfs" { fs.modes.insert(target.into(), 0o1777); }
+    static NEXT_ANON_MINOR: AtomicU32 = AtomicU32::new(3);
     mounts.insert(
         target.to_string(),
         Arc::new(Mount {
+            minor: NEXT_ANON_MINOR.fetch_add(1, Ordering::Relaxed),
             attr_lock: Mutex::new(()),
             path: target.to_string(),
             fs: Mutex::new(fs),
@@ -949,6 +952,16 @@ pub fn read_all(path: &str) -> Option<Vec<u8>> {
 }
 
 impl FileSystem {
+    /// Device identity for VMAs. Anonymous mounts get a stable minor until unmount.
+    pub fn mapping_device(&self) -> (u32, u32) {
+        let (source, fallback) = match &self.0 {
+            Some(mount) => (mount.vfat.as_ref().map(|v| v.source()), mount.minor),
+            None => (Some(crate::myfs::root_mount().0), 2),
+        };
+        source.and_then(crate::drivers::blockdev::lookup)
+            .map_or((0, fallback), |node| (node.major, node.minor))
+    }
+
     pub fn stats(&self) -> AxResult<FsStats> {
         if let Some(mount) = &self.0 {
             if let Some(volume) = &mount.vfat {

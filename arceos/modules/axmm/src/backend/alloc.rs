@@ -130,7 +130,7 @@ impl Backend {
     /// Creates a new allocation mapping backend.
     pub fn new_alloc(populate: bool) -> Self {
         if populate {
-            Self::Alloc
+            Self::Alloc { file: None }
         } else {
             Self::new_lazy(LazyBacking::Anonymous)
         }
@@ -138,6 +138,7 @@ impl Backend {
 
     pub(crate) fn new_lazy(backing: LazyBacking) -> Self {
         Self::Lazy {
+            file: None,
             resident: Arc::new(SpinNoIrq::new(BTreeSet::new())),
             backing,
         }
