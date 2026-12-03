@@ -679,7 +679,7 @@ pub struct ProcModel {
     pub scheduling: SchedSettings,
     pub task_ref: axtask::WeakTaskRef,
     /// `prctl(PR_SET_DUMPABLE)`：影响 `/proc/<pid>` 的可读性，本项目只记录。
-    pub dumpable: bool,
+    pub dumpable: Arc<core::sync::atomic::AtomicBool>,
     /// `prctl(PR_SET_PDEATHSIG)`：父进程退出时给自己发的信号。
     pub pdeath_signal: usize,
 
@@ -720,7 +720,7 @@ impl Default for ProcModel {
             nice: 0,
             scheduling: SchedSettings::default(),
             task_ref: axtask::WeakTaskRef::new(),
-            dumpable: true,
+            dumpable: Arc::new(core::sync::atomic::AtomicBool::new(true)),
             pdeath_signal: 0,
             stop_signal: 0,
             continue_events: 0,
@@ -760,7 +760,7 @@ impl ProcModel {
             nice: if self.scheduling.reset_on_fork { self.nice.max(0) } else { self.nice },
             scheduling: self.scheduling.for_child(),
             task_ref: axtask::WeakTaskRef::new(),
-            dumpable: self.dumpable,
+            dumpable: Arc::new(core::sync::atomic::AtomicBool::new(self.dumpable.load(core::sync::atomic::Ordering::Acquire))),
             pdeath_signal: self.pdeath_signal,
             stop_signal: 0,
             continue_events: 0,
@@ -787,7 +787,7 @@ impl ProcModel {
             nice: self.nice,
             scheduling: self.scheduling,
             task_ref: self.task_ref.clone(),
-            dumpable: self.dumpable,
+            dumpable: Arc::new(core::sync::atomic::AtomicBool::new(self.dumpable.load(core::sync::atomic::Ordering::Acquire))),
             pdeath_signal: self.pdeath_signal,
             stop_signal: 0,
             continue_events: 0,

@@ -790,6 +790,8 @@ pub struct ThreadGroup {
     /// Exit code recorded by `exit_group()` (reported to the parent once the
     /// last thread is gone).
     pub group_exit_code: i32,
+    /// Fatal group status, including the core bit only after a completed write.
+    pub fatal_status: u8,
     /// Signal requested in the low byte of clone flags, or SIGCHLD for fork.
     pub parent_signal: usize,
     /// Thread that created (or adopted) this child, for __WNOTHREAD.
@@ -821,6 +823,7 @@ impl ThreadGroup {
             threads: alloc::vec![tgid],
             exit_group: false,
             group_exit_code: 0,
+            fatal_status: 0,
             parent_signal,
             parent_tid,
             cpu_user: 0,
@@ -1417,6 +1420,10 @@ impl ProcessControlBlock {
         if !group.is_empty() {
             return None;
         }
+        if group.fatal_status != 0 {
+            let signal = usize::from(group.fatal_status);
+            return Some((128 + (signal & 0x7f) as i32, signal));
+        }
         Some(match group.exit_requested() {
             Some(code) => (code, 0),
             None => (self.exit_code, self.exit_signal),
@@ -1453,6 +1460,7 @@ impl ChildEvent {
         match self.code {
             1 => encode_wait_status(self.status, 0),
             2 => encode_wait_status(0, self.status as usize),
+            3 => encode_wait_status(0, self.status as usize | 0x80),
             6 => CONTINUED_STATUS,
             _ => encode_stop_status(self.status as usize),
         }
@@ -1532,7 +1540,7 @@ impl ProcessManager {
             eligible = true;
             let event = if flags & WEXITED != 0 { child.wait_status() } else { None };
             let (code, status) = if let Some((exit, signal)) = event {
-                if signal == 0 { (1, exit & 255) } else { (2, signal as i32) }
+                if signal == 0 { (1, exit & 255) } else { (if signal & 0x80 != 0 { 3 } else { 2 }, (signal & 0x7f) as i32) }
             } else if (flags & WSTOPPED != 0 || traced)
                 && matches!(child.state, ProcessState::Stopped | ProcessState::Traced)
                 && !child.model.stop_reported {
@@ -1552,7 +1560,7 @@ impl ProcessManager {
             break;
         }
         if let Some(event) = &found {
-            if matches!(event.code, 1 | 2) && flags & WNOWAIT == 0 {
+            if matches!(event.code, 1..=3) && flags & WNOWAIT == 0 {
                 self.reap(event.pid);
                 self.reap_thread_zombies(event.pid, None);
                 if let Some(pcb) = self.get(parent) {
@@ -2428,7 +2436,7 @@ pub fn request_group_exit(tgid: Pid, exit_code: i32) -> usize {
 /// The core-dump bit (`0x80`) is not reported because no core is written.
 pub fn encode_wait_status(exit_code: i32, exit_signal: usize) -> u32 {
     if exit_signal != 0 {
-        (exit_signal as u32) & 0x7f
+        (exit_signal as u32) & 0xff
     } else {
         ((exit_code as u32) & 0xff) << 8
     }

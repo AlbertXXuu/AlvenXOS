@@ -327,6 +327,40 @@ impl AddrSpace {
     }
 
     /// Counts resident PTEs without faulting pages into the address space.
+    /// Contiguous runs of backed, readable user pages for a postmortem image.
+    /// Device and kernel mappings are excluded. Unpopulated holes have no payload.
+    pub fn core_ranges(&self) -> AxResult<Vec<(VirtAddr, usize, MappingFlags)>> {
+        let mut ranges: Vec<(VirtAddr, usize, MappingFlags)> = Vec::new();
+        for area in self.areas.iter() {
+            let flags = area.flags();
+            if !flags.contains(MappingFlags::USER | MappingFlags::READ)
+                || matches!(area.backend(), Backend::Linear { .. }) { continue; }
+            let span = VirtAddrRange { start: area.start(), end: area.end() };
+            let mut pages = Vec::new();
+            area.backend().for_each_resident(span, |page| {
+                if self.pt.query(page).is_ok_and(|(frame, _, _)| frame != zero_frame()) {
+                    pages.try_reserve(1).map_err(|_| AxError::NoMemory)?;
+                    pages.push(page);
+                }
+                Ok(())
+            })?;
+            for page in self.compressed_pages.in_range(span) {
+                pages.try_reserve(1).map_err(|_| AxError::NoMemory)?;
+                pages.push(page);
+            }
+            pages.sort_unstable();
+            pages.dedup();
+            for page in pages {
+                if let Some((start, size, old_flags)) = ranges.last_mut() {
+                    if *old_flags == flags && *start + *size == page { *size += PAGE_SIZE_4K; continue; }
+                }
+                ranges.try_reserve(1).map_err(|_| AxError::NoMemory)?;
+                ranges.push((page, PAGE_SIZE_4K, flags));
+            }
+        }
+        Ok(ranges)
+    }
+
     pub fn mapping_stats(&self) -> AxResult<Vec<MappingStats>> {
         let mut stats = Vec::new();
         for area in self.areas.iter().filter(|a| a.flags().contains(MappingFlags::USER)) {

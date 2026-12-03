@@ -1395,6 +1395,47 @@ impl FileSystem {
     }
 
 
+    /// Publish a completed diagnostic image under the normal writable overlay.
+    /// Validate the final directory entry without following a symlink. Holding
+    /// the namespace and attribute locks binds all checks to the chosen inode.
+    #[cfg(target_arch = "riscv64")]
+    pub fn write_core(&self, path: &str, cred: &crate::cred::Cred, data: Vec<u8>) -> AxResult {
+        self.require_overlay_mutation()?;
+        let parent = self.metadata(parent_of(path)).ok_or(AxError::NotFound)?;
+        if !parent.is_dir || !parent.allows(cred, 1) { return Err(AxError::PermissionDenied); }
+        // Hydrate ordinary lower-layer metadata through the existing inode cache.
+        // The final entry is checked again under the overlay lock.
+        let base = self.base_metadata(path);
+        let disk_link = self.0.is_none() && crate::myfs::root_read_link(path).is_some();
+        if base.as_ref().is_some_and(|m| m.mode & 0o170000 == 0o100000) && !disk_link {
+            let _ = self.open_file(path);
+        }
+        let _attributes = self.attribute_lock().lock();
+        let mut fs = self.overlay().lock();
+        if fs.symlinks.contains_key(path) || fs.dirs.contains(path) || fs.special.contains_key(path) {
+            return Err(AxError::PermissionDenied);
+        }
+        if !parent.allows(cred, 3) { return Err(AxError::PermissionDenied); }
+        fs.flags(parent_of(path)).check_write(false)?;
+        if let Some(file) = fs.files.get(path).cloned() {
+            let inode = file.0.lock();
+            let meta = &inode.meta;
+            if meta.mode & 0o170000 != 0o100000 || meta.nlink != 1 || meta.uid != cred.fsuid
+                || !meta.allows(cred, 2) { return Err(AxError::PermissionDenied); }
+            inode.flags.check_write(false)?;
+            drop(inode);
+            fs.drop_link(&file);
+        } else if base.is_some() && !fs.removed.contains(path) {
+            return Err(AxError::PermissionDenied);
+        }
+        // Install a fresh owner-only inode. Open descriptors or shared mappings
+        // of an earlier core cannot observe this process's private memory.
+        let gid = if parent.mode & 0o2000 != 0 { parent.gid } else { cred.fsgid };
+        fs.install_regular(path, data, 0o600, cred.fsuid, gid);
+        fs.removed.remove(path);
+        Ok(())
+    }
+
     /// Create a directory or regular file with the caller's filesystem IDs.
     /// Keep new contents and inode attributes under the same overlay lock.
     pub fn create_user_node(&self, path: &str, kind: CreateKind, exclusive: bool,

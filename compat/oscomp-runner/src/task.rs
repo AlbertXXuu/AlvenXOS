@@ -996,6 +996,8 @@ pub fn exit_current_and_run_next_by_signal(signum: usize) -> ! {
     );
 
     let pcb = current_pcb();
+    #[cfg(target_arch = "riscv64")]
+    crate::core_dump::fatal_exit(&pcb, signum);
     clear_child_tid(&pcb);
     process::on_process_exit(pcb, exit_code, signum);
 

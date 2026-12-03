@@ -20,6 +20,8 @@ mod trace;
 #[cfg(target_arch = "riscv64")]
 mod board;
 #[cfg(target_arch = "riscv64")]
+mod core_dump;
+#[cfg(target_arch = "riscv64")]
 mod trap;
 #[cfg(target_arch = "riscv64")]
 mod timer;

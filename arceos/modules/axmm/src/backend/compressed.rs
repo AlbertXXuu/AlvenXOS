@@ -16,6 +16,11 @@ pub(crate) struct CompressedPages {
 }
 
 impl CompressedPages {
+    pub(crate) fn in_range(&self, range: VirtAddrRange) -> impl Iterator<Item = VirtAddr> + '_ {
+        self.chunks.range(range.start.align_down(CHUNK_SIZE)..range.end)
+            .flat_map(move |(_, chunk)| chunk.range(range.start..range.end).map(|(&address, _)| address))
+    }
+
     pub(crate) fn get(&self, page: VirtAddr) -> Option<&CompressedPage> {
         self.chunks.get(&page.align_down(CHUNK_SIZE))?.get(&page)
     }

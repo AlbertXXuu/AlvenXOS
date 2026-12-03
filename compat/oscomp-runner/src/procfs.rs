@@ -204,6 +204,10 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         return Some(ProcEntry { is_dir: true, size: 512 });
     }
     // 维度五：`/proc/sys/kernel/pid_max`、`/proc/sys/kernel/threads-max`。
+    #[cfg(target_arch = "riscv64")]
+    if path == "/proc/sys/kernel/core_pattern" {
+        return Some(ProcEntry { is_dir: false, size: 5 });
+    }
     if matches!(path, "/proc/sys/kernel/pid_max" | "/proc/sys/kernel/threads-max" | "/proc/sys/kernel/hostname" | "/proc/sys/kernel/domainname") {
         return Some(ProcEntry { is_dir: false, size: 6 });
     }
@@ -326,6 +330,8 @@ pub fn entries(
     }
     if path == "/proc/sys/kernel" {
         return Some(alloc::vec![
+            #[cfg(target_arch = "riscv64")]
+            (String::from("core_pattern"), false),
             (String::from("pid_max"), false),
             (String::from("threads-max"), false),
             (String::from("hostname"), false),
@@ -374,7 +380,7 @@ pub fn read_content(path: &str) -> axerrno::AxResult<Option<Vec<u8>>> {
         .ok_or(axerrno::AxError::NotFound)?;
     let target = target.lock();
     let owner = &target.model.cred;
-    let may_read_addresses = reader.fsuid == 0 || (target.model.dumpable
+    let may_read_addresses = reader.fsuid == 0 || (target.model.dumpable.load(core::sync::atomic::Ordering::Acquire)
         && [owner.uid, owner.euid, owner.suid].iter().all(|&id| id == reader.fsuid)
         && [owner.gid, owner.egid, owner.sgid].iter().all(|&id| id == reader.fsgid));
     Ok(content(&target, path, may_read_addresses))
@@ -413,6 +419,8 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
         out.push(b'\n');
         return Some(out);
     }
+    #[cfg(target_arch = "riscv64")]
+    if path == "/proc/sys/kernel/core_pattern" { return Some(b"core\n".to_vec()); }
     if path == "/proc/sys/kernel/pid_max" || path == "/proc/sys/kernel/threads-max" {
         return Some(b"32768\n".to_vec());
     }

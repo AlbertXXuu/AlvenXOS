@@ -1057,7 +1057,12 @@ fn sys_clone(
         },
         capture_output: parent.capture_output,
         output_buf: parent.output_buf.clone(),
-        model: parent.model.fork_copy(is_thread, flags & CLONE_NEWUTS != 0),
+        model: {
+            let mut model = parent.model.fork_copy(is_thread, flags & CLONE_NEWUTS != 0);
+            #[cfg(target_arch = "riscv64")]
+            { model.dumpable = parent.model.dumpable.clone(); }
+            model
+        },
     }));
     let parent_tgid = parent.tgid;
     drop(parent);
@@ -1524,6 +1529,17 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         // exec 后的 SIGTRAP"的基础）。
         let kept = guard.model.exec_keep();
         guard.model = kept;
+        #[cfg(target_arch = "riscv64")]
+        {
+        let ordinary = match &backing {
+            process::ExecBacking::File(file) => {
+                let mode = file.metadata();
+                mode.mode & 0o6000 == 0 && mode.allows(&guard.model.cred, 4)
+            }
+            _ => true,
+        };
+        guard.model.dumpable.store(ordinary, Ordering::Release);
+        }
         guard.thread_group.lock().has_execed = true;
         // The new image leaves any address space shared by CLONE_VM peers.
         // Only the old address space's last live owner drops its attachments.
@@ -5600,13 +5616,14 @@ fn sys_prctl(option: usize, arg2: usize, _arg3: usize, _arg4: usize) -> AxResult
         PR_SET_DUMPABLE => {
             let pcb = current_pcb();
             let mut guard = pcb.lock();
-            guard.model.dumpable = arg2 != 0;
+            if cfg!(target_arch = "riscv64") && arg2 > 1 { return Err(AxError::InvalidInput); }
+            guard.model.dumpable.store(arg2 != 0, Ordering::Release);
             Ok(0)
         }
         PR_GET_DUMPABLE => {
             let pcb = current_pcb();
             let guard = pcb.lock();
-            Ok(if guard.model.dumpable { 1 } else { 0 })
+            Ok(if guard.model.dumpable.load(Ordering::Acquire) { 1 } else { 0 })
         }
         PR_SET_NAME | PR_GET_NAME => {
             let pcb = current_pcb();
@@ -6647,6 +6664,11 @@ where
     if f(&mut cred).is_err() {
         return Err(linux_err(LinuxError::EPERM));
     }
+    #[cfg(target_arch = "riscv64")]
+    if (cred.euid, cred.egid, cred.fsuid, cred.fsgid) !=
+        (guard.model.cred.euid, guard.model.cred.egid, guard.model.cred.fsuid, guard.model.cred.fsgid) {
+        guard.model.dumpable.store(false, Ordering::Release);
+    }
     guard.model.cred = cred;
     Ok(0)
 }
@@ -6729,6 +6751,7 @@ fn sys_setfsuid(uid: usize) -> AxResult<isize> {
         || uid as u32 == guard.model.cred.euid
         || uid as u32 == guard.model.cred.suid
     {
+        if cfg!(target_arch = "riscv64") && old != uid as u32 { guard.model.dumpable.store(false, Ordering::Release); }
         guard.model.cred.fsuid = uid as u32;
     }
     Ok(old as isize)
@@ -6742,6 +6765,7 @@ fn sys_setfsgid(gid: usize) -> AxResult<isize> {
         || gid as u32 == guard.model.cred.egid
         || gid as u32 == guard.model.cred.sgid
     {
+        if cfg!(target_arch = "riscv64") && old != gid as u32 { guard.model.dumpable.store(false, Ordering::Release); }
         guard.model.cred.fsgid = gid as u32;
     }
     Ok(old as isize)
