@@ -1532,8 +1532,8 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         #[cfg(target_arch = "riscv64")]
         {
         let ordinary = match &backing {
-            process::ExecBacking::File(file) => {
-                let mode = file.metadata();
+            process::ExecBacking::File(access) => {
+                let mode = access.file.metadata();
                 mode.mode & 0o6000 == 0 && mode.allows(&guard.model.cred, 4)
             }
             _ => true,

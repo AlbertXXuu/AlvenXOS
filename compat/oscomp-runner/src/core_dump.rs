@@ -162,15 +162,13 @@ fn dump(pcb: &Arc<Mutex<process::ProcessControlBlock>>, sig: usize) -> AxResult 
         {
             return Err(AxError::PermissionDenied);
         }
-        let limit = task
-            .model
-            .rlimits
+        let limits = task.model.rlimits.lock();
+        let limit = limits
             .get(cred::RLIMIT_CORE)
             .ok_or(AxError::InvalidInput)?
             .cur
             .min(
-                task.model
-                    .rlimits
+                limits
                     .get(cred::RLIMIT_FSIZE)
                     .ok_or(AxError::InvalidInput)?
                     .cur,
