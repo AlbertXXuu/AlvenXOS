@@ -137,6 +137,19 @@ pub fn unmount(target: &str) -> AxResult {
     Ok(())
 }
 
+/// Linux asm-generic filesystem statistics. Counts use filesystem blocks.
+#[derive(Default)]
+pub struct FsStats {
+    pub magic: u64,
+    pub block_size: u64,
+    pub blocks: u64,
+    pub free: u64,
+    pub available: u64,
+    pub files: u64,
+    pub free_files: u64,
+    pub readonly: bool,
+}
+
 fn append_mount_field(out: &mut String, field: &str) {
     for ch in field.chars() {
         match ch {
@@ -344,6 +357,27 @@ pub fn read_all(path: &str) -> Option<Vec<u8>> {
 }
 
 impl FileSystem {
+    pub fn stats(&self) -> AxResult<FsStats> {
+        if let Some(mount) = &self.0 {
+            if let Some(volume) = &mount.vfat {
+                return volume.stats();
+            }
+        } else if let Some(stats) = crate::myfs::ext4_stats()? {
+            return Ok(stats);
+        }
+        // RAM mounts share the kernel allocator.
+        let alloc = axalloc::global_allocator();
+        let free = alloc.available_bytes() as u64;
+        Ok(FsStats {
+            magic: 0x858458f6, // RAMFS_MAGIC
+            block_size: 4096,
+            blocks: (free + alloc.used_bytes() as u64) / 4096,
+            free: free / 4096,
+            available: free / 4096,
+            ..FsStats::default()
+        })
+    }
+
     pub fn is_vfat(&self) -> bool {
         self.0.as_ref().is_some_and(|mount| mount.vfat.is_some())
     }

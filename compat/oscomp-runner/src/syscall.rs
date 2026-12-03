@@ -76,6 +76,7 @@ pub const SYS_PREADV:     usize = 69;
 pub const SYS_PWRITEV:    usize = 70;
 pub const SYS_OPENAT:     usize = 56;
 pub const SYS_CLOSE:      usize = 57;
+pub const SYS_STATFS:     usize = 43;
 pub const SYS_FSTAT:      usize = 80;
 pub const SYS_NEWFSTATAT: usize = 79;
 pub const SYS_STATX:      usize = 291;
@@ -392,6 +393,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_EPOLL_PWAIT => sys_epoll_pwait(
             args[0] as i32, args[1], args[2] as i32, args[3] as i32, args[4], args[5],
         ),
+        SYS_STATFS     => sys_statfs(args[0], args[1]),
         SYS_FSTAT      => sys_fstat(args[0], args[1]),
         SYS_NEWFSTATAT => sys_newfstatat(args[0], args[1], args[2], args[3]),
         SYS_STATX      => sys_statx(args[0], args[1], args[2], args[3], args[4]),
@@ -3795,6 +3797,30 @@ fn block_stat(node: &crate::drivers::blockdev::BlockNode) -> StatInfo {
         blocks: 0,
         rdev: node.rdev(),
     }
+}
+
+/// Encode the asm-generic 64-bit statfs ABI (15 words).
+fn sys_statfs(path_ptr: usize, buf_ptr: usize) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let path = read_user_string(&pcb.lock(), path_ptr, 4096)?;
+    let path = resolve_at(AT_FDCWD as usize, &path)?;
+    let stat = if crate::procfs::lookup(&pcb.lock(), &path).is_some() {
+        memfs::FsStats { magic: 0x9fa0, block_size: 4096, ..Default::default() }
+    } else {
+        stat_for_path(&pcb.lock(), &path, &path.file_system)?;
+        path.file_system.stats()?
+    };
+    let words = [
+        stat.magic, stat.block_size, stat.blocks, stat.free, stat.available,
+        stat.files, stat.free_files, 0, 255, stat.block_size,
+        0x20 | u64::from(stat.readonly), 0, 0, 0, 0,
+    ];
+    let mut buf = [0u8; 120];
+    for (chunk, word) in buf.chunks_exact_mut(8).zip(words) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    write_user_bytes(&pcb.lock(), buf_ptr, &buf)?;
+    Ok(0)
 }
 
 /// sys_fstat: Get file status.

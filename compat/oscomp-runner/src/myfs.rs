@@ -107,6 +107,36 @@ pub fn root_mount() -> (&'static str, &'static str, &'static str) {
     }
 }
 
+/// Read allocation counters from the mounted, read-only EXT4 superblock.
+pub fn ext4_stats() -> axerrno::AxResult<Option<crate::memfs::FsStats>> {
+    let Some(source) = *EXT4_ROOT_DEVICE.lock() else { return Ok(None) };
+    let device = blockdev::lookup(source).and_then(|node| node.device()).ok_or(axerrno::AxError::Io)?;
+    let mut sb = [0u8; 1024];
+    if device.read_at(1024, &mut sb)? != sb.len() {
+        return Err(axerrno::AxError::Io);
+    }
+    let word = |offset: usize| u32::from_le_bytes(sb[offset..offset + 4].try_into().unwrap());
+    let count = |lo, hi| {
+        let high = if word(0x60) & 0x80 != 0 { word(hi) } else { 0 };
+        (u64::from(high) << 32) | u64::from(word(lo))
+    };
+    let block_size = 1024u64.checked_shl(word(0x18)).ok_or(axerrno::AxError::Io)?;
+    let free = count(0x0c, 0x158);
+    // s_overhead_clusters is in cluster units for BIGALLOC filesystems.
+    let cluster_shift = word(0x1c).saturating_sub(word(0x18));
+    let overhead = u64::from(word(0x248)).checked_shl(cluster_shift).ok_or(axerrno::AxError::Io)?;
+    Ok(Some(crate::memfs::FsStats {
+        magic: 0xef53,
+        block_size,
+        blocks: count(0x04, 0x150).saturating_sub(overhead),
+        free,
+        available: free.saturating_sub(count(0x08, 0x154)),
+        files: u64::from(word(0)),
+        free_files: u64::from(word(0x10)),
+        readonly: true,
+    }))
+}
+
 struct CompatFs;
 
 #[crate_interface::impl_interface]

@@ -180,6 +180,19 @@ impl Volume {
         self.claim.0.path()
     }
 
+    pub fn stats(&self) -> AxResult<crate::memfs::FsStats> {
+        let stats = self.fs.lock().stats().map_err(as_fs_error)?;
+        Ok(crate::memfs::FsStats {
+            magic: 0x4d44, // MSDOS_SUPER_MAGIC
+            block_size: stats.cluster_size().into(),
+            blocks: stats.total_clusters().into(),
+            free: stats.free_clusters().into(),
+            available: stats.free_clusters().into(),
+            readonly: !self.writable,
+            ..Default::default()
+        })
+    }
+
     pub fn writable(&self) -> bool {
         self.writable
     }
