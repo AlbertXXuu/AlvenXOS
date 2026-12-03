@@ -251,6 +251,7 @@ fn main() {
     #[cfg(target_arch = "riscv64")]
     {
         crate::memfs::install_musl_loaders();
+        crate::memfs::install_glibc_runtime_links();
         crate::memfs::install_glibc_locale();
     }
     #[cfg(rv64_glibc_unwinder)]

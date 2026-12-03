@@ -193,7 +193,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
     }
     // 阶段 8：设备表与中断表。两者都是系统级的（不属于任何进程），大小按
     // 伪文件惯例报 0 —— 真正的内容在 `read` 时才生成。
-    if matches!(path, "/proc/devices" | "/proc/interrupts" | "/proc/mounts") {
+    if matches!(path, "/proc/cpuinfo" | "/proc/devices" | "/proc/interrupts" | "/proc/mounts") {
         return Some(ProcEntry {
             is_dir: false,
             size: 0,
@@ -261,6 +261,29 @@ fn state_char(pcb: &ProcessControlBlock) -> char {
     }
 }
 
+/// Logical processors brought online by the HAL. On a single-hart RISC-V
+/// system firmware IDs and the active translation mode describe that hart.
+fn cpuinfo() -> String {
+    use core::fmt::Write;
+    let mut output = String::new();
+    let count = axhal::cpu_num();
+    for cpu in 0..count {
+        let _ = writeln!(output, "processor\t: {cpu}");
+        #[cfg(target_arch = "riscv64")]
+        if count == 1 {
+            let _ = writeln!(output, "mvendorid\t: {:#x}", sbi_rt::get_mvendorid());
+            let _ = writeln!(output, "marchid\t\t: {:#x}", sbi_rt::get_marchid());
+            let _ = writeln!(output, "mimpid\t\t: {:#x}", sbi_rt::get_mimpid());
+            let mode = match riscv::register::satp::read().bits() >> 60 {
+                8 => "sv39", 9 => "sv48", 10 => "sv57", _ => "none",
+            };
+            let _ = writeln!(output, "mmu\t\t: {mode}");
+        }
+        output.push('\n');
+    }
+    output
+}
+
 /// Directory listing for the synthetic `/proc` directories.
 pub fn entries(
     guard: &MutexGuard<'_, ProcessControlBlock>,
@@ -273,6 +296,7 @@ pub fn entries(
         ];
         names.extend(crate::process::proc_pids().into_iter().map(|pid| (pid.to_string(), true)));
         // System-wide files live next to the PID entries.
+        names.push((String::from("cpuinfo"), false));
         names.push((String::from("meminfo"), false));
         names.push((String::from("mounts"), false));
         // 阶段 8：设备表（`/proc/devices`）与中断表（`/proc/interrupts`）。
@@ -365,6 +389,9 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
     }
     // 阶段 8：设备注册表与中断计数。两者都不需要 PCB，直接由各自的模块
     // 渲染成文本（`/proc/devices`、`/proc/interrupts`）。
+    if path == "/proc/cpuinfo" {
+        return Some(cpuinfo().into_bytes());
+    }
     if path == "/proc/devices" {
         return Some(crate::drivers::proc_devices().into_bytes());
     }
