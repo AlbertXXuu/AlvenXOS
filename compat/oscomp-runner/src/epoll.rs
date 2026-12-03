@@ -3,6 +3,7 @@
 extern crate alloc;
 
 use alloc::{
+    collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -13,6 +14,12 @@ use axsync::Mutex;
 
 use crate::net::{self, Socket, SocketPoll};
 use crate::process::{EventFdObj, FdEntry, FdKind, MemPipe, SignalFdObj, TimerFdObj};
+
+// A graph can contain five epoll instances on one path. Serialize topology
+// changes and walks so concurrent opposite ADDs cannot both succeed, and
+// readers never descend along an edge that has just reversed direction.
+const MAX_NESTS: usize = 5;
+static NESTING: Mutex<()> = Mutex::new(());
 
 const MAX_REGISTRATIONS: usize = crate::process::MAX_FD;
 const EPOLLERR: u32 = SocketPoll::ERROR;
@@ -29,6 +36,7 @@ struct DeliveryState {
 }
 
 pub(crate) enum EpollTarget {
+    Nested(Arc<Epoll>),
     Socket(Arc<Socket>),
     Other(OpenDescriptor),
 }
@@ -41,7 +49,7 @@ pub(crate) struct OpenDescriptor {
 impl EpollTarget {
     pub(crate) fn tracks_edges(&self) -> bool {
         match self {
-            Self::Socket(_) => true,
+            Self::Socket(_) | Self::Nested(_) => true,
             Self::Other(d) => matches!(&d.readiness, DescriptorReadiness::PipeRead(_)
                 | DescriptorReadiness::PipeWrite(_) | DescriptorReadiness::PipeReadWrite(_)
                 | DescriptorReadiness::SocketPair { .. } | DescriptorReadiness::EventFd(_)),
@@ -111,6 +119,7 @@ impl DescriptorReadiness {
 
 #[derive(Clone)]
 enum RegisteredTarget {
+    Nested(Weak<Epoll>),
     Socket(Weak<Socket>),
     Other {
         identity: Weak<axstd::sync::Mutex<u64>>,
@@ -121,6 +130,7 @@ enum RegisteredTarget {
 impl RegisteredTarget {
     fn new(target: &EpollTarget) -> Self {
         match target {
+            EpollTarget::Nested(epoll) => Self::Nested(Arc::downgrade(epoll)),
             EpollTarget::Socket(socket) => Self::Socket(Arc::downgrade(socket)),
             EpollTarget::Other(descriptor) => Self::Other {
                 identity: Arc::downgrade(&descriptor.identity),
@@ -131,6 +141,7 @@ impl RegisteredTarget {
 
     fn matches(&self, target: &EpollTarget) -> bool {
         match (self, target) {
+            (Self::Nested(registered), EpollTarget::Nested(epoll)) => registered.as_ptr() == Arc::as_ptr(epoll),
             (Self::Socket(registered), EpollTarget::Socket(socket)) => {
                 registered.as_ptr() == Arc::as_ptr(socket)
             }
@@ -143,6 +154,7 @@ impl RegisteredTarget {
 
     fn is_alive(&self) -> bool {
         match self {
+            Self::Nested(epoll) => epoll.strong_count() != 0,
             Self::Socket(socket) => socket.strong_count() != 0,
             Self::Other { identity, .. } => identity.strong_count() != 0,
         }
@@ -166,35 +178,27 @@ impl Registration {
         self.fd == fd && self.target.matches(target)
     }
 
-    fn observe(&mut self, sample: &ReadySample) {
+    fn observe(&mut self, sample: &ReadySample) -> bool {
         let delivery = &mut self.delivery;
-        // Socket readiness can fall while an edge is queued. A later rise
-        // will queue a new edge rather than revive the old one.
         delivery.pending &= sample.events;
-        if self.events & EPOLLET != 0 {
-            let mut edges = sample.events & !delivery.level;
-            if let Some(epochs) = sample.epochs {
-                if let Some(previous) = delivery.epochs.replace(epochs) {
-                    let [read, write, connection] = epochs;
-                    let [previous_read, previous_write, previous_connection] = previous;
-                    if connection != previous_connection {
-                        // A new TCP connection can have the same apparent readiness.
-                        edges |= sample.events;
-                    } else {
-                        if read != previous_read {
-                            edges |= sample.events & SocketPoll::READ;
-                        }
-                        if write != previous_write {
-                            edges |= sample.events & SocketPoll::WRITE;
-                        }
-                    }
+        let mut edges = sample.events & !delivery.level;
+        if let Some(epochs) = sample.epochs {
+            if let Some(previous) = delivery.epochs.replace(epochs) {
+                if epochs[2] != previous[2] {
+                    edges |= sample.events;
+                } else {
+                    if epochs[0] != previous[0] { edges |= sample.events & SocketPoll::READ; }
+                    if epochs[1] != previous[1] { edges |= sample.events & SocketPoll::WRITE; }
                 }
             }
+        }
+        if self.events & EPOLLET != 0 {
             delivery.pending |= edges;
         } else if self.events & EPOLLONESHOT != 0 {
             delivery.pending |= sample.events;
         }
         delivery.level = sample.events;
+        edges != 0
     }
 
     fn ready_events(&self) -> u32 {
@@ -231,6 +235,7 @@ struct Registrations {
     entries: Vec<Registration>,
     serial: u64,
     last_delivered: u64,
+    ready_epoch: u64,
 }
 
 impl Registrations {
@@ -254,9 +259,19 @@ impl Registrations {
     }
 }
 
+type EventCopy<'a> = dyn FnMut(usize, &ReadyEvent) -> AxResult<()> + 'a;
+
+struct ScanContext<'a> {
+    poll_other: &'a mut dyn FnMut(&FdKind, u32) -> u32,
+    sampled: BTreeMap<usize, (usize, u64)>,
+    // A last socket reference may call into the NIC from Drop.
+    retired_sockets: Vec<Socket>,
+}
+
 pub struct Epoll {
-    // Serialize observation and delivery without holding the registry during sampling.
     scan: Mutex<()>,
+    // Reverse edges support depth checks when attaching below an existing chain.
+    parents: Mutex<Vec<(Weak<Epoll>, usize)>>,
     registrations: Mutex<Registrations>,
 }
 
@@ -270,21 +285,55 @@ impl Epoll {
     pub(crate) fn new() -> Self {
         Self {
             scan: Mutex::new(()),
+            parents: Mutex::new(Vec::new()),
             registrations: Mutex::new(Registrations {
                 entries: Vec::new(),
                 serial: 0,
                 last_delivered: 0,
+                ready_epoch: 0,
             }),
         }
     }
 
+    fn depth(&self, upwards: bool, forbidden: *const Self, memo: &mut BTreeMap<usize, usize>)
+        -> AxResult<usize>
+    {
+        if core::ptr::eq(self, forbidden) { return Err(LinuxError::ELOOP.into()); }
+        let key = self as *const Self as usize;
+        if let Some(&depth) = memo.get(&key) { return Ok(depth); }
+        let adjacent: Vec<_> = if upwards {
+            self.parents.lock().iter().filter_map(|(parent, _)| parent.upgrade()).collect()
+        } else {
+            self.registrations.lock().entries.iter().filter_map(|entry| match &entry.target {
+                RegisteredTarget::Nested(child) => child.upgrade(),
+                _ => None,
+            }).collect()
+        };
+        let mut depth = 1;
+        for other in adjacent {
+            depth = depth.max(1 + other.depth(upwards, forbidden, memo)?);
+        }
+        memo.insert(key, depth);
+        Ok(depth)
+    }
+
     pub(crate) fn add(
-        &self,
+        self: &Arc<Self>,
         fd: usize,
         target: &EpollTarget,
         events: u32,
         data: u64,
     ) -> AxResult<()> {
+        let nested = match target { EpollTarget::Nested(epoll) => Some(epoll), _ => None };
+        let _topology = nested.map(|_| NESTING.lock());
+        if let Some(child) = nested {
+            if self.registrations.lock().position(fd, target).is_some() {
+                return Err(AxError::AlreadyExists);
+            }
+            let below = child.depth(false, Arc::as_ptr(self), &mut BTreeMap::new())?;
+            let above = self.depth(true, core::ptr::null(), &mut BTreeMap::new())?;
+            if above + below > MAX_NESTS { return Err(AxError::InvalidInput); }
+        }
         let mut registrations = self.registrations.lock();
         registrations.discard_dead_targets();
         if registrations.position(fd, target).is_some() {
@@ -304,6 +353,12 @@ impl Epoll {
             revision: id,
             delivery: DeliveryState::default(),
         });
+        drop(registrations);
+        if let Some(child) = nested {
+            let mut parents = child.parents.lock();
+            parents.retain(|(parent, _)| parent.strong_count() != 0);
+            parents.push((Arc::downgrade(self), fd));
+        }
         Ok(())
     }
 
@@ -328,11 +383,18 @@ impl Epoll {
     }
 
     pub(crate) fn delete(&self, fd: usize, target: &EpollTarget) -> AxResult<()> {
+        let nested = match target { EpollTarget::Nested(epoll) => Some(epoll), _ => None };
+        let _topology = nested.map(|_| NESTING.lock());
         let mut registrations = self.registrations.lock();
         let index = registrations
             .position(fd, target)
             .ok_or(AxError::NotFound)?;
         registrations.entries.remove(index);
+        drop(registrations);
+        if let Some(child) = nested {
+            child.parents.lock().retain(|(p, n)| p.strong_count() != 0
+                && !(*n == fd && core::ptr::eq(p.as_ptr(), self)));
+        }
         Ok(())
     }
 
@@ -343,43 +405,72 @@ impl Epoll {
         mut poll_other: impl FnMut(&FdKind, u32) -> u32,
         mut copy: impl FnMut(usize, &ReadyEvent) -> AxResult<()>,
     ) -> AxResult<usize> {
-        if max == 0 {
-            return Err(AxError::InvalidInput);
-        }
-        let needs_network = {
-            let registry = self.registrations.lock();
-            let mut active = registry.entries.iter().filter(|e| !e.delivery.disabled).peekable();
-            if active.peek().is_none() { return Ok(0); }
-            active.any(|e| matches!(e.target, RegisteredTarget::Socket(_)))
-        };
-        // Polling a pipe, timer, or local socket pair needs no NIC work.
-        let network_available = !needs_network || net::poll_interfaces().is_ok();
-        // A concurrently closed socket may poll the NIC in Drop. Objects
-        // retired by sampling must be destroyed after the scan lock releases.
-        let mut retired_sockets = Vec::new();
-        let _scan = self.scan.lock();
-        let snapshot: Vec<_> = {
-            let mut registrations = self.registrations.lock();
-            registrations.discard_dead_targets();
-            registrations
-                .entries
-                .iter()
-                .filter(|entry| !entry.delivery.disabled)
-                .cloned()
-                .collect()
-        };
+        if max == 0 { return Err(AxError::InvalidInput); }
+        self.scan_top(max, &mut poll_other, Some(&mut copy)).map(|(count, _)| count)
+    }
 
+    pub(crate) fn readable(&self, mut poll_other: impl FnMut(&FdKind, u32) -> u32) -> bool {
+        self.scan_top(1, &mut poll_other, None).is_ok_and(|(count, _)| count != 0)
+    }
+
+    fn snapshot(&self) -> Vec<Registration> {
+        let mut registrations = self.registrations.lock();
+        registrations.discard_dead_targets();
+        registrations.entries.iter().filter(|entry| !entry.delivery.disabled).cloned().collect()
+    }
+
+    fn scan_top(&self, max: usize, poll_other: &mut dyn FnMut(&FdKind, u32) -> u32,
+        copy: Option<&mut EventCopy<'_>>,
+    ) -> AxResult<(usize, u64)> {
+        let mut ctx = ScanContext { poll_other, sampled: BTreeMap::new(), retired_sockets: Vec::new() };
+        {
+            let _scan = self.scan.lock();
+            let snapshot = self.snapshot();
+            if !snapshot.iter().any(|e| matches!(e.target, RegisteredTarget::Nested(_))) {
+                return self.sample(snapshot, max, copy, &mut ctx);
+            }
+        }
+        // Drop the local lock before taking the topology lock. Nested scans
+        // then acquire instance locks only from parent to child in a fixed DAG.
+        let _topology = NESTING.lock();
+        self.scan_nested(max, copy, &mut ctx)
+    }
+
+    fn scan_nested(&self, max: usize, copy: Option<&mut EventCopy<'_>>, ctx: &mut ScanContext<'_>)
+        -> AxResult<(usize, u64)>
+    {
+        let _scan = self.scan.lock();
+        self.sample(self.snapshot(), max, copy, ctx)
+    }
+
+    /// Peek updates observed transitions without consuming an edge, disabling
+    /// one-shot, or moving the delivery cursor of the inner epoll.
+    fn sample(&self, snapshot: Vec<Registration>, max: usize, mut copy: Option<&mut EventCopy<'_>>,
+        ctx: &mut ScanContext<'_>,
+    ) -> AxResult<(usize, u64)> {
+        let needs_network = snapshot.iter().any(|e| matches!(e.target, RegisteredTarget::Socket(_)));
+        let network_available = !needs_network || net::poll_interfaces().is_ok();
         // Do not hold the registry while sampling socket or descriptor readiness.
         let samples: Vec<_> = snapshot
             .into_iter()
             .filter_map(|entry| {
                 let requested = entry.events & !TRIGGER_FLAGS;
                 let (events, epochs) = match &entry.target {
+                    RegisteredTarget::Nested(child) => {
+                        let child = child.upgrade()?;
+                        let key = Arc::as_ptr(&child) as usize;
+                        let (ready, epoch) = if let Some(&cached) = ctx.sampled.get(&key) { cached } else {
+                            let value = child.scan_nested(1, None, ctx).ok()?;
+                            ctx.sampled.insert(key, value);
+                            value
+                        };
+                        (if ready == 0 { 0 } else { requested & SocketPoll::READ }, Some([epoch, 0, 0]))
+                    }
                     RegisteredTarget::Socket(socket) => {
                         let socket = socket.upgrade()?;
                         let readiness = if !network_available {
                             Some((EPOLLERR, None))
-                        } else if entry.events & EPOLLET != 0 {
+                        } else if entry.events & EPOLLET != 0 || copy.is_none() {
                             match socket.epoll_sample(requested) {
                                 Ok(sample) => sample.map(|(events, epochs)| (events, Some(epochs))),
                                 Err(_) => Some((EPOLLERR, None)),
@@ -393,7 +484,7 @@ impl Epoll {
                             ))
                         };
                         if let Some(socket) = Arc::into_inner(socket) {
-                            retired_sockets.push(socket);
+                            ctx.retired_sockets.push(socket);
                             return None;
                         }
                         readiness?
@@ -405,8 +496,7 @@ impl Epoll {
                     RegisteredTarget::Other { readiness, .. } => {
                         use core::sync::atomic::Ordering::Acquire;
                         let kind = readiness.upgrade()?;
-                        let epochs = if entry.events & EPOLLET == 0 { None } else {
-                            match &kind {
+                        let epochs = match &kind {
                                 FdKind::PipeRead(p) | FdKind::PipeWrite(p) | FdKind::PipeReadWrite(p) =>
                                     Some([p.read_generation.load(Acquire) as u64,
                                           p.write_generation.load(Acquire) as u64, 0]),
@@ -414,9 +504,8 @@ impl Epoll {
                                     Some([rx.read_generation.load(Acquire) as u64,
                                           tx.write_generation.load(Acquire) as u64, 0]),
                                 _ => None,
-                            }
                         };
-                        (poll_other(&kind, requested), epochs)
+                        ((ctx.poll_other)(&kind, requested), epochs)
                     }
                 };
                 Some(ReadySample {
@@ -432,6 +521,7 @@ impl Epoll {
         // space. Only entries sampled in this scan may be delivered.
         let mut registrations = self.registrations.lock();
         registrations.discard_dead_targets();
+        let mut new_edge = false;
         let candidates: Vec<_> = samples
             .into_iter()
             .filter_map(|sample| {
@@ -443,12 +533,19 @@ impl Epoll {
                 if entry.revision != sample.revision || entry.delivery.disabled {
                     return None;
                 }
-                entry.observe(&sample);
+                new_edge |= entry.observe(&sample);
                 let events = entry.ready_events();
                 (events != 0).then_some((index, events))
             })
             .collect();
 
+        if new_edge {
+            registrations.ready_epoch = registrations.ready_epoch.wrapping_add(1);
+        }
+        let epoch = registrations.ready_epoch;
+        let Some(copy) = copy.as_mut() else {
+            return Ok((candidates.len().min(max), epoch));
+        };
         // Keep writeback and trigger consumption in the same registry lock.
         let split = candidates.partition_point(|&(index, _)| {
             registrations.entries[index].id <= registrations.last_delivered
@@ -464,7 +561,7 @@ impl Epoll {
                 return if delivered == 0 {
                     Err(error)
                 } else {
-                    Ok(delivered)
+                    Ok((delivered, epoch))
                 };
             }
             let id = entry.id;
@@ -475,6 +572,6 @@ impl Epoll {
                 break;
             }
         }
-        Ok(delivered)
+        Ok((delivered, epoch))
     }
 }

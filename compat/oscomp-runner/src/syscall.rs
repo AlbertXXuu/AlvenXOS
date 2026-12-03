@@ -2242,14 +2242,19 @@ fn poll_fd(
         return 0;
     }
     let fd = fd as usize;
-    let socket = {
+    let (kind, socket) = {
         let guard = pcb.lock();
         let table = guard.fd_table.lock();
-        if let Some(entry) = table.get(fd) {
-            return poll_entry(&guard, entry, requested);
-        }
-        table.get_socket(fd).cloned()
+        (table.get(fd).map(|entry| entry.kind.clone()), table.get_socket(fd).cloned())
     };
+    if let Some(kind) = kind {
+        if let FdKind::Epoll(epoll) = kind {
+            return if requested & SocketPoll::READ as i16 != 0 && epoll.readable(|kind, events| {
+                readiness_for_pcb(&pcb.lock(), kind, events as i16) as u16 as u32
+            }) { requested & SocketPoll::READ as i16 } else { 0 };
+        }
+        return readiness_for_pcb(&pcb.lock(), &kind, requested);
+    }
     let Some(socket) = socket else {
         return POLLNVAL;
     };
@@ -2450,7 +2455,7 @@ fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event_ptr: usize) -> AxResult<isiz
                     FdKind::Epoll(target) if Arc::ptr_eq(&epoll, target) => {
                         return Err(AxError::InvalidInput);
                     }
-                    FdKind::Epoll(_) => return Err(AxError::OperationNotSupported),
+                    FdKind::Epoll(target) => EpollTarget::Nested(Arc::clone(target)),
                     _ => EpollTarget::descriptor(entry)?,
                 },
             },
@@ -7491,10 +7496,6 @@ fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
     if rev & POLLIN != 0 { rev |= SocketPoll::READ as i16; }
     if rev & POLLOUT != 0 { rev |= SocketPoll::WRITE as i16; }
     rev & (events | POLLERR | POLLHUP)
-}
-
-fn poll_entry(pcb: &ProcessControlBlock, entry: &process::FdEntry, events: i16) -> i16 {
-    readiness_for_pcb(pcb, &entry.kind, events)
 }
 
 fn readiness_for_pcb(pcb: &ProcessControlBlock, kind: &FdKind, events: i16) -> i16 {
