@@ -2834,9 +2834,18 @@ fn sendfile_chunks(input: &process::FdEntry, position: u64, count: usize, packet
     Ok(done)
 }
 
+// Linux rechecks sysctl permissions for the task performing the write, even
+// on a descriptor opened while privileged. Check before taking the fd cursor.
+fn require_file_write(entry: &process::FdEntry) -> AxResult {
+    if crate::procfs::is_writable_sysctl(&entry.path) && !current_pcb().lock().model.cred.is_root() {
+        return Err(LinuxError::EPERM.into());
+    }
+    entry.file_system.require_writable()
+}
+
 fn sendfile_to_file(input: &process::FdEntry, output: &process::FdEntry,
                     explicit: Option<u64>, count: usize) -> AxResult<usize> {
-    output.file_system.require_writable()?;
+    require_file_write(output)?;
     let transfer = |start, dest: &mut u64| {
         if *dest > (i64::MAX as u64).saturating_sub(count as u64) { return Err(AxError::InvalidInput); }
         sendfile_chunks(input, start, count, false, |data, _| {
@@ -3338,7 +3347,7 @@ fn write_file_vectors(
         FdKind::Dir => return Err(AxError::BadFileDescriptor),
         _ => return Err(linux_err(LinuxError::ESPIPE)),
     }
-    entry.file_system.require_writable()?;
+    require_file_write(&entry)?;
     let (iovecs, count) = positioned_iovecs(iov_ptr, iovcnt, offset.max(0))?;
     if count == 0 {
         return Ok(0);
@@ -3528,8 +3537,8 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             if entry.flags & O_WRONLY as u32 == 0 && entry.flags & O_RDWR as u32 == 0 {
                 return Err(AxError::BadFileDescriptor);
             }
-            entry.file_system.require_writable()?;
             drop(pcb_guard);
+            require_file_write(&entry)?;
             let mut offset = entry.offset.lock();
             let pos = (entry.flags & O_APPEND == 0).then_some(*offset);
             let (written, end) = entry.write_file_at(pos, &buf)?;
@@ -3585,7 +3594,7 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
         }
         _ => return Err(AxError::BadFileDescriptor),
     }
-    entry.file_system.require_writable()?;
+    require_file_write(&entry)?;
     if entry.flags & (O_WRONLY | O_RDWR) == 0 {
         return Err(AxError::BadFileDescriptor);
     }

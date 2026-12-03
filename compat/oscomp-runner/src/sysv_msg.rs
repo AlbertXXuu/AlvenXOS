@@ -15,10 +15,47 @@ use core::{
 
 use crate::{cred::Cred, syscall, task::current_pcb};
 
-pub const MSGMNI: usize = 32_000;
-pub const MSGMAX: usize = 8192;
-pub const MSGMNB: usize = 16_384;
+const MSGMNI: usize = 32_000;
+const MSGMAX: usize = 8192;
+const MSGMNB: usize = 16_384;
 const INDEX_RANGE: i32 = 32_768;
+// Queue identifiers have a fixed number of slots. msgmax and msgmnb use the
+// nonnegative range of a Linux sysctl int.
+static MAX_QUEUES: AtomicUsize = AtomicUsize::new(MSGMNI);
+static MAX_MESSAGE: AtomicUsize = AtomicUsize::new(MSGMAX);
+static DEFAULT_CAPACITY: AtomicUsize = AtomicUsize::new(MSGMNB);
+
+fn sysctl(path: &str) -> Option<(&'static AtomicUsize, usize)> {
+    match path {
+        "/proc/sys/kernel/msgmni" => Some((&MAX_QUEUES, INDEX_RANGE as usize)),
+        "/proc/sys/kernel/msgmax" => Some((&MAX_MESSAGE, i32::MAX as usize)),
+        "/proc/sys/kernel/msgmnb" => Some((&DEFAULT_CAPACITY, i32::MAX as usize)),
+        _ => None,
+    }
+}
+
+pub fn is_sysctl(path: &str) -> bool {
+    sysctl(path).is_some()
+}
+
+pub fn read_sysctl(path: &str) -> Option<usize> {
+    sysctl(path).map(|(value, _)| value.load(Ordering::Relaxed))
+}
+
+pub fn write_sysctl(path: &str, bytes: &[u8]) -> AxResult {
+    let (limit, ceiling) = sysctl(path).ok_or(AxError::InvalidInput)?;
+    let value = core::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n <= ceiling)
+        .ok_or(AxError::InvalidInput)?;
+    // Serialize publication with admission and queue initialization. Changing
+    // a default does not resize an existing queue or wake its senders.
+    let _table = TABLE.lock();
+    limit.store(value, Ordering::Relaxed);
+    Ok(())
+}
+
 const IPC_CREAT: u32 = 0o1000;
 const IPC_EXCL: u32 = 0o2000;
 const IPC_NOWAIT: u32 = 0o4000;
@@ -197,7 +234,7 @@ pub fn msgget(key: i32, flags: u32) -> AxResult<isize> {
             return Err(AxError::NotFound);
         }
     }
-    if table.by_index.len() >= MSGMNI {
+    if table.by_index.len() >= MAX_QUEUES.load(Ordering::Relaxed) {
         return Err(LinuxError::ENOSPC.into());
     }
     let (id, index) = loop {
@@ -221,7 +258,7 @@ pub fn msgget(key: i32, flags: u32) -> AxResult<isize> {
         change_time: now(),
         sender: 0,
         receiver: 0,
-        limit: MSGMNB,
+        limit: DEFAULT_CAPACITY.load(Ordering::Relaxed),
         bytes: 0,
         messages: VecDeque::new(),
         removed: false,
@@ -242,7 +279,7 @@ pub fn msgsnd(id: i32, ptr: usize, size: usize, flags: u32) -> AxResult<isize> {
     let pcb = current_pcb();
     let ty = syscall::read_user_vec(&pcb.lock(), ptr, 8)?;
     let kind = i64::from_ne_bytes(ty.try_into().unwrap());
-    if id < 0 || kind <= 0 || size > MSGMAX {
+    if id < 0 || kind <= 0 || size > MAX_MESSAGE.load(Ordering::Relaxed) {
         return Err(AxError::InvalidInput);
     }
     let data = if size == 0 {
@@ -289,6 +326,7 @@ pub fn msgrcv(id: i32, ptr: usize, size: usize, kind: i64, flags: u32) -> AxResu
     }
     let (cred, pid) = caller();
     let queue = existing(id)?;
+    let copy_capacity = size.min(MAX_MESSAGE.load(Ordering::Relaxed));
     let bytes = loop {
         let observed = queue.generation.load(Ordering::Acquire);
         {
@@ -296,14 +334,11 @@ pub fn msgrcv(id: i32, ptr: usize, size: usize, kind: i64, flags: u32) -> AxResu
             s.check_access(&cred, 4)?;
             if let Some(idx) = s.select(kind, flags) {
                 let message = &s.messages[idx];
-                if message.bytes.len() > size {
-                    if flags & MSG_NOERROR == 0 {
-                        return Err(LinuxError::E2BIG.into());
-                    }
-                    // MSG_COPY cannot truncate a message into its temporary buffer.
-                    if copy {
-                        return Err(AxError::InvalidInput);
-                    }
+                if message.bytes.len() > size && flags & MSG_NOERROR == 0 {
+                    return Err(LinuxError::E2BIG.into());
+                }
+                if copy && message.bytes.len() > copy_capacity {
+                    return Err(AxError::InvalidInput);
                 }
                 let count = size.min(message.bytes.len());
                 let mut data = Vec::new();
@@ -347,9 +382,17 @@ fn info(used: bool) -> (i32, [u8; 32]) {
         (MSGMNI * MSGMNB / 1024, MSGMNB, MSGMNB)
     };
     let mut data = [0; 32];
-    for (i, n) in [pool, map, MSGMAX, MSGMNB, MSGMNI, 16, total]
-        .into_iter()
-        .enumerate()
+    for (i, n) in [
+        pool,
+        map,
+        MAX_MESSAGE.load(Ordering::Relaxed),
+        DEFAULT_CAPACITY.load(Ordering::Relaxed),
+        MAX_QUEUES.load(Ordering::Relaxed),
+        16,
+        total,
+    ]
+    .into_iter()
+    .enumerate()
     {
         data[i * 4..i * 4 + 4].copy_from_slice(&(n.min(i32::MAX as usize) as i32).to_ne_bytes());
     }
@@ -402,7 +445,7 @@ pub fn msgctl(id: i32, cmd: u32, ptr: usize) -> AxResult<isize> {
             }
             s.check_owner(&cred)?;
             let limit = u64::from_ne_bytes(input[88..96].try_into().unwrap()) as usize;
-            if limit > MSGMNB && !cred.is_root() {
+            if limit > DEFAULT_CAPACITY.load(Ordering::Relaxed) && !cred.is_root() {
                 return Err(LinuxError::EPERM.into());
             }
             let uid = u32::from_ne_bytes(input[4..8].try_into().unwrap());
@@ -449,7 +492,9 @@ pub fn msgctl(id: i32, cmd: u32, ptr: usize) -> AxResult<isize> {
 }
 
 pub fn proc_queues() -> Vec<u8> {
-    let mut text=String::from("       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n");
+    let mut text = String::from(
+        "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n",
+    );
     let table = TABLE.lock();
     for q in table.by_index.values() {
         let s = q.state.lock();

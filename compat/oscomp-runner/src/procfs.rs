@@ -200,7 +200,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
             size: 0,
         });
     }
-    if path == "/proc/sysvipc/shm" || crate::sysv_shm::is_sysctl(path) {
+    if path == "/proc/sysvipc/shm" || is_writable_sysctl(path) {
         return Some(ProcEntry { is_dir: false, size: 0 });
     }
     // 维度五：`/proc/sys/kernel` 目录链。
@@ -212,7 +212,6 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
     if path == "/proc/sys/kernel/core_pattern" {
         return Some(ProcEntry { is_dir: false, size: 5 });
     }
-    if msg_limit(path).is_some() { return Some(ProcEntry { is_dir: false, size: 0 }); }
     if matches!(path, "/proc/sys/kernel/pid_max" | "/proc/sys/kernel/threads-max" | "/proc/sys/kernel/hostname" | "/proc/sys/kernel/domainname") {
         return Some(ProcEntry { is_dir: false, size: 6 });
     }
@@ -293,12 +292,15 @@ fn cpuinfo() -> String {
     output
 }
 
-fn msg_limit(path: &str) -> Option<usize> {
-    match path {
-        "/proc/sys/kernel/msgmax" => Some(crate::sysv_msg::MSGMAX),
-        "/proc/sys/kernel/msgmnb" => Some(crate::sysv_msg::MSGMNB),
-        "/proc/sys/kernel/msgmni" => Some(crate::sysv_msg::MSGMNI),
-        _ => None,
+pub fn is_writable_sysctl(path: &str) -> bool {
+    crate::sysv_shm::is_sysctl(path) || crate::sysv_msg::is_sysctl(path)
+}
+
+pub fn write_sysctl(path: &str, bytes: &[u8]) -> axerrno::AxResult {
+    if crate::sysv_msg::is_sysctl(path) {
+        crate::sysv_msg::write_sysctl(path, bytes)
+    } else {
+        crate::sysv_shm::write_sysctl(path, bytes)
     }
 }
 
@@ -436,7 +438,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
         return Some(crate::drivers::irqstat::proc_interrupts().into_bytes());
     }
     if path == "/proc/sysvipc/msg" { return Some(crate::sysv_msg::proc_queues()); }
-    if let Some(value) = msg_limit(path) { return Some(alloc::format!("{value}\n").into_bytes()); }
+    if let Some(value) = crate::sysv_msg::read_sysctl(path) { return Some(alloc::format!("{value}\n").into_bytes()); }
     if path == "/proc/sys/fs/pipe-user-pages-soft" {
         return Some(alloc::format!("{}\n", crate::process::pipe_soft_pages()).into_bytes());
     }
