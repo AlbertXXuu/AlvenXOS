@@ -74,6 +74,7 @@ pub const MAX_FD: usize = 1024;
 
 /// Shared byte buffer used by a pipe end.
 pub struct MemPipe {
+    pub ino: u64,
     pub buffer: Mutex<VecDeque<u8>>,
     pub readers: AtomicUsize,
     pub writers: AtomicUsize,
@@ -83,7 +84,9 @@ pub struct MemPipe {
 
 impl MemPipe {
     pub fn new() -> Self {
+        static NEXT_PIPE_INO: AtomicU64 = AtomicU64::new(1);
         Self {
+            ino: NEXT_PIPE_INO.fetch_add(1, Ordering::Relaxed),
             buffer: Mutex::new(VecDeque::new()),
             readers: AtomicUsize::new(1),
             writers: AtomicUsize::new(1),
@@ -380,6 +383,11 @@ pub struct ThreadGroup {
     pub group_exit_code: i32,
     /// Signal requested in the low byte of clone flags, or SIGCHLD for fork.
     pub parent_signal: usize,
+    /// CPU ticks of the group (including retired threads) and of waited-for descendants.
+    pub cpu_user: u64,
+    pub cpu_system: u64,
+    pub child_user: u64,
+    pub child_system: u64,
 }
 
 impl ThreadGroup {
@@ -402,6 +410,10 @@ impl ThreadGroup {
             exit_group: false,
             group_exit_code: 0,
             parent_signal,
+            cpu_user: 0,
+            cpu_system: 0,
+            child_user: 0,
+            child_system: 0,
         }
     }
 

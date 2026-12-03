@@ -1169,8 +1169,10 @@ pub fn account_cpu_time(user: bool, ticks: u64) {
         let mut p = pcb.lock();
         if user {
             p.model.utime_ticks += ticks;
+            p.thread_group.lock().cpu_user += ticks;
         } else {
             p.model.stime_ticks += ticks;
+            p.thread_group.lock().cpu_system += ticks;
         }
     }
 }
@@ -1219,20 +1221,11 @@ pub fn flush_kernel_ticks() {
     }
 }
 
-/// 维度三：`times(2)` / `getrusage(2)` 汇总整个线程组的 CPU 时间（tick）。
-///
-/// 返回 `(utime, stime, cutime, cstime)`：前两项是本组所有线程之和，
-/// 后两项是"已回收子进程"的累计值（本项目不保存子进程的死后统计，
-/// 所以用 0；这是明确的简化，而不是假值）。
+/// Return CPU ticks for a process and the children it has collected with wait.
 pub fn group_cpu_times(tgid: Pid) -> (u64, u64, u64, u64) {
-    let threads = process::process_manager().lock().threads_of(tgid);
-    let mut utime = 0;
-    let mut stime = 0;
-    for (_, pcb) in threads {
-        let g = pcb.lock();
-        utime += g.model.utime_ticks;
-        stime += g.model.stime_ticks;
-    }
-    (utime, stime, 0, 0)
+    let Some(pcb) = process::process_manager().lock().get(tgid) else { return (0, 0, 0, 0) };
+    let process = pcb.lock();
+    let group = process.thread_group.lock();
+    (group.cpu_user, group.cpu_system, group.child_user, group.child_system)
 }
 

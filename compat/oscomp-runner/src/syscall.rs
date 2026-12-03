@@ -1596,8 +1596,19 @@ fn sys_waitpid(pid: i32, status_ptr: usize, options: i32) -> AxResult<isize> {
             // 整个线程组 —— leader 加上它那些已经退出的线程。
             {
                 let mut pm = process::process_manager().lock();
+                // Another waiter in this process may already have collected it.
+                let Some(child) = pm.get(child_pid) else { continue };
+                let (user, system) = {
+                    let child = child.lock();
+                    let group = child.thread_group.lock();
+                    (group.cpu_user + group.child_user, group.cpu_system + group.child_system)
+                };
                 pm.reap(child_pid);
                 pm.reap_thread_zombies(child_pid, None);
+                let parent = parent.lock();
+                let mut group = parent.thread_group.lock();
+                group.child_user += user;
+                group.child_system += system;
             }
 
             // 阶段 0：观测回收结果
@@ -3448,6 +3459,11 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
 
     let meta = file_system.metadata(&path).ok_or(AxError::NotFound)?;
     if existed && flags & process::O_PATH == 0 {
+        const O_NOATIME: u32 = 0o1000000;
+        let uid = pcb_guard.model.cred.fsuid;
+        if flags & O_NOATIME != 0 && uid != 0 && uid != meta.uid {
+            return Err(linux_err(LinuxError::EPERM));
+        }
         let access = match flags & 3 { 0 => 4, 1 => 2, _ => 6 };
         if !meta.allows(&pcb_guard.model.cred, access) { return Err(AxError::PermissionDenied); }
     }
@@ -3877,8 +3893,8 @@ fn stat_for_fd(
             blocks: 0,
             rdev: 0,
         }),
-        FdKind::PipeRead(_) | FdKind::PipeWrite(_) => Ok(StatInfo {
-            ino: 0x200 + fd as u64,
+        FdKind::PipeRead(pipe) | FdKind::PipeWrite(pipe) => Ok(StatInfo {
+            ino: pipe.ino,
             mode: S_IFIFO | 0o600,
             nlink: 1,
             uid: 0,
@@ -5022,8 +5038,8 @@ fn sys_getrusage(who: usize, buf_ptr: usize) -> AxResult<isize> {
         let (u, s, _, _) = crate::task::group_cpu_times(current_tgid());
         (u, s)
     } else if who == (-1isize) as usize {
-        // 已回收子进程的统计没有保存，明确给 0（而不是拿别的值冒充）。
-        (0, 0)
+        let (_, _, u, s) = crate::task::group_cpu_times(current_tgid());
+        (u, s)
     } else {
         return Err(AxError::InvalidInput);
     };
