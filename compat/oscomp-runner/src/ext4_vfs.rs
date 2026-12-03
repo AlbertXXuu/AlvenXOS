@@ -96,6 +96,7 @@ pub struct Ext4DirNode {
 /// File node in the ext4 filesystem.
 pub struct Ext4FileNode {
     path: String,
+    perm: VfsNodePerm,
     size: u64,
     volume: Arc<Mutex<Ext4Volume>>,
     /// Cached file content to avoid repeated slow ext4 reads.
@@ -136,8 +137,13 @@ impl VfsNodeOps for Ext4DirNode {
     axfs_vfs::impl_vfs_dir_default! {}
 
     fn get_attr(&self) -> VfsResult<VfsNodeAttr> {
-        let perm = VfsNodePerm::from_bits_truncate(0o755);
-        Ok(VfsNodeAttr::new(perm, VfsNodeType::Dir, BLOCK_SIZE, 1))
+        let disk = self.volume.lock().fs.metadata(&self.path);
+        let mode = match disk {
+            Ok(attr) => attr.mode(),
+            Err(_) if virtual_dirs().lock().contains(&self.path) => 0o755,
+            Err(err) => return Err(as_vfs_err(err)),
+        };
+        Ok(VfsNodeAttr::new(VfsNodePerm::from_bits_retain(mode), VfsNodeType::Dir, BLOCK_SIZE, 1))
     }
 
     fn parent(&self) -> Option<VfsNodeRef> {
@@ -189,6 +195,7 @@ impl VfsNodeOps for Ext4DirNode {
                     Arc::new(Ext4FileNode {
                         path: child_path,
                         size: meta.len(),
+                        perm: VfsNodePerm::from_bits_retain(meta.mode()),
                         volume: self.volume.clone(),
                         cache: Mutex::new(None),
                     })
@@ -273,9 +280,8 @@ impl VfsNodeOps for Ext4FileNode {
     axfs_vfs::impl_vfs_non_dir_default! {}
 
     fn get_attr(&self) -> VfsResult<VfsNodeAttr> {
-        let perm = VfsNodePerm::from_bits_truncate(0o755);
         let blocks = if self.size > 0 { self.size.div_ceil(BLOCK_SIZE) } else { 0 };
-        Ok(VfsNodeAttr::new(perm, VfsNodeType::File, self.size, blocks))
+        Ok(VfsNodeAttr::new(self.perm, VfsNodeType::File, self.size, blocks))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {

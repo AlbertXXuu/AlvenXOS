@@ -615,7 +615,7 @@ impl FileSystem {
                 };
                 let perm = overrides
                     .0
-                    .unwrap_or(if is_dir { 0o755 } else { 0o644 });
+                    .unwrap_or(u32::from(m.permissions().bits()));
                 Some(Meta {
                     size,
                     is_dir,
