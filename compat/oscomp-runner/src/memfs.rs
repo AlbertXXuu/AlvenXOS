@@ -80,6 +80,50 @@ impl Meta {
     }
 }
 
+/// Apply one chmod/chown request while the destination inode is locked.
+#[derive(Clone, Copy)]
+pub enum AttrChange {
+    Mode(u32),
+    Ownership { uid: u32, gid: u32 },
+}
+
+impl AttrChange {
+    fn apply(self, meta: &mut Meta, cred: &crate::cred::Cred) -> AxResult {
+        match self {
+            Self::Mode(mode) => {
+                if cred.fsuid != 0 && cred.fsuid != meta.uid {
+                    return Err(LinuxError::EPERM.into());
+                }
+                let mut permissions = mode & 0o7777;
+                if cred.fsuid != 0 && !cred.in_group(meta.gid) {
+                    permissions &= !0o2000;
+                }
+                meta.mode = (meta.mode & !0o7777) | permissions;
+            }
+            Self::Ownership { uid, gid } => {
+                // uid_t and gid_t are 32-bit even on 64-bit syscall ABIs.
+                if cred.fsuid != 0 {
+                    let owner = cred.fsuid == meta.uid;
+                    if uid != u32::MAX && (!owner || uid != meta.uid) {
+                        return Err(LinuxError::EPERM.into());
+                    }
+                    if gid != u32::MAX && (!owner || (gid != meta.gid && !cred.in_group(gid))) {
+                        return Err(LinuxError::EPERM.into());
+                    }
+                }
+                if uid != u32::MAX { meta.uid = uid; }
+                if gid != u32::MAX { meta.gid = gid; }
+                if !meta.is_dir {
+                    meta.mode &= !0o4000;
+                    if meta.mode & 0o0010 != 0 { meta.mode &= !0o2000; }
+                }
+            }
+        }
+        meta.times.change = timestamp();
+        Ok(())
+    }
+}
+
 /// Special files retain their inode identity while unlinked descriptors remain
 /// open. An idle named FIFO retains only a weak reference to its old stream.
 pub struct SpecialNode {
@@ -111,31 +155,8 @@ impl SpecialNode {
         update.apply(&mut self.attrs.lock(), InodeFlags::default(), cred)
     }
 
-    pub fn chmod(&self, cred: crate::cred::Cred, mode: u32) -> AxResult {
-        let mut attrs = self.attrs.lock();
-        if cred.fsuid != 0 && cred.fsuid != attrs.uid {
-            return Err(LinuxError::EPERM.into());
-        }
-        let mut permissions = mode & 0o7777;
-        if cred.fsuid != 0 && !cred.in_group(attrs.gid) {
-            permissions &= !0o2000;
-        }
-        attrs.mode = (attrs.mode & !0o7777) | permissions;
-        Ok(())
-    }
-
-    pub fn chown(&self, cred: crate::cred::Cred, uid: u32, gid: u32) -> AxResult {
-        let mut attrs = self.attrs.lock();
-        let uid = if uid == u32::MAX { attrs.uid } else { uid };
-        let gid = if gid == u32::MAX { attrs.gid } else { gid };
-        if cred.fsuid != 0 && (cred.fsuid != attrs.uid || uid != attrs.uid
-            || (gid != attrs.gid && !cred.in_group(gid))) {
-            return Err(LinuxError::EPERM.into());
-        }
-        if (uid, gid) != (attrs.uid, attrs.gid) { attrs.mode &= !0o6000; }
-        attrs.uid = uid;
-        attrs.gid = gid;
-        Ok(())
+    pub fn change_attr(&self, change: AttrChange, cred: &crate::cred::Cred) -> AxResult {
+        change.apply(&mut self.attrs.lock(), cred)
     }
 
     pub fn pipe(&self, uid: u32, privileged: bool) -> Arc<crate::process::MemPipe> {
@@ -160,10 +181,21 @@ pub enum CreateKind { Regular, Directory, Special { file_type: u32, device: u32 
 pub struct InodeFlags(pub u32);
 
 /// Open directory descriptors keep this instance across rename and unlink.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Debug)]
 pub struct DirectoryFlags {
     pub flags: InodeFlags,
-    pub owner: u32,
+    pub meta: Meta,
+}
+
+impl DirectoryFlags {
+    pub fn set_times(&mut self, update: &TimeUpdate, cred: &crate::cred::Cred) -> AxResult {
+        update.apply(&mut self.meta, self.flags, cred)
+    }
+
+    pub fn change_attr(&mut self, change: AttrChange, cred: &crate::cred::Cred) -> AxResult {
+        self.flags.check_write(false)?;
+        change.apply(&mut self.meta, cred)
+    }
 }
 
 impl InodeFlags {
@@ -331,20 +363,12 @@ impl FileHandle {
         Ok(())
     }
 
-    pub fn set_mode(&self, mode: u32) -> AxResult {
-        let mut inode = self.0.lock();
-        inode.flags.check_write(false)?;
-        inode.meta.mode = 0o100000 | (mode & 0o7777);
-        Ok(())
-    }
-
-    pub fn set_owner(&self, uid: u32, gid: u32) -> AxResult {
+    pub fn change_attr(&self, change: AttrChange, cred: &crate::cred::Cred) -> AxResult {
         let mut file = self.0.lock();
         file.flags.check_write(false)?;
-        file.meta.uid = uid;
-        file.meta.gid = gid;
-        Ok(())
+        change.apply(&mut file.meta, cred)
     }
+
 }
 
 static NEXT_RAM_INO: AtomicU64 = AtomicU64::new(1 << 63);
@@ -977,12 +1001,28 @@ impl FileSystem {
             ino: hash_path(path), blocks: 0, uid, gid, nlink: 1 })
     }
 
-    fn base_metadata(&self, path: &str) -> Option<(bool, u64, u32)> {
-        if self.0.is_some() {
-            return None;
-        }
-        let meta = axstd::fs::metadata(path).ok()?;
-        Some((meta.is_dir(), meta.len(), u32::from(meta.permissions().bits())))
+    fn base_metadata(&self, path: &str) -> Option<Meta> {
+        if self.0.is_some() { return None; }
+        let (is_dir, size, mode, uid, gid) = if let Some(disk) = crate::myfs::root_metadata(path) {
+            (disk.is_dir(), disk.len(), u32::from(disk.mode()), disk.uid(), disk.gid())
+        } else {
+            // The VFS also provides synthetic mount-point directories.
+            let node = axstd::fs::metadata(path).ok()?;
+            (node.is_dir(), node.len(), u32::from(node.permissions().bits()), 0, 0)
+        };
+        Some(Meta {
+            times: FileTimes::default(), size: if is_dir { 512 } else { size }, is_dir,
+            mode: (if is_dir { 0o040000 } else { 0o100000 }) | (mode & 0o7777),
+            ino: hash_path(path), blocks: size.div_ceil(512), uid, gid,
+            nlink: if is_dir { 2 } else { 1 },
+        })
+    }
+
+    fn overlay_meta(&self, mut meta: Meta, overlay: &MemFs, path: &str) -> Meta {
+        if let Some(perm) = overlay.modes.get(path) { meta.mode = (meta.mode & !0o7777) | perm; }
+        if let Some((uid, gid)) = overlay.owners.get(path) { meta.uid = *uid; meta.gid = *gid; }
+        if let Some(times) = overlay.path_times.get(path) { meta.times = *times; }
+        meta
     }
 
     fn path_meta(&self, overlay: &MemFs, path: &str, is_dir: bool, size: u64) -> Meta {
@@ -1023,9 +1063,8 @@ impl FileSystem {
             }
         }
 
-        let (false, size, perm) = self.base_metadata(&path)? else {
-            return None;
-        };
+        let base = self.base_metadata(&path)?;
+        if base.is_dir { return None; }
         let mut overlay = self.overlay().lock();
         if let Some(file) = overlay.files.get(&path) {
             return Some(file.clone());
@@ -1036,8 +1075,7 @@ impl FileSystem {
         {
             return None;
         }
-        let mut meta = self.path_meta(&overlay, &path, false, size);
-        if !overlay.modes.contains_key(&path) { meta.mode = 0o100000 | perm; }
+        let meta = self.overlay_meta(base, &overlay, &path);
         let file = FileHandle::new(meta, FileData::Ext4(path.clone()));
         overlay.files.insert(path, file.clone());
         Some(file)
@@ -1047,10 +1085,14 @@ impl FileSystem {
     /// namespace entries store them with the other overlay attributes.
     pub fn set_times(&self, path: &str, update: &TimeUpdate, cred: &crate::cred::Cred) -> AxResult {
         self.require_overlay_mutation()?;
+        let _attributes = self.attribute_lock().lock();
         let symlink = self.symlink_metadata(path);
         if symlink.is_none() {
             if let Some(file) = self.open_file(path) { return file.set_times(update, cred); }
             if let Some(node) = self.special_node(path) { return node.set_times(update, cred); }
+            if let Some(dir) = self.pin_directory(path) {
+                return dir.lock().set_times(update, cred);
+            }
         }
         let mut meta = symlink.or_else(|| self.metadata(path)).ok_or(AxError::NotFound)?;
         let mut fs = self.overlay().lock();
@@ -1090,6 +1132,9 @@ impl FileSystem {
             if let Some(file) = overlay.files.get(&target) {
                 return Some(file.metadata());
             }
+            if let Some(dir) = overlay.dir_flags.get(&target) {
+                return Some(dir.lock().meta.clone());
+            }
             if overlay.dirs.contains(&target) {
                 return Some(self.path_meta(overlay, &target, true, 512));
             }
@@ -1104,21 +1149,12 @@ impl FileSystem {
                 return Some(meta);
             }
         }
-        let (is_dir, size, perm) = self.base_metadata(&target)?;
+        let base = self.base_metadata(&target)?;
         let overlay = self.overlay().lock();
         if overlay.removed.contains(&target) {
             return None;
         }
-        lookup(&overlay).or_else(|| {
-            let mut meta = self.path_meta(
-                &overlay,
-                &target,
-                is_dir,
-                if is_dir { 512 } else { size },
-            );
-            if !overlay.modes.contains_key(&target) { meta.mode = (meta.mode & !0o7777) | perm; }
-            Some(meta)
-        })
+        lookup(&overlay).or_else(|| Some(self.overlay_meta(base, &overlay, &target)))
     }
 
     // Namespace changes check several inodes. Serialize them with SETFLAGS
@@ -1128,12 +1164,20 @@ impl FileSystem {
     }
 
     pub fn directory_flags(&self, path: &str) -> Option<Arc<Mutex<DirectoryFlags>>> {
+        let _attributes = self.attribute_lock().lock();
+        self.pin_directory(path)
+    }
+
+    fn pin_directory(&self, path: &str) -> Option<Arc<Mutex<DirectoryFlags>>> {
         if self.is_vfat() { return None; }
-        let mut fs = self.overlay().lock();
-        let owner = fs.owners.get(path).map_or(0, |(uid, _)| *uid);
-        Some(fs.dir_flags.entry(path.into()).or_insert_with(||
-            Arc::new(Mutex::new(DirectoryFlags { flags: InodeFlags::default(), owner }))
-        ).clone())
+        if let Some(dir) = self.overlay().lock().dir_flags.get(path).cloned() {
+            return Some(dir);
+        }
+        let meta = self.metadata(path)?;
+        if !meta.is_dir { return None; }
+        let dir = Arc::new(Mutex::new(DirectoryFlags { flags: InodeFlags::default(), meta }));
+        self.overlay().lock().dir_flags.insert(path.into(), dir.clone());
+        Some(dir)
     }
 
     pub fn inode_flags(&self, path: &str) -> InodeFlags { self.overlay().lock().flags(path) }
@@ -1146,23 +1190,25 @@ impl FileSystem {
         self.inode_flags(parent_of(child)).check_write(adding)
     }
 
-    pub fn set_mode(&self, path: &str, mode: u32) -> AxResult {
-        if let Some(file) = self.open_file(path) { return file.set_mode(mode); }
+    pub fn change_attr(&self, path: &str, change: AttrChange, cred: &crate::cred::Cred) -> AxResult {
+        self.require_overlay_mutation()?;
         let _attributes = self.attribute_lock().lock();
-        let mut fs = self.overlay().lock();
-        fs.flags(path).check_write(false)?;
-        fs.modes.insert(path.into(), mode & 0o7777);
-        Ok(())
+        if let Some(mut link) = self.symlink_metadata(path) {
+            if matches!(change, AttrChange::Mode(_)) { return Err(AxError::OperationNotSupported); }
+            change.apply(&mut link, cred)?;
+            let mut fs = self.overlay().lock();
+            fs.owners.insert(path.into(), (link.uid, link.gid));
+            fs.path_times.insert(path.into(), link.times);
+            return Ok(());
+        }
+        if let Some(node) = self.special_node(path) { return node.change_attr(change, cred); }
+        if let Some(file) = self.open_file(path) { return file.change_attr(change, cred); }
+        let dir = self.pin_directory(path).ok_or(AxError::NotFound)?;
+        dir.lock().change_attr(change, cred)
     }
 
-    pub fn set_owner(&self, path: &str, uid: u32, gid: u32) -> AxResult {
-        if let Some(file) = self.open_file(path) { return file.set_owner(uid, gid); }
-        let _attributes = self.attribute_lock().lock();
-        let mut fs = self.overlay().lock();
-        fs.flags(path).check_write(false)?;
-        if let Some(dir) = fs.dir_flags.get(path) { dir.lock().owner = uid; }
-        fs.owners.insert(path.into(), (uid, gid));
-        Ok(())
+    pub fn set_mode(&self, path: &str, mode: u32) -> AxResult {
+        self.change_attr(path, AttrChange::Mode(mode), &crate::cred::Cred::root())
     }
 
     pub fn check_special_parent(&self, path: &str, cred: &crate::cred::Cred, remove: bool) -> AxResult {
@@ -1253,9 +1299,12 @@ impl FileSystem {
         if directory {
             fs.dirs.insert(path.into());
             let flags = inherited.inherited();
-            if flags.0 != 0 { fs.dir_flags.insert(path.into(), Arc::new(Mutex::new(DirectoryFlags { flags, owner: cred.fsuid }))); }
             fs.modes.insert(path.into(), mode & 0o7777);
             fs.owners.insert(path.into(), (cred.fsuid, gid));
+            if flags.0 != 0 {
+                let meta = self.path_meta(&fs, path, true, 512);
+                fs.dir_flags.insert(path.into(), Arc::new(Mutex::new(DirectoryFlags { flags, meta })));
+            }
         } else {
             fs.install_regular(path, Vec::new(), mode, cred.fsuid, gid);
         }
@@ -1428,7 +1477,7 @@ impl FileSystem {
     }
 
     pub fn remove_file(&self, path: &str) -> bool {
-        let has_base = self.base_metadata(path).is_some_and(|(is_dir, _, _)| !is_dir);
+        let has_base = self.base_metadata(path).is_some_and(|meta| !meta.is_dir);
         let mut overlay = self.overlay().lock();
         if overlay.dirs.contains(path) {
             return false;
@@ -1465,7 +1514,7 @@ impl FileSystem {
         {
             return false;
         }
-        g.dir_flags.remove(path);
+        if let Some(dir) = g.dir_flags.remove(path) { dir.lock().meta.nlink = 0; }
         g.dirs.remove(path);
         g.path_times.remove(path);
         true
@@ -1530,7 +1579,7 @@ impl FileSystem {
         g.modes.remove(new);
         g.owners.remove(new);
         g.removed.remove(new);
-        g.dir_flags.remove(new);
+        if let Some(dir) = g.dir_flags.remove(new) { dir.lock().meta.nlink = 0; }
         move_dir_entries(&mut g.dir_flags, old, new);
         move_dir_names(&mut g.dirs, old, new);
         move_dir_names(&mut g.removed, old, new);
@@ -1565,7 +1614,7 @@ impl FileSystem {
             return false;
         }
         let old_is_ext4 = self.base_metadata(old).is_some();
-        let new_is_base_dir = self.base_metadata(new).is_some_and(|(is_dir, _, _)| is_dir);
+        let new_is_base_dir = self.base_metadata(new).is_some_and(|meta| meta.is_dir);
         let source = if self.read_link(old).is_some() {
             None
         } else {

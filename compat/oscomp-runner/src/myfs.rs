@@ -98,18 +98,23 @@ impl ext4_view::Ext4Read for DiskReader {
     }
 }
 
-static EXT4_ROOT_DEVICE: Mutex<Option<&'static str>> = Mutex::new(None);
+static EXT4_ROOT: Mutex<Option<(&'static str, Arc<Ext4FileSystem>)>> = Mutex::new(None);
+
+pub fn root_metadata(path: &str) -> Option<ext4_view::Metadata> {
+    let root = EXT4_ROOT.lock().as_ref()?.1.clone();
+    root.metadata(path)
+}
 
 pub fn root_mount() -> (&'static str, &'static str, &'static str) {
-    match *EXT4_ROOT_DEVICE.lock() {
-        Some(source) => (source, "ext4", "ro"),
+    match EXT4_ROOT.lock().as_ref() {
+        Some(&(source, _)) => (source, "ext4", "ro"),
         None => ("none", "ramfs", "rw"),
     }
 }
 
 /// Read allocation counters from the mounted, read-only EXT4 superblock.
 pub fn ext4_stats() -> axerrno::AxResult<Option<crate::memfs::FsStats>> {
-    let Some(source) = *EXT4_ROOT_DEVICE.lock() else { return Ok(None) };
+    let Some(source) = EXT4_ROOT.lock().as_ref().map(|(source, _)| *source) else { return Ok(None) };
     let device = blockdev::lookup(source).and_then(|node| node.device()).ok_or(axerrno::AxError::Io)?;
     let mut sb = [0u8; 1024];
     if device.read_at(1024, &mut sb)? != sb.len() {
@@ -161,9 +166,10 @@ impl MyFileSystemIf for CompatFs {
 
         match root {
             Ok((source, fs)) => {
-                *EXT4_ROOT_DEVICE.lock() = Some(source);
+                let fs = Arc::new(fs);
+                *EXT4_ROOT.lock() = Some((source, fs.clone()));
                 println!("[myfs] ext4 mounted successfully");
-                Arc::new(fs)
+                fs
             }
             Err(e) => {
                 println!(

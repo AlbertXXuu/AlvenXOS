@@ -3897,7 +3897,7 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
             if let Some(file) = &entry.file { file.set_flags(flags, cred)?; }
             else if let Some(dir) = &entry.directory_flags {
                 let mut dir = dir.lock();
-                let owner = dir.owner;
+                let owner = dir.meta.uid;
                 dir.flags.set(flags, owner, cred)?;
             }
         }
@@ -4101,6 +4101,7 @@ fn stat_for_fd(
 ) -> AxResult<StatInfo> {
     if let Some(node) = &entry.special { return Ok(stat_special(node)); }
     if let Some(file) = &entry.file { return Ok(stat_from_meta(file.metadata())); }
+    if let Some(dir) = &entry.directory_flags { return Ok(stat_from_meta(dir.lock().meta.clone())); }
     match &entry.kind {
         FdKind::SpecialPath | FdKind::File | FdKind::Dir => stat_for_path(guard, &entry.path, &entry.file_system),
         FdKind::Stdout | FdKind::StdErr => Ok(StatInfo {
@@ -4363,6 +4364,10 @@ fn sys_utimensat(dirfd: usize, path_ptr: usize, times_ptr: usize, flags: usize) 
         if entry.flags & process::O_PATH != 0 && path_ptr == 0 { return Err(AxError::BadFileDescriptor); }
         if let Some(file) = entry.file {
             file.set_times(&update, &cred)?;
+            return Ok(0);
+        }
+        if let Some(dir) = entry.directory_flags {
+            dir.lock().set_times(&update, &cred)?;
             return Ok(0);
         }
         if let Some(node) = entry.special {
@@ -4877,82 +4882,55 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, bufsiz: usize) 
     Ok(n as isize)
 }
 
-/// sys_fchmodat: Change file permissions (relative to directory).
-fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, _flags: usize) -> AxResult<isize> {
-    let pcb = current_pcb();
-    let path = {
-        let guard = pcb.lock();
-        read_user_string(&guard, path_ptr, 4096)?
-    };
-    let path = resolve_at(dirfd, &path)?;
-    if let Some(node) = path.file_system.special_node(&path) {
-        node.chmod(current_pcb().lock().model.cred.clone(), mode as u32)?;
-        return Ok(0);
-    }
-    if !path.file_system.exists(&path) {
-        return Err(AxError::NotFound);
-    }
-    path.file_system.require_overlay_mutation()?;
-    path.file_system.check_attr_change(&path)?;
-    path.file_system.set_mode(&path, mode as u32)?;
-    Ok(0)
-}
-
-/// sys_fchmod: Change file permissions by fd.
-fn sys_fchmod(fd: usize, mode: usize) -> AxResult<isize> {
+fn change_fd_attr(fd: usize, change: memfs::AttrChange, allow_path: bool) -> AxResult<isize> {
     let entry = fd_entry_of(fd)?;
-    if let Some(node) = entry.special {
-        if matches!(entry.kind, FdKind::SpecialPath) { return Err(AxError::BadFileDescriptor); }
-        node.chmod(current_pcb().lock().model.cred.clone(), mode as u32)?;
-        return Ok(0);
-    }
-    if !matches!(entry.kind, FdKind::File | FdKind::Dir) {
+    if !allow_path && entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
+    entry.file_system.require_overlay_mutation()?;
+    let cred = current_pcb().lock().model.cred.clone();
+    if let Some(node) = &entry.special { node.change_attr(change, &cred)?; }
+    else if let Some(file) = &entry.file { file.change_attr(change, &cred)?; }
+    else if let Some(dir) = &entry.directory_flags { dir.lock().change_attr(change, &cred)?; }
+    else if matches!(entry.kind, FdKind::File | FdKind::Dir | FdKind::SpecialPath) {
+        entry.file_system.change_attr(&entry.path, change, &cred)?;
+    } else {
         return Err(AxError::InvalidInput);
     }
-    entry.file_system.require_overlay_mutation()?;
-    entry.check_attr_change()?;
-    if let Some(file) = &entry.file { file.set_mode(mode as u32)?; }
-    else { entry.file_system.set_mode(&entry.path, mode as u32)?; }
     Ok(0)
 }
 
-/// sys_fchownat: Change file ownership (relative to directory).
-fn sys_fchownat(dirfd: usize, path_ptr: usize, owner: usize, group: usize, _flags: usize) -> AxResult<isize> {
+fn change_path_attr(dirfd: usize, path_ptr: usize, flags: usize, change: memfs::AttrChange) -> AxResult<isize> {
+    const AT_EMPTY_PATH: usize = 0x1000;
+    const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 { return Err(AxError::InvalidInput); }
     let pcb = current_pcb();
-    let path = {
+    let (name, cred) = {
         let guard = pcb.lock();
-        read_user_string(&guard, path_ptr, 4096)?
+        (read_user_string(&guard, path_ptr, 4096)?, guard.model.cred.clone())
     };
-    let path = resolve_at(dirfd, &path)?;
-    if let Some(node) = path.file_system.special_node(&path) {
-        node.chown(current_pcb().lock().model.cred.clone(), owner as u32, group as u32)?;
-        return Ok(0);
-    }
-    let meta = path.file_system.metadata(&path).ok_or(AxError::NotFound)?;
-    let uid = if owner == usize::MAX { meta.uid } else { owner as u32 };
-    let gid = if group == usize::MAX { meta.gid } else { group as u32 };
-    path.file_system.require_overlay_mutation()?;
-    path.file_system.check_attr_change(&path)?;
-    path.file_system.set_owner(&path, uid, gid)?;
+    let name = if name.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 { return Err(AxError::NotFound); }
+        if dirfd as isize != AT_FDCWD { return change_fd_attr(dirfd, change, true); }
+        "."
+    } else { &name };
+    let path = resolve_at_with(dirfd, name, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+    path.file_system.change_attr(&path, change, &cred)?;
     Ok(0)
 }
 
-/// sys_fchown: Change file ownership by fd.
+fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, _flags: usize) -> AxResult<isize> {
+    change_path_attr(dirfd, path_ptr, 0, memfs::AttrChange::Mode(mode as u32))
+}
+
+fn sys_fchmod(fd: usize, mode: usize) -> AxResult<isize> {
+    change_fd_attr(fd, memfs::AttrChange::Mode(mode as u32), false)
+}
+
+fn sys_fchownat(dirfd: usize, path_ptr: usize, owner: usize, group: usize, flags: usize) -> AxResult<isize> {
+    change_path_attr(dirfd, path_ptr, flags, memfs::AttrChange::Ownership { uid: owner as u32, gid: group as u32 })
+}
+
 fn sys_fchown(fd: usize, owner: usize, group: usize) -> AxResult<isize> {
-    let entry = fd_entry_of(fd)?;
-    if let Some(node) = entry.special {
-        if matches!(entry.kind, FdKind::SpecialPath) { return Err(AxError::BadFileDescriptor); }
-        node.chown(current_pcb().lock().model.cred.clone(), owner as u32, group as u32)?;
-        return Ok(0);
-    }
-    let meta = entry.file_metadata().ok_or(AxError::NotFound)?;
-    let uid = if owner == usize::MAX { meta.uid } else { owner as u32 };
-    let gid = if group == usize::MAX { meta.gid } else { group as u32 };
-    entry.file_system.require_overlay_mutation()?;
-    entry.check_attr_change()?;
-    if let Some(file) = &entry.file { file.set_owner(uid, gid)?; }
-    else { entry.file_system.set_owner(&entry.path, uid, gid)?; }
-    Ok(0)
+    change_fd_attr(fd, memfs::AttrChange::Ownership { uid: owner as u32, gid: group as u32 }, false)
 }
 
 /// sys_truncate: Truncate a file to a specified length.

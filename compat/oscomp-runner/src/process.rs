@@ -371,6 +371,7 @@ impl FdEntry {
     }
 
     pub fn file_metadata(&self) -> Option<crate::memfs::Meta> {
+        if let Some(dir) = &self.directory_flags { return Some(dir.lock().meta.clone()); }
         match &self.file {
             Some(file) => Some(file.metadata()),
             None => self.file_system.metadata(&self.path),

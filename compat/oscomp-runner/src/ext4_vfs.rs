@@ -71,6 +71,10 @@ pub struct Ext4FileSystem {
 }
 
 impl Ext4FileSystem {
+    pub fn metadata(&self, path: &str) -> Option<ext4_view::Metadata> {
+        self.root_dir.volume.lock().fs.metadata(path).ok()
+    }
+
     pub fn new(reader: impl Ext4Read + Send + 'static) -> Result<Self, Ext4Error> {
         let volume = Arc::new(Mutex::new(Ext4Volume { fs: Ext4::load(Box::new(reader))?, recent: VecDeque::new() }));
         let root_dir = Arc::new(Ext4DirNode {
