@@ -175,6 +175,11 @@ impl SharedPages {
         }) }
     }
 
+    /// Number of physical pages currently held by this backing.
+    pub fn resident_pages(&self) -> usize {
+        self.data.lock().frames.len()
+    }
+
     /// Counts allocated file blocks in 512-byte units for stat(2).
     pub fn file_blocks(&self) -> u64 {
         let data = self.data.lock();

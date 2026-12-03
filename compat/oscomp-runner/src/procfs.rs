@@ -199,6 +199,10 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
             size: 0,
         });
     }
+    if path == "/proc/sysvipc" { return Some(ProcEntry { is_dir: true, size: 0 }); }
+    if path == "/proc/sysvipc/shm" || crate::sysv_shm::is_sysctl(path) {
+        return Some(ProcEntry { is_dir: false, size: 0 });
+    }
     // 维度五：`/proc/sys/kernel` 目录链。
     if matches!(path, "/proc/sys" | "/proc/sys/kernel" | "/proc/sys/fs") {
         return Some(ProcEntry { is_dir: true, size: 512 });
@@ -304,6 +308,8 @@ pub fn entries(
         names.push((String::from("meminfo"), false));
         names.push((String::from("mounts"), false));
         // 阶段 8：设备表（`/proc/devices`）与中断表（`/proc/interrupts`）。
+        names.push((String::from("sysvipc"), true));
+        names.push((String::from("sys"), true));
         names.push((String::from("devices"), false));
         names.push((String::from("interrupts"), false));
         return Some(names);
@@ -322,6 +328,7 @@ pub fn entries(
         }
         return None;
     }
+    if path == "/proc/sysvipc" { return Some(alloc::vec![(String::from("shm"), false)]); }
     if path == "/proc/sys" {
         return Some(alloc::vec![(String::from("kernel"), true), (String::from("fs"), true)]);
     }
@@ -334,6 +341,9 @@ pub fn entries(
             (String::from("core_pattern"), false),
             (String::from("pid_max"), false),
             (String::from("threads-max"), false),
+            (String::from("shmmax"), false),
+            (String::from("shmall"), false),
+            (String::from("shmmni"), false),
             (String::from("hostname"), false),
             (String::from("domainname"), false),
         ]);
@@ -388,6 +398,7 @@ pub fn read_content(path: &str) -> axerrno::AxResult<Option<Vec<u8>>> {
 
 /// Contents of a synthetic `/proc` file.
 fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_addresses: bool) -> Option<Vec<u8>> {
+    if let Some(bytes) = crate::sysv_shm::proc_content(path) { return Some(bytes); }
     // System-wide file, not tied to a process (see `lookup()`).
     if path == "/proc/meminfo" {
         return Some(meminfo());

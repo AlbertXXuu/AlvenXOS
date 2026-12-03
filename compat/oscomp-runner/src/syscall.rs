@@ -3475,6 +3475,13 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             if entry.flags & O_WRONLY as u32 == 0 && entry.flags & O_RDWR as u32 == 0 {
                 return Err(AxError::BadFileDescriptor);
             }
+            if crate::sysv_shm::is_sysctl(&entry.path) {
+                let mut offset = entry.offset.lock();
+                if *offset != 0 { return Err(AxError::InvalidInput); }
+                crate::sysv_shm::write_sysctl(&entry.path, &buf)?;
+                *offset += buf.len() as u64;
+                return Ok(buf.len() as isize);
+            }
             entry.file_system.require_writable()?;
             drop(pcb_guard);
             let mut offset = entry.offset.lock();
@@ -3790,8 +3797,9 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     // 所以调用它之前绝不能先锁住 fd 表 —— 那会触发 `axstd::sync::Mutex` 的
     // "同一任务重复加锁" 断言。fd 表的锁在每个分支里单独取、单独释放。
     if let Some(proc_entry) = crate::procfs::lookup(&pcb_guard, &path) {
-        if flags & (O_WRONLY | O_RDWR) != 0 {
-            return Err(AxError::PermissionDenied); // read-only pseudo files
+        if flags & (O_WRONLY | O_RDWR) != 0
+            && !(crate::sysv_shm::is_sysctl(&path) && pcb_guard.model.cred.is_root()) {
+            return Err(AxError::PermissionDenied);
         }
         if proc_entry.is_dir {
             let fd = {
@@ -4352,6 +4360,8 @@ fn stat_for_path(
             ino: file_system.ino(path),
             mode: if entry.is_dir {
                 S_IFDIR | 0o555
+            } else if crate::sysv_shm::is_sysctl(path) {
+                S_IFREG | 0o644
             } else {
                 S_IFREG | 0o444
             },

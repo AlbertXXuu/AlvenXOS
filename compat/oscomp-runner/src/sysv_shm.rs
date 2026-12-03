@@ -1,7 +1,9 @@
 //! System V shared memory for the Linux user ABI.
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::sync::Arc;
+use core::fmt::Write;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -15,7 +17,7 @@ use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use crate::cred::Cred;
 use crate::process::layout;
 use crate::task::current_pcb;
-use crate::{syscall, uaccess};
+use crate::syscall;
 
 const IPC_PRIVATE: i32 = 0;
 const IPC_CREAT: usize = 0o1000;
@@ -31,11 +33,24 @@ const SHM_REMAP: usize = 0o40000;
 const SHM_EXEC: usize = 0o100000;
 const SHM_NORESERVE: usize = 0o10000;
 const SHM_DEST: u32 = 0o1000;
-const MAX_SEGMENTS: usize = 4096;
+const SLOT_MASK: i32 = 0x7fff;
+const IPC_INFO: usize = 3;
+const SHM_LOCK: usize = 11;
+const SHM_UNLOCK: usize = 12;
+const SHM_STAT: usize = 13;
+const SHM_INFO: usize = 14;
+const SHM_STAT_ANY: usize = 15;
+const SHM_LOCKED: u32 = 0o2000;
+const SHM_HUGETLB: usize = 0o4000;
 const SHMID_DS_SIZE: usize = 112;
 
 static SEGMENTS: Mutex<SegmentTable> = Mutex::new(SegmentTable {
     next_id: 1,
+    by_slot: BTreeMap::new(),
+    reserved_pages: 0,
+    max_ids: 4096,
+    max_bytes: None,
+    max_pages: usize::MAX / PAGE_SIZE_4K,
     records: BTreeMap::new(),
 });
 
@@ -54,6 +69,7 @@ struct Segment {
     ctime: u64,
     nattch: usize,
     removed: bool,
+    locked_by: Option<u32>,
     frames: Arc<SharedPages>,
 }
 
@@ -74,6 +90,7 @@ impl Segment {
             ctime: now(),
             nattch: 0,
             removed: false,
+            locked_by: None,
             frames: Arc::new(SharedPages::new()),
         }
     }
@@ -103,10 +120,16 @@ impl Segment {
         }
     }
 
-    fn stat(&self) -> [u8; SHMID_DS_SIZE] {
+    fn mode_with_status(&self) -> u32 {
+        self.mode | if self.removed { SHM_DEST } else { 0 }
+            | if self.locked_by.is_some() { SHM_LOCKED } else { 0 }
+    }
+
+    fn stat(&self, id: i32) -> [u8; SHMID_DS_SIZE] {
         // Linux's generic 64-bit shmid64_ds layout used by RV64.
         let mut data = [0; SHMID_DS_SIZE];
-        let mode = self.mode | if self.removed { SHM_DEST } else { 0 };
+        let mode = self.mode_with_status();
+        data[24..26].copy_from_slice(&((id >> 15) as u16).to_le_bytes());
         for (offset, value) in [
             (0, self.key as u32),
             (4, self.uid),
@@ -134,15 +157,31 @@ impl Segment {
 
 struct SegmentTable {
     next_id: i32,
+    by_slot: BTreeMap<i32, i32>,
+    reserved_pages: usize,
+    max_ids: usize,
+    max_bytes: Option<usize>,
+    max_pages: usize,
     records: BTreeMap<i32, Segment>,
 }
 
 impl SegmentTable {
+    fn max_segment_bytes(&self) -> usize {
+        self.max_bytes.unwrap_or_else(|| layout::user_mmap_top() - layout::user_mmap_base())
+    }
+
+    fn remove(&mut self, id: i32) {
+        if let Some(segment) = self.records.remove(&id) {
+            self.reserved_pages -= segment.bytes.div_ceil(PAGE_SIZE_4K);
+            self.by_slot.remove(&(id & SLOT_MASK));
+        }
+    }
+
     fn allocate_id(&mut self) -> AxResult<i32> {
-        if self.records.len() >= MAX_SEGMENTS {
+        if self.records.len() >= self.max_ids {
             return Err(LinuxError::ENOSPC.into());
         }
-        while self.records.contains_key(&self.next_id) {
+        while self.by_slot.contains_key(&(self.next_id & SLOT_MASK)) {
             self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         }
         let id = self.next_id;
@@ -159,7 +198,7 @@ impl SegmentTable {
         segment.dtime = now();
         segment.last_pid = pid;
         if segment.nattch == 0 && segment.removed {
-            self.records.remove(&id);
+            self.remove(id);
         }
     }
 }
@@ -266,7 +305,7 @@ fn now() -> u64 {
 }
 
 pub fn shmget(key: i32, bytes: usize, flags: usize) -> AxResult<isize> {
-    if flags & !(IPC_CREAT | IPC_EXCL | PERMISSIONS | SHM_NORESERVE) != 0 {
+    if flags & !(IPC_CREAT | IPC_EXCL | PERMISSIONS | SHM_NORESERVE | SHM_HUGETLB | (0x3f << 26)) != 0 {
         return Err(AxError::InvalidInput);
     }
     let (cred, pid) = {
@@ -296,11 +335,20 @@ pub fn shmget(key: i32, bytes: usize, flags: usize) -> AxResult<isize> {
         }
     }
 
-    let arena_size = layout::user_mmap_top() - layout::user_mmap_base();
-    if bytes == 0 || bytes > arena_size {
+    if bytes == 0 || bytes > table.max_segment_bytes() || bytes.checked_add(PAGE_SIZE_4K - 1).is_none() {
         return Err(AxError::InvalidInput);
     }
+    if flags & SHM_HUGETLB != 0 {
+        // This platform has no hugetlb pool.
+        return Err(if cred.is_root() { AxError::NoMemory } else { LinuxError::EPERM.into() });
+    }
+    let pages = bytes.div_ceil(PAGE_SIZE_4K);
+    if pages > table.max_pages.saturating_sub(table.reserved_pages) {
+        return Err(LinuxError::ENOSPC.into());
+    }
     let id = table.allocate_id()?;
+    table.by_slot.insert(id & SLOT_MASK, id);
+    table.reserved_pages += pages;
     let segment = Segment::new(key, bytes, (flags & PERMISSIONS) as u32, cred, pid);
     table.records.insert(id, segment);
     Ok(id as isize)
@@ -441,17 +489,55 @@ pub fn shmctl(id: i32, command: usize, buffer: usize) -> AxResult<isize> {
     let guard = pcb.lock();
     let cred = guard.model.cred.clone();
     match command & !IPC_64 {
-        IPC_STAT => {
-            let data = {
-                let table = SEGMENTS.lock();
-                let segment = table.records.get(&id).ok_or(AxError::InvalidInput)?;
-                segment.check_access(cred, 4)?;
-                segment.stat()
+        IPC_INFO | SHM_INFO => {
+            let table = SEGMENTS.lock();
+            let highest = table.by_slot.last_key_value().map_or(0, |(&slot, _)| slot);
+            let data = if command & !IPC_64 == IPC_INFO {
+                [table.max_segment_bytes(), 1, table.max_ids, table.max_ids, table.max_pages, 0, 0, 0, 0].to_vec()
+            } else {
+                let resident = table.records.values().map(|segment| segment.frames.resident_pages()).sum();
+                vec![table.records.len(), table.reserved_pages, resident, 0, 0, 0]
             };
-            uaccess::copy_to_user(&mut guard.aspace.lock(), buffer, &data)?;
+            drop(table);
+            let bytes: Vec<_> = data.iter().flat_map(|n| n.to_le_bytes()).collect();
+            syscall::write_user_bytes(&guard, buffer, &bytes)?;
+            return Ok(highest as isize);
+        }
+        IPC_STAT | SHM_STAT | SHM_STAT_ANY => {
+            let table = SEGMENTS.lock();
+            let op = command & !IPC_64;
+            let actual = if op == IPC_STAT { id } else {
+                *table.by_slot.get(&id).ok_or(AxError::InvalidInput)?
+            };
+            let segment = table.records.get(&actual).ok_or(AxError::InvalidInput)?;
+            if op != SHM_STAT_ANY { segment.check_access(cred, 4)?; }
+            let data = segment.stat(actual);
+            drop(table);
+            syscall::write_user_bytes(&guard, buffer, &data)?;
+            return Ok(if op == IPC_STAT { 0 } else { actual as isize });
+        }
+        SHM_LOCK | SHM_UNLOCK => {
+            let limit = guard.model.rlimits.lock().get(crate::cred::RLIMIT_MEMLOCK).unwrap().cur;
+            let mut table = SEGMENTS.lock();
+            let segment = table.records.get(&id).ok_or(AxError::InvalidInput)?;
+            segment.check_owner(cred.clone())?;
+            if command & !IPC_64 == SHM_UNLOCK {
+                table.records.get_mut(&id).unwrap().locked_by = None;
+            } else if segment.locked_by.is_none() {
+                if !cred.is_root() {
+                    if limit == 0 { return Err(LinuxError::EPERM.into()); }
+                    let held: usize = table.records.values().filter(|s| s.locked_by == Some(cred.uid))
+                        .map(|s| s.bytes.div_ceil(PAGE_SIZE_4K)).sum();
+                    if held.saturating_add(segment.bytes.div_ceil(PAGE_SIZE_4K)) as u64 > limit / PAGE_SIZE_4K as u64 {
+                        return Err(AxError::NoMemory);
+                    }
+                }
+                // SharedPages keeps all faulted frames resident; there is no swap backend.
+                table.records.get_mut(&id).unwrap().locked_by = Some(cred.uid);
+            }
         }
         IPC_SET => {
-            let data = uaccess::copy_from_user(&guard.aspace.lock(), buffer, SHMID_DS_SIZE)?;
+            let data = syscall::read_user_vec(&guard, buffer, SHMID_DS_SIZE)?;
             let read_u32 = |offset| {
                 u32::from_le_bytes([
                     data[offset],
@@ -473,7 +559,7 @@ pub fn shmctl(id: i32, command: usize, buffer: usize) -> AxResult<isize> {
             let segment = table.records.get_mut(&id).ok_or(AxError::InvalidInput)?;
             segment.check_owner(cred)?;
             if segment.nattch == 0 {
-                table.records.remove(&id);
+                table.remove(id);
             } else {
                 segment.removed = true;
                 segment.key = IPC_PRIVATE;
@@ -482,4 +568,40 @@ pub fn shmctl(id: i32, command: usize, buffer: usize) -> AxResult<isize> {
         _ => return Err(AxError::InvalidInput),
     }
     Ok(0)
+}
+
+pub fn is_sysctl(path: &str) -> bool {
+    matches!(path, "/proc/sys/kernel/shmmax" | "/proc/sys/kernel/shmall" | "/proc/sys/kernel/shmmni")
+}
+
+pub fn write_sysctl(path: &str, bytes: &[u8]) -> AxResult {
+    let value: usize = core::str::from_utf8(bytes).ok().and_then(|s| s.trim().parse().ok())
+        .ok_or(AxError::InvalidInput)?;
+    let mut table = SEGMENTS.lock();
+    match path {
+        "/proc/sys/kernel/shmmax" => table.max_bytes = Some(value),
+        "/proc/sys/kernel/shmall" => table.max_pages = value,
+        "/proc/sys/kernel/shmmni" if (1..=SLOT_MASK as usize + 1).contains(&value) => table.max_ids = value,
+        _ => return Err(AxError::InvalidInput),
+    }
+    Ok(())
+}
+
+pub fn proc_content(path: &str) -> Option<Vec<u8>> {
+    if !is_sysctl(path) && path != "/proc/sysvipc/shm" { return None; }
+    let table = SEGMENTS.lock();
+    let number = match path {
+        "/proc/sys/kernel/shmmax" => Some(table.max_segment_bytes()),
+        "/proc/sys/kernel/shmall" => Some(table.max_pages),
+        "/proc/sys/kernel/shmmni" => Some(table.max_ids),
+        _ => None,
+    };
+    if let Some(value) = number { return Some(alloc::format!("{value}\n").into_bytes()); }
+    let mut out = String::from("       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n");
+    for (&id, s) in &table.records {
+        let _ = writeln!(out, "{:10} {:10} {:5o} {:21} {:5} {:5} {:6} {:5} {:5} {:5} {:5} {:10} {:10} {:10} {:21} {:21}",
+            s.key, id, s.mode_with_status(), s.bytes, s.created_by, s.last_pid, s.nattch,
+            s.uid, s.gid, s.cuid, s.cgid, s.atime, s.dtime, s.ctime, s.frames.resident_pages() * PAGE_SIZE_4K, 0);
+    }
+    Some(out.into_bytes())
 }
