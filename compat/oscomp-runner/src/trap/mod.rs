@@ -213,6 +213,7 @@ pub fn trap_handler() -> ! {
                     || sys_num == crate::syscall::SYS_RT_SIGRETURN;
 
                 let result = syscall_dispatch(sys_num, args);
+                axtask::check_user_timeslice();
                 if sys_num == crate::syscall::SYS_WAITPID
                     && result == -(axerrno::LinuxError::EINTR.code() as isize)
                 {

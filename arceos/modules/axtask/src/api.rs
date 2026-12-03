@@ -202,6 +202,14 @@ pub fn set_priority(prio: isize) -> bool {
     current_run_queue::<NoPreemptIrqSave>().set_current_priority(prio)
 }
 
+/// Check for a runnable peer at a safe return-to-user boundary.
+pub fn check_user_timeslice() {
+    #[cfg(all(feature = "sched-cfs", feature = "preempt", feature = "irq"))]
+    if current().as_task_ref().timeslice_check_due(axhal::time::monotonic_time_nanos()) {
+        current_run_queue::<NoPreemptIrqSave>().scheduler_timer_tick();
+    }
+}
+
 /// Set the affinity for the current task.
 /// [`AxCpuMask`] is used to specify the CPU affinity.
 /// Returns `true` if the affinity is set successfully.

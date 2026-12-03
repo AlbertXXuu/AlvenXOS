@@ -69,6 +69,13 @@ impl<T> CFSTask<T> {
         self.running_since.store(now, Ordering::Release);
     }
 
+    pub(crate) fn timeslice_check_due(&self, now: u64) -> bool {
+        // Costly contended syscalls already enter the kernel frequently. Check
+        // a runnable peer at millisecond granularity between periodic ticks.
+        let start = self.running_since.load(Ordering::Acquire);
+        start != 0 && now.saturating_sub(start) >= 1_000_000
+    }
+
     /// A running task can yield or block repeatedly between timer ticks.
     /// Charge only its actual CPU interval, using the weight in effect then.
     pub(crate) fn account_runtime(&self, now: u64, keep_running: bool) {
