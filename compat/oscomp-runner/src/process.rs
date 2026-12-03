@@ -995,7 +995,7 @@ pub struct ProcessControlBlock {
     /// A zero value means the thread has no registered robust list.
     pub robust_list_head: usize,
     pub fd_table: Arc<Mutex<FdTable>>,
-    pub cwd: Arc<Mutex<crate::memfs::ResolvedPath>>,
+    pub fs_context: Arc<Mutex<crate::memfs::FsContext>>,
     pub umask: Arc<AtomicUsize>,
     /// Path of the currently executing program (`/proc/self/exe`).
     pub exe_path: Arc<Mutex<String>>,
@@ -2654,7 +2654,7 @@ pub fn create_init_process(
         clear_child_tid: 0,
         robust_list_head: 0,
         fd_table: Arc::new(Mutex::new(FdTable::new())),
-        cwd: Arc::new(Mutex::new(crate::memfs::ResolvedPath::at_root("/"))),
+        fs_context: Arc::new(Mutex::new(crate::memfs::FsContext::new("/"))),
         umask: Arc::new(AtomicUsize::new(0o022)),
         exe_path: Arc::new(Mutex::new(String::from("/init"))),
         exe_backing: elf_data.map(ExecBacking::embedded),

@@ -127,6 +127,7 @@ pub const SYS_MPROTECT:   usize = 226;
 // File system
 pub const SYS_CHDIR:      usize = 49;
 pub const SYS_FCHDIR:     usize = 50;
+pub const SYS_CHROOT:     usize = 51;
 pub const SYS_GETCWD:     usize = 17;
 pub const SYS_UNLINKAT:   usize = 35;
 pub const SYS_MKNODAT:    usize = 33;
@@ -424,6 +425,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_GETDENTS64 => sys_getdents64(args[0], args[1], args[2]),
 
         // File system
+        SYS_CHROOT     => sys_chroot(args[0]),
         SYS_CHDIR      => sys_chdir(args[0]),
         SYS_FCHDIR     => sys_fchdir(args[0]),
         SYS_GETCWD     => sys_getcwd(args[0], args[1]),
@@ -777,7 +779,7 @@ fn sys_fork_with_stack(
         clear_child_tid: 0,
         robust_list_head: 0,
         fd_table: Arc::new(axstd::sync::Mutex::new(child_fd_table)),
-        cwd: if share_fs { parent.cwd.clone() } else { Arc::new(Mutex::new(parent.cwd.lock().clone())) },
+        fs_context: if share_fs { parent.fs_context.clone() } else { Arc::new(Mutex::new(parent.fs_context.lock().clone())) },
         umask: if share_fs { parent.umask.clone() } else { Arc::new(AtomicUsize::new(parent.umask.load(Ordering::Relaxed))) },
         exe_path: Arc::new(axstd::sync::Mutex::new(parent.exe_path.lock().clone())),
         exe_backing: parent.exe_backing.clone(),
@@ -1028,7 +1030,7 @@ fn sys_clone(
         } else {
             Arc::new(axstd::sync::Mutex::new(parent.fd_table.lock().fork()))
         },
-        cwd: if flags & CLONE_FS as usize != 0 { parent.cwd.clone() } else { Arc::new(Mutex::new(parent.cwd.lock().clone())) },
+        fs_context: if flags & CLONE_FS as usize != 0 { parent.fs_context.clone() } else { Arc::new(Mutex::new(parent.fs_context.lock().clone())) },
         umask: if flags & CLONE_FS as usize != 0 { parent.umask.clone() } else { Arc::new(AtomicUsize::new(parent.umask.load(Ordering::Relaxed))) },
         exe_path: parent.exe_path.clone(),
         exe_backing: parent.exe_backing.clone(),
@@ -1340,22 +1342,42 @@ fn resolve_exec_image(
 /// Locate the ELF interpreter.  The competition disk keeps glibc/musl DSOs
 /// under `/glibc/lib` and `/musl/lib` instead of the literal `/lib` recorded
 /// in PT_INTERP, so search both layouts.
-fn find_loader(interp: &str) -> Option<(String, Vec<u8>)> {
-    if let Some(d) = memfs::read_all(interp) {
-        return Some((interp.into(), d));
-    }
+fn find_loader(
+    interp: &str,
+    mut lookup: impl FnMut(&str) -> AxResult<Option<(String, Vec<u8>)>>,
+) -> AxResult<(String, Vec<u8>)> {
+    if let Some(loader) = lookup(interp)? { return Ok(loader); }
     let base = interp.rsplit('/').next().unwrap_or(interp);
     for dir in ["/glibc/lib", "/musl/lib", "/lib", "/usr/lib", "/lib64"] {
-        let p = alloc::format!("{}/{}", dir, base);
-        if let Some(d) = memfs::read_all(&p) {
-            return Some((p, d));
-        }
+        let path = alloc::format!("{dir}/{base}");
+        if let Some(loader) = lookup(&path)? { return Ok(loader); }
     }
-    // The RV64 musl tree ships its combined libc and loader as libc.so.
     if interp == "/lib/ld-musl-riscv64-sf.so.1" {
-        return memfs::read_all("/musl/lib/libc.so").map(|bytes| ("/musl/lib/libc.so".into(), bytes));
+        if let Some(loader) = lookup("/musl/lib/libc.so")? { return Ok(loader); }
     }
-    None
+    Err(AxError::NotFound)
+}
+
+/// exec must resolve both the program and its runtime linker in the caller's filesystem.
+fn process_loader(path: &str) -> AxResult<Option<(String, Vec<u8>)>> {
+    let resolved = match resolve_at(AT_FDCWD as usize, path) {
+        Ok(path) => path,
+        Err(AxError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(meta) = resolved.file_system.metadata(&resolved) else { return Ok(None); };
+    if meta.is_dir || !meta.allows(&current_pcb().lock().model.cred, 1) {
+        return Err(AxError::PermissionDenied);
+    }
+    Ok(resolved.file_system.read_all(&resolved).map(|bytes| (resolved.name, bytes)))
+}
+
+fn exec_loader(interp: &str) -> AxResult<(String, Vec<u8>)> {
+    let root = current_pcb().lock().fs_context.lock().root.resolved()?;
+    if root.name == "/" && root.file_system.same_as(&memfs::FileSystem::default()) {
+        return find_loader(interp, process_loader);
+    }
+    process_loader(interp)?.ok_or(AxError::NotFound)
 }
 
 /// Load an initial user program (also used by the test harness) and build a
@@ -1383,7 +1405,7 @@ pub fn setup_initial_elf(
     let main_img = crate::elf_loader::load_elf_image(path, elf_data, aspace, main_bias)?;
 
     let (entry, interp_base) = if let Some(interp) = main_img.interp.clone() {
-        let (loader_path, interp_data) = find_loader(&interp).ok_or(AxError::NotFound)?;
+        let (loader_path, interp_data) = find_loader(&interp, |p| Ok(memfs::read_all(p).map(|data| (String::from(p), data))))?;
         let itype = crate::elf_loader::elf_type(&interp_data)?;
         let ibias = if itype == 3 { 0x4000_0000 } else { 0 };
         let img = crate::elf_loader::load_elf_image(&loader_path, &interp_data, aspace, ibias)?;
@@ -1440,7 +1462,8 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
             read_cstr_array(&guard, envp_ptr, 256)?,
         )
     };
-    let (image, argv) = resolve_exec_image(path, argv, &envp)?;
+    let execfn = path;
+    let (image, argv) = resolve_exec_image(execfn.clone(), argv, &envp)?;
     let ExecImage { path, bytes: elf_data, backing } = image;
     axlog::info!("execve: path={}, argc={}, envc={}", path, argv.len(), envp.len());
 
@@ -1467,7 +1490,7 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
     let main_img = crate::elf_loader::load_elf_image(&path, &elf_data, &mut new_aspace, main_bias)?;
 
     let (entry_point, interp_base) = if let Some(interp) = main_img.interp.clone() {
-        let (loader_path, interp_data) = find_loader(&interp).ok_or(AxError::NotFound)?;
+        let (loader_path, interp_data) = exec_loader(&interp)?;
         let itype = crate::elf_loader::elf_type(&interp_data)?;
         let ibias = if itype == 3 { 0x4000_0000 } else { 0 };
         let img = crate::elf_loader::load_elf_image(&loader_path, &interp_data, &mut new_aspace, ibias)?;
@@ -1481,7 +1504,7 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         &mut new_aspace,
         &argv,
         &envp,
-        &path,
+        &execfn,
         main_img.entry.as_usize(),
         main_img.phdr.as_usize(),
         main_img.phent,
@@ -3573,19 +3596,20 @@ fn resolve_at_as(dirfd: usize, path: &str, follow_final: bool, as_cred: Option<c
     }
     let pcb = current_pcb();
     let guard = pcb.lock();
+    let context = guard.fs_context.lock().clone();
+    let root = context.root.resolved()?;
     let base = if path.starts_with('/') {
-        memfs::ResolvedPath::at_root("/")
-    } else if dirfd as isize == AT_FDCWD {
-        guard.cwd.lock().clone()
+        root.clone()
+    } else if dirfd as i32 as isize == AT_FDCWD {
+        context.cwd.resolved()?
     } else {
         let fds = guard.fd_table.lock();
         let entry = fds.get(dirfd).ok_or(AxError::BadFileDescriptor)?;
-        if !matches!(entry.kind, FdKind::Dir) { return Err(AxError::NotADirectory); }
-        memfs::ResolvedPath { name: entry.path.clone(), file_system: entry.file_system.clone() }
+        memfs::DirectoryRef::from_fd(entry)?.resolved()?
     };
     let cred = as_cred.unwrap_or_else(|| guard.model.cred.clone());
     drop(guard);
-    memfs::resolve_from(&base.name, &base.file_system, path, follow_final, |fs, name| {
+    memfs::resolve_from(&root, &base, path, follow_final, |fs, name| {
         if name.starts_with("/proc/") {
             let guard = pcb.lock();
             if let Some(entry) = crate::procfs::lookup(&guard, name) {
@@ -4482,8 +4506,8 @@ fn stat_at(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<StatInfo> {
     let path = read_user_string(&pcb.lock(), path_ptr, 4096)?;
     if path.is_empty() && flags & STAT_EMPTY_PATH != 0 {
         let guard = pcb.lock();
-        if dirfd as isize == AT_FDCWD {
-            let cwd = guard.cwd.lock().clone();
+        if dirfd as i32 as isize == AT_FDCWD {
+            let cwd = guard.fs_context.lock().cwd.resolved()?;
             return stat_for_path(&guard, &cwd, &cwd.file_system);
         }
         return stat_descriptor(&guard, dirfd);
@@ -4621,8 +4645,8 @@ fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> Ax
     }
     let (info, fs) = if path.is_empty() && flags & EMPTY_PATH != 0 {
         let guard = pcb.lock();
-        if dirfd as isize == AT_FDCWD {
-            let cwd = guard.cwd.lock().clone();
+        if dirfd as i32 as isize == AT_FDCWD {
+            let cwd = guard.fs_context.lock().cwd.resolved()?;
             (stat_for_path(&guard, &cwd, &cwd.file_system)?, cwd.file_system)
         } else {
             let entry = guard.fd_table.lock().get(dirfd).cloned().ok_or(AxError::BadFileDescriptor)?;
@@ -4754,31 +4778,57 @@ fn sys_chdir(path_ptr: usize) -> AxResult<isize> {
 
 fn sys_fchdir(fd: usize) -> AxResult<isize> {
     let entry = fd_entry_of(fd)?;
-    if !matches!(entry.kind, FdKind::Dir) { return Err(AxError::NotADirectory); }
-    change_directory(memfs::ResolvedPath { name: entry.path, file_system: entry.file_system })
+    let dir = memfs::DirectoryRef::from_fd(&entry)?;
+    check_directory_search(&dir)?;
+    current_pcb().lock().fs_context.lock().cwd = dir;
+    Ok(0)
 }
 
-fn change_directory(path: memfs::ResolvedPath) -> AxResult<isize> {
+fn check_directory_search(dir: &memfs::DirectoryRef) -> AxResult {
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let info = stat_for_path(&guard, &path, &path.file_system)?;
+    let info = if let Some(meta) = dir.pinned_metadata() { stat_from_meta(meta) } else {
+        let path = dir.resolved()?;
+        stat_for_path(&guard, &path, &path.file_system)?
+    };
     if info.mode & 0o170000 != S_IFDIR { return Err(AxError::NotADirectory); }
     if !guard.model.cred.allows_mode(info.mode, info.uid, info.gid, 1) {
         return Err(AxError::PermissionDenied);
     }
-    *guard.cwd.lock() = path;
+    Ok(())
+}
+
+fn change_directory(path: memfs::ResolvedPath) -> AxResult<isize> {
+    let dir = memfs::DirectoryRef::pin(path);
+    check_directory_search(&dir)?;
+    current_pcb().lock().fs_context.lock().cwd = dir;
     Ok(0)
 }
 
-/// sys_getcwd: Get current working directory.
+fn sys_chroot(path_ptr: usize) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let name = read_user_string(&pcb.lock(), path_ptr, 4096)?;
+    let path = resolve_at(AT_FDCWD as usize, &name)?;
+    let dir = memfs::DirectoryRef::pin(path);
+    check_directory_search(&dir)?;
+    if !pcb.lock().model.cred.is_root() { return Err(LinuxError::EPERM.into()); }
+    pcb.lock().fs_context.lock().root = dir;
+    Ok(0)
+}
+
+/// The return count for getcwd includes the terminating zero.
 fn sys_getcwd(buf_ptr: usize, size: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let cwd = guard.cwd.lock().clone();
-    let bytes = cwd.as_bytes();
-    if bytes.len() + 1 > size {
-        return Err(linux_err(LinuxError::ERANGE));
-    }
+    let context = guard.fs_context.lock().clone();
+    let cwd = context.cwd.resolved()?;
+    let root = context.root.resolved()?;
+    let path = if root.name == "/" { cwd.name }
+        else if cwd.name == root.name && cwd.file_system.same_as(&root.file_system) { String::from("/") }
+        else if let Some(rest) = cwd.strip_prefix(&root.name).filter(|s| s.starts_with('/')) { String::from(rest) }
+        else { alloc::format!("(unreachable){}", cwd.name) };
+    let bytes = path.as_bytes();
+    if bytes.len() + 1 > size { return Err(linux_err(LinuxError::ERANGE)); }
     write_user_bytes(&guard, buf_ptr, bytes)?;
     write_user_bytes(&guard, buf_ptr + bytes.len(), &[0])?;
     Ok((bytes.len() + 1) as isize)
@@ -5090,7 +5140,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, bufsiz: usize) 
         read_user_string(&guard, path_ptr, 4096)?
     };
     if path.is_empty() {
-        if dirfd as isize == AT_FDCWD { return Err(AxError::NotFound); }
+        if dirfd as i32 as isize == AT_FDCWD { return Err(AxError::NotFound); }
         let guard = pcb.lock();
         let table = guard.fd_table.lock();
         if table.get_socket(dirfd).is_some() { return Err(AxError::NotFound); }

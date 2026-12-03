@@ -3,7 +3,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -16,6 +16,7 @@ const BLOCK_SIZE: u64 = 512;
 
 struct Ext4Volume {
     fs: Ext4,
+    symlink_targets: BTreeMap<String, Option<String>>,
     // Nodes are recreated on path lookup. Retain a few large immutable files
     // across opens so concurrent executables do not reread the same disk blocks.
     recent: VecDeque<(String, Arc<Vec<u8>>)>,
@@ -72,8 +73,20 @@ pub struct Ext4FileSystem {
 
 impl Ext4FileSystem {
     pub fn read_link(&self, path: &str) -> Option<String> {
-        let target = self.root_dir.volume.lock().fs.read_link(path).ok()?;
-        Some(core::str::from_utf8(target.as_ref()).ok()?.into())
+        let mut volume = self.root_dir.volume.lock();
+        if let Some(target) = volume.symlink_targets.get(path) { return target.clone(); }
+        let target = match volume.fs.read_link(path) {
+            Ok(target) => Some(core::str::from_utf8(target.as_ref()).ok()?.to_string()),
+            Err(Ext4Error::NotASymlink | Ext4Error::NotFound) => None,
+            Err(_) => return None,
+        };
+        // Path walks check every component. Cache only facts from the read-only
+        // lower volume. Memfs still checks its own overlay on each lookup.
+        if path.len() <= 256 {
+            if volume.symlink_targets.len() == 256 { volume.symlink_targets.clear(); }
+            volume.symlink_targets.insert(path.into(), target.clone());
+        }
+        target
     }
 
     pub fn metadata(&self, path: &str) -> Option<ext4_view::Metadata> {
@@ -81,7 +94,7 @@ impl Ext4FileSystem {
     }
 
     pub fn new(reader: impl Ext4Read + Send + 'static) -> Result<Self, Ext4Error> {
-        let volume = Arc::new(Mutex::new(Ext4Volume { fs: Ext4::load(Box::new(reader))?, recent: VecDeque::new() }));
+        let volume = Arc::new(Mutex::new(Ext4Volume { fs: Ext4::load(Box::new(reader))?, recent: VecDeque::new(), symlink_targets: BTreeMap::new() }));
         let root_dir = Arc::new(Ext4DirNode {
             path: String::from("/"),
             volume,

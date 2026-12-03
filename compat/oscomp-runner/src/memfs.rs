@@ -873,6 +873,52 @@ impl ResolvedPath {
     }
 }
 
+/// A directory held by cwd, a process root or a directory descriptor. Overlay
+/// inode identity follows renames even when the former pathname is reused.
+#[derive(Clone)]
+pub struct DirectoryRef {
+    path: ResolvedPath,
+    inode: Option<Arc<Mutex<DirectoryFlags>>>,
+}
+
+impl DirectoryRef {
+    pub fn pin(path: ResolvedPath) -> Self {
+        let inode = if path.name == "/" { None } else { path.file_system.directory_flags(&path) };
+        Self { path, inode }
+    }
+
+    pub fn from_fd(entry: &crate::process::FdEntry) -> AxResult<Self> {
+        if !matches!(entry.kind, crate::process::FdKind::Dir) { return Err(AxError::NotADirectory); }
+        Ok(Self {
+            path: ResolvedPath { name: entry.path.clone(), file_system: entry.file_system.clone() },
+            inode: entry.directory_flags.clone(),
+        })
+    }
+
+    pub fn pinned_metadata(&self) -> Option<Meta> {
+        self.inode.as_ref().map(|inode| inode.lock().meta.clone())
+    }
+
+    pub fn resolved(&self) -> AxResult<ResolvedPath> {
+        let Some(inode) = &self.inode else { return Ok(self.path.clone()); };
+        let fs = &self.path.file_system;
+        let name = fs.open_dir_path(&self.path, inode).ok_or(AxError::NotFound)?;
+        Ok(ResolvedPath { name, file_system: fs.clone() })
+    }
+}
+
+#[derive(Clone)]
+pub struct FsContext { pub root: DirectoryRef, pub cwd: DirectoryRef }
+
+impl FsContext {
+    pub fn new(cwd: &str) -> Self {
+        Self {
+            root: DirectoryRef::pin(ResolvedPath::at_root("/")),
+            cwd: DirectoryRef::pin(ResolvedPath::at_root(cwd)),
+        }
+    }
+}
+
 impl core::ops::Deref for ResolvedPath {
     type Target = str;
 
@@ -892,16 +938,21 @@ fn visible_filesystem(path: &str, covered: Option<&str>) -> FileSystem {
 /// Walk each component in order. In particular, a symlink can change the
 /// parent of a following "..", and a trailing slash requires a directory.
 pub fn resolve_from(
-    directory: &str,
-    base_fs: &FileSystem,
+    root: &ResolvedPath,
+    base: &ResolvedPath,
     path: &str,
     follow_final: bool,
     mut search_directory: impl FnMut(&FileSystem, &str) -> AxResult,
 ) -> AxResult<ResolvedPath> {
     let absolute = path.starts_with('/');
-    let cover = if !absolute && base_fs.0.is_none() { filesystem(directory).0 } else { None };
-    let mut covered = cover.as_deref().map(|mount| mount.path.as_str());
-    let mut name = if absolute { String::from("/") } else { directory.to_string() };
+    let covered_mount = |dir: &ResolvedPath| {
+        if dir.file_system.0.is_none() && dir.name != "/" { filesystem(dir).0 } else { None }
+    };
+    let root_cover = covered_mount(root);
+    let base_cover = if absolute { None } else { covered_mount(base) };
+    let cover = if absolute { &root_cover } else { &base_cover };
+    let mut covered = cover.as_deref().map(|m| m.path.as_str());
+    let mut name = if absolute { root.name.clone() } else { base.name.clone() };
     let mut parts = VecDeque::new();
     let prepend = |parts: &mut VecDeque<String>, path: &str| {
         if path.ends_with('/') {
@@ -921,7 +972,9 @@ pub fn resolve_from(
         match component.as_str() {
             "." => continue,
             ".." => {
-                name.truncate(parent_of(&name).len());
+                if name != root.name || !visible_filesystem(&name, covered).same_as(&root.file_system) {
+                    name.truncate(parent_of(&name).len());
+                }
                 continue;
             }
             _ => {}
@@ -937,8 +990,8 @@ pub fn resolve_from(
             if links_followed > 40 { return Err(LinuxError::ELOOP.into()); }
             if target.is_empty() { return Err(AxError::NotFound); }
             if target.starts_with('/') {
-                name.truncate(1);
-                covered = None;
+                name.clone_from(&root.name);
+                covered = root_cover.as_deref().map(|m| m.path.as_str());
             } else {
                 name.truncate(parent_of(&name).len());
             }
@@ -997,7 +1050,8 @@ fn read_ext4(path: &str) -> Option<Vec<u8>> {
 }
 
 pub fn read_all(path: &str) -> Option<Vec<u8>> {
-    let resolved = resolve_from("/", &FileSystem::default(), path, true, |_, _| Ok(())).ok()?;
+    let root = ResolvedPath::at_root("/");
+    let resolved = resolve_from(&root, &root, path, true, |_, _| Ok(())).ok()?;
     resolved.file_system.read_all(&resolved)
 }
 
@@ -1593,7 +1647,13 @@ impl FileSystem {
     }
 
     pub fn read_link(&self, path: &str) -> Option<String> {
-        self.overlay().lock().symlinks.get(path).cloned()
+        {
+            let fs = self.overlay().lock();
+            if let Some(target) = fs.symlinks.get(path) { return Some(target.clone()); }
+            if self.0.is_some() || fs.removed.contains(path) || fs.files.contains_key(path)
+                || fs.dirs.contains(path) || fs.special.contains_key(path) { return None; }
+        }
+        crate::myfs::root_read_link(path)
     }
 
     /// Create a second directory entry for an openable regular file.
