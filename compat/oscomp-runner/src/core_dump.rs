@@ -187,7 +187,7 @@ fn dump(pcb: &Arc<Mutex<process::ProcessControlBlock>>, sig: usize) -> AxResult 
         };
         (
             task.aspace.clone(),
-            task.cwd.lock().clone(),
+            task.fs_context.lock().cwd.resolved()?,
             cred.clone(),
             id,
             limit as usize,
