@@ -386,7 +386,8 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_DUP3       => sys_dup3(args[0], args[1], args[2]),
         SYS_FCNTL      => sys_fcntl(args[0], args[1], args[2]),
         SYS_LSEEK      => sys_lseek(args[0], args[1] as i64, args[2]),
-        SYS_IOCTL      => sys_ioctl(args[0], args[1], args[2]),
+        // The Linux ioctl command is an unsigned 32-bit argument on LP64.
+        SYS_IOCTL      => sys_ioctl(args[0], args[1] as u32 as usize, args[2]),
         SYS_PPOLL      => sys_ppoll(args[0], args[1], args[2], args[3], args[4]),
         SYS_EPOLL_CREATE1 => sys_epoll_create1(args[0] as u32),
         SYS_EPOLL_CTL => sys_epoll_ctl(args[0] as i32, args[1] as i32, args[2] as i32, args[3]),
