@@ -50,6 +50,14 @@ pub struct Cred {
 }
 
 impl Cred {
+    pub fn allows_mode(&self, mode: u32, owner: u32, group: u32, mask: u32) -> bool {
+        if self.fsuid == 0 {
+            return mask & 1 == 0 || mode & 0o170000 != 0o100000 || mode & 0o111 != 0;
+        }
+        let shift = if self.fsuid == owner { 6 } else if self.fsgid == group { 3 } else { 0 };
+        (mode >> shift) & mask == mask
+    }
+
     /// 全 0：内核线程、init 和"没有 `setuid` 过的普通进程"都是这个。
     pub const fn root() -> Self {
         Self {

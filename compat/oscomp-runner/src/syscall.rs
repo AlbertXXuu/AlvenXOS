@@ -122,6 +122,7 @@ pub const SYS_MPROTECT:   usize = 226;
 
 // File system
 pub const SYS_CHDIR:      usize = 49;
+pub const SYS_FCHDIR:     usize = 50;
 pub const SYS_GETCWD:     usize = 17;
 pub const SYS_UNLINKAT:   usize = 35;
 pub const SYS_MKNODAT:    usize = 33;
@@ -405,11 +406,13 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_FSTAT      => sys_fstat(args[0], args[1]),
         SYS_NEWFSTATAT => sys_newfstatat(args[0], args[1], args[2], args[3]),
         SYS_STATX      => sys_statx(args[0], args[1], args[2], args[3], args[4]),
-        SYS_FACCESSAT | SYS_FACCESSAT2 => sys_faccessat(args[0], args[1], args[2]),
+        SYS_FACCESSAT => sys_faccessat(args[0], args[1], args[2], 0),
+        SYS_FACCESSAT2 => sys_faccessat(args[0], args[1], args[2], args[3]),
         SYS_GETDENTS64 => sys_getdents64(args[0], args[1], args[2]),
 
         // File system
         SYS_CHDIR      => sys_chdir(args[0]),
+        SYS_FCHDIR     => sys_fchdir(args[0]),
         SYS_GETCWD     => sys_getcwd(args[0], args[1]),
         SYS_MKNODAT    => sys_mknodat(args[0], args[1], args[2] as u32, args[3] as u32),
         SYS_MKDIRAT    => sys_mkdirat(args[0], args[1], args[2]),
@@ -3401,6 +3404,10 @@ fn resolve_at_nofollow(dirfd: usize, path: &str) -> AxResult<memfs::ResolvedPath
 }
 
 fn resolve_at_with(dirfd: usize, path: &str, follow_final: bool) -> AxResult<memfs::ResolvedPath> {
+    resolve_at_as(dirfd, path, follow_final, None)
+}
+
+fn resolve_at_as(dirfd: usize, path: &str, follow_final: bool, as_cred: Option<crate::cred::Cred>) -> AxResult<memfs::ResolvedPath> {
     if path.split('/').any(|name| name.len() > 255) {
         return Err(linux_err(LinuxError::ENAMETOOLONG));
     }
@@ -3419,7 +3426,7 @@ fn resolve_at_with(dirfd: usize, path: &str, follow_final: bool) -> AxResult<mem
         if !matches!(entry.kind, FdKind::Dir) { return Err(AxError::NotADirectory); }
         memfs::ResolvedPath { name: entry.path.clone(), file_system: entry.file_system.clone() }
     };
-    let cred = guard.model.cred;
+    let cred = as_cred.unwrap_or(guard.model.cred);
     drop(guard);
     memfs::resolve_from(&base.name, &base.file_system, path, follow_final, |fs, name| {
         if name.starts_with("/proc/") {
@@ -4397,19 +4404,42 @@ fn sys_utimensat(dirfd: usize, path_ptr: usize, times_ptr: usize, flags: usize) 
     Ok(0)
 }
 
-fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize) -> AxResult<isize> {
-    let _ = mode;
-    let pcb = current_pcb();
-    let path = {
-        let guard = pcb.lock();
-        read_user_string(&guard, path_ptr, 4096)?
-    };
-    let path = resolve_at(dirfd, &path)?;
-    if path.file_system.exists(&path) {
-        Ok(0)
-    } else {
-        Err(AxError::NotFound)
+fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> AxResult<isize> {
+    const NOFOLLOW: usize = 0x100;
+    const EACCESS: usize = 0x200;
+    const EMPTY_PATH: usize = 0x1000;
+    if mode & !7 != 0 || flags & !(NOFOLLOW | EACCESS | EMPTY_PATH) != 0 {
+        return Err(AxError::InvalidInput);
     }
+    let pcb = current_pcb();
+    let (path, mut cred) = {
+        let guard = pcb.lock();
+        (read_user_string(&guard, path_ptr, 4096)?, guard.model.cred)
+    };
+    if flags & EACCESS == 0 {
+        cred.fsuid = cred.uid;
+        cred.fsgid = cred.gid;
+    }
+    let (info, fs) = if path.is_empty() && flags & EMPTY_PATH != 0 {
+        let guard = pcb.lock();
+        if dirfd as isize == AT_FDCWD {
+            let cwd = guard.cwd.lock().clone();
+            (stat_for_path(&guard, &cwd, &cwd.file_system)?, cwd.file_system)
+        } else {
+            let entry = guard.fd_table.lock().get(dirfd).cloned().ok_or(AxError::BadFileDescriptor)?;
+            (stat_for_fd(&guard, dirfd, &entry)?, entry.file_system)
+        }
+    } else {
+        let resolved = resolve_at_as(dirfd, &path, flags & NOFOLLOW == 0, Some(cred))?;
+        (stat_for_path(&pcb.lock(), &resolved, &resolved.file_system)?, resolved.file_system)
+    };
+    if !cred.allows_mode(info.mode, info.uid, info.gid, mode as u32) {
+        return Err(AxError::PermissionDenied);
+    }
+    if mode & 2 != 0 && matches!(info.mode & 0o170000, S_IFDIR | S_IFREG) {
+        fs.require_writable()?;
+    }
+    Ok(0)
 }
 
 fn directory_entries(
@@ -4516,11 +4546,23 @@ fn sys_chdir(path_ptr: usize) -> AxResult<isize> {
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at(AT_FDCWD as usize, &path)?;
-    let meta = path.file_system.metadata(&path).ok_or(AxError::NotFound)?;
-    if !meta.is_dir {
-        return Err(AxError::NotADirectory);
-    }
+    change_directory(path)
+}
+
+fn sys_fchdir(fd: usize) -> AxResult<isize> {
+    let entry = fd_entry_of(fd)?;
+    if !matches!(entry.kind, FdKind::Dir) { return Err(AxError::NotADirectory); }
+    change_directory(memfs::ResolvedPath { name: entry.path, file_system: entry.file_system })
+}
+
+fn change_directory(path: memfs::ResolvedPath) -> AxResult<isize> {
+    let pcb = current_pcb();
     let guard = pcb.lock();
+    let info = stat_for_path(&guard, &path, &path.file_system)?;
+    if info.mode & 0o170000 != S_IFDIR { return Err(AxError::NotADirectory); }
+    if !guard.model.cred.allows_mode(info.mode, info.uid, info.gid, 1) {
+        return Err(AxError::PermissionDenied);
+    }
     *guard.cwd.lock() = path;
     Ok(0)
 }

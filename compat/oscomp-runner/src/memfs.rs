@@ -76,9 +76,7 @@ pub struct Meta {
 
 impl Meta {
     pub fn allows(&self, cred: &crate::cred::Cred, mask: u32) -> bool {
-        if cred.fsuid == 0 { return true; }
-        let shift = if cred.fsuid == self.uid { 6 } else if cred.fsgid == self.gid { 3 } else { 0 };
-        (self.mode >> shift) & mask == mask
+        cred.allows_mode(self.mode, self.uid, self.gid, mask)
     }
 }
 
