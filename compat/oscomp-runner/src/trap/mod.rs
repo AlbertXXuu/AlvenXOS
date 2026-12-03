@@ -11,7 +11,7 @@ use crate::task::{
     current_add_signal, current_trap_cx, current_trap_cx_user_va, current_user_token,
     deliver_signal, exit_current_and_run_next_by_signal,
 };
-use crate::timer::{check_timer, set_next_trigger};
+use crate::timer::handle_deadline_interrupt;
 
 use riscv::register::{scause, sie, sscratch, sstatus, stval, stvec};
 
@@ -302,18 +302,11 @@ pub fn trap_handler() -> ! {
     } else {
         match code {
             IRQ_S_TIMER => {
-                // Re-arm the timer first so the tick keeps coming even if the
-                // handling below blocks.
-                set_next_trigger();
-                // Expire `axtask` timers (wakes tasks sleeping in
-                // `nanosleep`) and advance the scheduler's tick. Interrupts are
-                // disabled here, as required.
-                check_timer();
-                // A timer IRQ is preemption, not a voluntary FIFO/RR yield.
+                // Alarm interrupts wake sleepers without charging a scheduler tick.
+                if handle_deadline_interrupt() {
+                    crate::task::account_cpu_time(true, 1);
+                }
                 axtask::preempt_if_pending();
-                // 维度三：这一 tick 是"用户态被 timer 打断"的，记到当前进程的
-                // utime 上（100 Hz，与 times(2)/getrusage(2) 的口径一致）。
-                crate::task::account_cpu_time(true, 1);
             }
             IRQ_S_EXTERNAL => {
                 crate::board::irq_handler();
@@ -436,17 +429,9 @@ pub fn trap_from_kernel(_trap_cx: &TrapContext) {
         match code {
             IRQ_S_EXTERNAL => { crate::board::irq_handler(); }
             IRQ_S_TIMER => {
-                set_next_trigger();
-                // Kernel-mode tick: when every user task is blocked in
-                // `sleep()`, the CPU sits in the idle task, so this is the
-                // only place that can expire the sleep timers. Without it the
-                // machine hangs forever waiting for an event that never fires.
-                check_timer();
-                // 维度三：内核态（syscall 里）花掉的 tick 记 stime。
-                //
-                // 注意：这里可能落在**任意持锁点**上（内核态时钟中断），所以
-                // 只能做无锁累加，入账推迟到返回用户态之前（`flush_kernel_ticks`）。
-                crate::task::note_kernel_tick();
+                if handle_deadline_interrupt() {
+                    crate::task::note_kernel_tick();
+                }
             }
             _ => { panic!("Unsupported IRQ from kernel: code={}", code); }
         }

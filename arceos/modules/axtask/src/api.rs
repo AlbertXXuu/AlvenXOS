@@ -159,6 +159,18 @@ pub fn on_timer_tick() {
     current_run_queue::<NoOp>().scheduler_timer_tick();
 }
 
+/// Schedule timer interrupts at the earlier of a task deadline and the next tick.
+#[cfg(feature = "irq")]
+pub use crate::timers::enable_deadline_clock;
+
+/// Service a one-shot interrupt. Only periodic ticks advance scheduler accounting.
+#[cfg(feature = "irq")]
+pub fn on_deadline_interrupt() -> bool {
+    if !crate::timers::deadline_interrupt() { return false; }
+    current_run_queue::<kernel_guard::NoOp>().scheduler_timer_tick();
+    true
+}
+
 /// Non-owning handle used by a PCB to address its scheduled task.
 pub type WeakTaskRef = alloc::sync::Weak<AxTask>;
 

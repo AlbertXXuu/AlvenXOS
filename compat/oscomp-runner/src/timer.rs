@@ -129,9 +129,7 @@ fn signal_alarm(group: &Arc<Mutex<ThreadGroup>>) {
 pub fn set_next_trigger() {
     #[cfg(target_arch = "riscv64")]
     {
-        let delta = axhal::time::nanos_to_ticks(TICK_INTERVAL_NANOS).max(1);
-        let next = axhal::time::current_ticks() + delta;
-        crate::sbi::set_timer(next as usize);
+        axtask::enable_deadline_clock(TICK_INTERVAL_NANOS);
     }
     #[cfg(target_arch = "loongarch64")]
     {
@@ -156,10 +154,19 @@ pub fn set_next_trigger() {
 ///
 /// Without this call `axtask::sleep()` would never return: the wakeup events
 /// live in `axtask`'s timer list and are only expired from here.
+#[cfg(target_arch = "loongarch64")]
 pub fn check_timer() {
     // 阶段 8：给 `/proc/interrupts` 累加时钟中断计数。这是唯一一个在
     // *两个* 架构上都走得到的"中断源"，所以计数放在这里而不是各自的
     // trap 入口里（那里已经在计数 `utime/stime` 了）。
     crate::drivers::irqstat::bump_timer();
     axtask::on_timer_tick();
+}
+
+
+/// RISC-V uses hardware deadlines for sleepers as well as the scheduling clock.
+#[cfg(target_arch = "riscv64")]
+pub fn handle_deadline_interrupt() -> bool {
+    crate::drivers::irqstat::bump_timer();
+    axtask::on_deadline_interrupt()
 }
