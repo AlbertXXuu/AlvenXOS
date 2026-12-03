@@ -618,9 +618,8 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
 /// made e.g. `fork01` fail. The numbers are the global allocator's: the kernel
 /// keeps no page cache, so `Cached`/`Buffers`/swap stay at zero.
 fn meminfo() -> Vec<u8> {
-    let ga = axalloc::global_allocator();
-    let free_kb = ga.available_bytes() / 1024;
-    let total_kb = (ga.available_bytes() + ga.used_bytes()) / 1024;
+    let (total, free) = axalloc::global_allocator().managed_memory();
+    let (total_kb, free_kb) = (total / 1024, free / 1024);
     alloc::format!(
         "MemTotal:       {total_kb} kB\n\
          MemFree:        {free_kb} kB\n\

@@ -5928,14 +5928,12 @@ fn sys_sysinfo(buf_ptr: usize) -> AxResult<isize> {
     let procs = process::process_manager().lock().count() as u16;
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let ga = axalloc::global_allocator();
-    let free = ga.available_bytes() as u64;
-    let used = ga.used_bytes() as u64;
+    let (total, free) = axalloc::global_allocator().managed_memory();
     let mut buf = [0u8; 112];
     let uptime = axhal::time::monotonic_time().as_secs() as i64;
     buf[0..8].copy_from_slice(&uptime.to_le_bytes());
-    buf[32..40].copy_from_slice(&(free + used).to_le_bytes()); // totalram
-    buf[40..48].copy_from_slice(&free.to_le_bytes()); // freeram
+    buf[32..40].copy_from_slice(&(total as u64).to_le_bytes()); // totalram
+    buf[40..48].copy_from_slice(&(free as u64).to_le_bytes()); // freeram
     buf[80..82].copy_from_slice(&procs.to_le_bytes());
     buf[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
     write_user_bytes(&guard, buf_ptr, &buf)?;

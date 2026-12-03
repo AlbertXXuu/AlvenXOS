@@ -295,6 +295,14 @@ impl GlobalAllocator {
         self.balloc.lock().available_bytes()
     }
 
+    /// Managed physical RAM and free physical RAM in bytes, from one snapshot.
+    /// The kernel heap is carved out of this pool and already counts as used.
+    pub fn managed_memory(&self) -> (usize, usize) {
+        let pool = self.palloc.lock();
+        let free = pool.available_pages();
+        ((pool.used_pages() + free) * PAGE_SIZE, free * PAGE_SIZE)
+    }
+
     /// Returns the number of allocated pages in the page allocator.
     pub fn used_pages(&self) -> usize {
         self.palloc.lock().used_pages()

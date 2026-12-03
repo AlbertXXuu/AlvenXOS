@@ -1075,13 +1075,13 @@ impl FileSystem {
             return Ok(stats);
         }
         // RAM mounts share the kernel allocator.
-        let alloc = axalloc::global_allocator();
-        let free = alloc.available_bytes() as u64;
+        let (total, free) = axalloc::global_allocator().managed_memory();
+        let (total, free) = (total as u64, free as u64);
         Ok(FsStats {
             magic: if self.0.as_ref().is_some_and(|m| m.kind == "tmpfs") { 0x01021994 } else { 0x858458f6 },
             readonly: self.0.as_ref().is_some_and(|m| m.writers.load(Ordering::Acquire) < 0),
             block_size: 4096,
-            blocks: (free + alloc.used_bytes() as u64) / 4096,
+            blocks: total / 4096,
             free: free / 4096,
             available: free / 4096,
             ..FsStats::default()
