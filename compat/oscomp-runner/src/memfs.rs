@@ -16,8 +16,54 @@ use axstd::sync::Mutex;
 use core::fmt::Write;
 use lazyinit::LazyInit;
 
+pub type Timestamp = (i64, u32);
+
+pub fn timestamp() -> Timestamp {
+    let t = axhal::time::wall_time();
+    (t.as_secs() as i64, t.subsec_nanos())
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FileTimes {
+    pub access: Timestamp,
+    pub modify: Timestamp,
+    pub change: Timestamp,
+}
+
+impl FileTimes {
+    fn created() -> Self {
+        let t = timestamp();
+        Self { access: t, modify: t, change: t }
+    }
+
+    fn set(&mut self, access: Option<Timestamp>, modify: Option<Timestamp>, now: Timestamp) {
+        if let Some(t) = access { self.access = t; }
+        if let Some(t) = modify { self.modify = t; }
+        self.change = now;
+    }
+}
+
+pub struct TimeUpdate {
+    pub times: [Option<Timestamp>; 2],
+    pub now: Timestamp,
+    pub both_now: bool,
+}
+
+impl TimeUpdate {
+    fn apply(&self, meta: &mut Meta, flags: InodeFlags, cred: &crate::cred::Cred) -> AxResult {
+        flags.check_write(self.both_now)?;
+        if cred.fsuid != 0 && cred.fsuid != meta.uid {
+            if !self.both_now { return Err(LinuxError::EPERM.into()); }
+            if !meta.allows(cred, 2) { return Err(AxError::PermissionDenied); }
+        }
+        meta.times.set(self.times[0], self.times[1], self.now);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Meta {
+    pub times: FileTimes,
     pub size: u64,
     pub is_dir: bool,
     pub mode: u32,
@@ -51,7 +97,7 @@ impl SpecialNode {
         Self {
             device,
             links: AtomicU32::new(1),
-            attrs: Mutex::new(Meta { nlink: 1, size: 0, is_dir: false, mode, uid, gid,
+            attrs: Mutex::new(Meta { times: FileTimes::created(), nlink: 1, size: 0, is_dir: false, mode, uid, gid,
                 ino: NEXT.fetch_add(1, Ordering::Relaxed), blocks: 0 }),
             fifo: Mutex::new(Weak::new()),
         }
@@ -61,6 +107,10 @@ impl SpecialNode {
         let mut meta = self.attrs.lock().clone();
         meta.nlink = self.links.load(Ordering::Relaxed);
         meta
+    }
+
+    pub fn set_times(&self, update: &TimeUpdate, cred: &crate::cred::Cred) -> AxResult {
+        update.apply(&mut self.attrs.lock(), InodeFlags::default(), cred)
     }
 
     pub fn chmod(&self, cred: crate::cred::Cred, mode: u32) -> AxResult {
@@ -163,6 +213,8 @@ impl RegularFile {
     fn modified(&mut self, size: usize) {
         self.meta.size = size as u64;
         self.meta.blocks = self.meta.size.div_ceil(512);
+        let now = timestamp();
+        self.meta.times.set(None, Some(now), now);
     }
 }
 
@@ -191,6 +243,12 @@ impl FileHandle {
     }
 
     pub fn check_attr_change(&self) -> AxResult { self.flags().check_write(false) }
+
+    pub fn set_times(&self, update: &TimeUpdate, cred: &crate::cred::Cred) -> AxResult {
+        let mut file = self.0.lock();
+        let flags = file.flags;
+        update.apply(&mut file.meta, flags, cred)
+    }
 
     fn same_file(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -278,6 +336,7 @@ static NEXT_RAM_INO: AtomicU64 = AtomicU64::new(1 << 63);
 
 struct MemFs {
     dir_flags: BTreeMap<String, Arc<Mutex<InodeFlags>>>,
+    path_times: BTreeMap<String, FileTimes>,
     special: BTreeMap<String, Arc<SpecialNode>>,
     files: BTreeMap<String, FileHandle>,
     dirs: BTreeSet<String>,
@@ -298,7 +357,7 @@ impl MemFs {
     }
     fn install_regular(&mut self, path: &str, data: Vec<u8>, mode: u32, uid: u32, gid: u32) {
         let size = data.len() as u64;
-        let meta = Meta { size, blocks: size.div_ceil(512), is_dir: false,
+        let meta = Meta { times: FileTimes::created(), size, blocks: size.div_ceil(512), is_dir: false,
             mode: 0o100000 | (mode & 0o7777), ino: NEXT_RAM_INO.fetch_add(1, Ordering::Relaxed),
             uid, gid, nlink: 1 };
         let file = FileHandle::new(meta, FileData::Ram(data));
@@ -308,6 +367,7 @@ impl MemFs {
 
     fn new(dirs: BTreeSet<String>) -> Self {
         Self {
+            path_times: BTreeMap::new(),
             files: BTreeMap::new(),
             special: BTreeMap::new(),
             dirs,
@@ -856,7 +916,7 @@ impl FileSystem {
         let fs = self.overlay().lock();
         let target = fs.symlinks.get(path)?;
         let (uid, gid) = fs.owners.get(path).copied().unwrap_or_default();
-        Some(Meta { size: target.len() as u64, is_dir: false, mode: 0o120777,
+        Some(Meta { times: fs.path_times.get(path).copied().unwrap_or_default(), size: target.len() as u64, is_dir: false, mode: 0o120777,
             ino: hash_path(path), blocks: 0, uid, gid, nlink: 1 })
     }
 
@@ -873,6 +933,7 @@ impl FileSystem {
         let default_mode = if is_dir && self.0.is_none() && matches!(path, "/tmp" | "/var/tmp") { 0o1777 } else if is_dir { 0o755 } else { 0o644 };
         let perm = overlay.modes.get(path).copied().unwrap_or(default_mode);
         Meta {
+            times: overlay.path_times.get(path).copied().unwrap_or_default(),
             size,
             is_dir,
             mode: if is_dir {
@@ -925,6 +986,22 @@ impl FileSystem {
         Some(file)
     }
 
+    /// Regular and special inodes own their timestamps. Directory and symlink
+    /// namespace entries store them with the other overlay attributes.
+    pub fn set_times(&self, path: &str, update: &TimeUpdate, cred: &crate::cred::Cred) -> AxResult {
+        self.require_overlay_mutation()?;
+        let symlink = self.symlink_metadata(path);
+        if symlink.is_none() {
+            if let Some(file) = self.open_file(path) { return file.set_times(update, cred); }
+            if let Some(node) = self.special_node(path) { return node.set_times(update, cred); }
+        }
+        let mut meta = symlink.or_else(|| self.metadata(path)).ok_or(AxError::NotFound)?;
+        let mut fs = self.overlay().lock();
+        update.apply(&mut meta, fs.flags(path), cred)?;
+        fs.path_times.insert(path.into(), meta.times);
+        Ok(())
+    }
+
     pub fn special_node(&self, path: &str) -> Option<Arc<SpecialNode>> {
         self.overlay().lock().special.get(path).cloned()
     }
@@ -933,6 +1010,7 @@ impl FileSystem {
         if let Some((volume, relative)) = self.vfat_path(path) {
             let (is_dir, size) = volume.metadata(relative)?;
             return Some(Meta {
+                times: FileTimes::default(),
                 size,
                 is_dir,
                 mode: match (is_dir, volume.writable()) {
@@ -1302,6 +1380,7 @@ impl FileSystem {
         if special.is_some() || removed_link || removed_file.is_some() || removed_base {
             overlay.modes.remove(path);
             overlay.owners.remove(path);
+            overlay.path_times.remove(path);
             return true;
         }
         false
@@ -1324,6 +1403,7 @@ impl FileSystem {
         }
         g.dir_flags.remove(path);
         g.dirs.remove(path);
+        g.path_times.remove(path);
         true
     }
 
@@ -1395,6 +1475,7 @@ impl FileSystem {
         move_dir_entries(&mut g.symlinks, old, new);
         move_dir_entries(&mut g.modes, old, new);
         move_dir_entries(&mut g.owners, old, new);
+        move_dir_entries(&mut g.path_times, old, new);
         Ok(())
     }
 

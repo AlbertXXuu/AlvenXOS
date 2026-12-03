@@ -444,7 +444,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_GETRUSAGE  => sys_getrusage(args[0], args[1]),
         SYS_SYSLOG     => sys_syslog(args[0] as i32, args[1], args[2] as i32),
         SYS_SYSINFO    => sys_sysinfo(args[0]),
-        SYS_UTIMENSAT  => Ok(0),
+        SYS_UTIMENSAT  => sys_utimensat(args[0], args[1], args[2], args[3]),
 
         // Signal
         SYS_KILL          => sys_kill(args[0], args[1]),
@@ -4022,6 +4022,7 @@ const S_IFSOCK: u32 = 0o140000;
 
 #[derive(Clone, Copy)]
 struct StatInfo {
+    times: memfs::FileTimes,
     ino: u64,
     mode: u32,
     nlink: u32,
@@ -4035,7 +4036,6 @@ struct StatInfo {
 /// Encode the Linux asm-generic `struct stat` (128 bytes, riscv64).
 fn encode_stat(info: StatInfo) -> [u8; 128] {
     let mut buf = [0u8; 128];
-    let now = axhal::time::wall_time().as_secs() as i64;
     buf[8..16].copy_from_slice(&info.ino.to_le_bytes());
     buf[16..20].copy_from_slice(&info.mode.to_le_bytes());
     buf[20..24].copy_from_slice(&info.nlink.to_le_bytes());
@@ -4045,8 +4045,9 @@ fn encode_stat(info: StatInfo) -> [u8; 128] {
     buf[48..56].copy_from_slice(&(info.size as i64).to_le_bytes());
     buf[56..60].copy_from_slice(&4096i32.to_le_bytes());
     buf[64..72].copy_from_slice(&(info.blocks as i64).to_le_bytes());
-    for off in [72usize, 88, 104] {
-        buf[off..off + 8].copy_from_slice(&now.to_le_bytes());
+    for (off,(sec,nsec)) in [(72usize, info.times.access), (88, info.times.modify), (104, info.times.change)] {
+        buf[off..off + 8].copy_from_slice(&sec.to_le_bytes());
+        buf[off + 8..off + 16].copy_from_slice(&i64::from(nsec).to_le_bytes());
     }
     buf
 }
@@ -4068,6 +4069,7 @@ fn stat_for_path(
     // 阶段 8: a `/proc` pseudo file exists even though no filesystem has it.
     if let Some(entry) = crate::procfs::lookup(guard, path) {
         return Ok(StatInfo {
+            times: memfs::FileTimes::default(),
             ino: file_system.ino(path),
             mode: if entry.is_dir {
                 S_IFDIR | 0o555
@@ -4088,6 +4090,7 @@ fn stat_for_path(
 
 fn stat_from_meta(m: memfs::Meta) -> StatInfo {
     StatInfo {
+        times: m.times,
         ino: m.ino,
         mode: m.mode,
         nlink: m.nlink,
@@ -4101,7 +4104,7 @@ fn stat_from_meta(m: memfs::Meta) -> StatInfo {
 
 fn stat_special(node: &memfs::SpecialNode) -> StatInfo {
     let m = node.metadata();
-    StatInfo { ino: m.ino, mode: m.mode, nlink: node.links.load(Ordering::Relaxed),
+    StatInfo { times: m.times, ino: m.ino, mode: m.mode, nlink: node.links.load(Ordering::Relaxed),
         uid: m.uid, gid: m.gid, size: 0, blocks: 0, rdev: node.device as u64 }
 }
 
@@ -4115,6 +4118,7 @@ fn stat_for_fd(
     match &entry.kind {
         FdKind::SpecialPath | FdKind::File | FdKind::Dir => stat_for_path(guard, &entry.path, &entry.file_system),
         FdKind::Stdout | FdKind::StdErr => Ok(StatInfo {
+            times: memfs::FileTimes::default(),
             ino: 0x100 + fd as u64,
             mode: S_IFCHR | 0o666,
             nlink: 1,
@@ -4128,6 +4132,7 @@ fn stat_for_fd(
         FdKind::Char(node) => Ok(char_stat(node)),
         FdKind::Block(node) => Ok(block_stat(node)),
         FdKind::SocketPair { .. } => Ok(StatInfo {
+            times: memfs::FileTimes::default(),
             ino: 0x400 + fd as u64,
             mode: S_IFSOCK | 0o600,
             nlink: 1,
@@ -4138,6 +4143,7 @@ fn stat_for_fd(
             rdev: 0,
         }),
         FdKind::PipeRead(pipe) | FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe) => Ok(StatInfo {
+            times: memfs::FileTimes::default(),
             ino: pipe.ino,
             mode: S_IFIFO | 0o600,
             nlink: 1,
@@ -4148,6 +4154,7 @@ fn stat_for_fd(
             rdev: 0,
         }),
         FdKind::Epoll(_) => Ok(StatInfo {
+            times: memfs::FileTimes::default(),
             ino: 0x500,
             mode: 0o600,
             nlink: 1,
@@ -4158,6 +4165,7 @@ fn stat_for_fd(
             rdev: 0,
         }),
         FdKind::Stdin => Ok(StatInfo {
+            times: memfs::FileTimes::default(),
             ino: 0x100 + fd as u64,
             mode: S_IFCHR | 0o666,
             nlink: 1,
@@ -4170,6 +4178,7 @@ fn stat_for_fd(
         // 维度四：三个 anon_inode 类型（`eventfd`/`timerfd`/`signalfd`/`epoll`）。
         FdKind::EventFd(_) | FdKind::TimerFd(_) | FdKind::SignalFd(_) | FdKind::Epoll(_) => {
             Ok(StatInfo {
+                times: memfs::FileTimes::default(),
                 ino: 0x500 + fd as u64,
                 mode: S_IFREG | 0o600,
                 nlink: 1,
@@ -4184,12 +4193,13 @@ fn stat_for_fd(
 }
 
 fn char_stat(node: &crate::drivers::chardev::CharNode) -> StatInfo {
-    StatInfo { ino: 0x10000 + node.rdev(), mode: S_IFCHR | 0o666, nlink: 1,
+    StatInfo { times: memfs::FileTimes::default(), ino: 0x10000 + node.rdev(), mode: S_IFCHR | 0o666, nlink: 1,
         uid: 0, gid: 0, size: 0, blocks: 0, rdev: node.rdev() }
 }
 
 fn block_stat(node: &crate::drivers::blockdev::BlockNode) -> StatInfo {
     StatInfo {
+        times: memfs::FileTimes::default(),
         ino: 0x300 + u64::from(node.minor),
         mode: S_IFBLK | 0o660,
         nlink: 1,
@@ -4235,6 +4245,7 @@ fn sys_fstat(fd: usize, stat_ptr: usize) -> AxResult<isize> {
         None => {
             if guard.fd_table.lock().get_socket(fd).is_some() {
                 StatInfo {
+                    times: memfs::FileTimes::default(),
                     ino: 0x300 + fd as u64,
                     mode: S_IFSOCK | 0o600,
                     nlink: 1,
@@ -4301,8 +4312,6 @@ fn sys_statx(
         let guard = pcb.lock();
         stat_for_path(&guard, &path, &path.file_system)?
     };
-    let now = axhal::time::wall_time().as_secs() as i64;
-
     let mut buf = [0u8; 256];
     buf[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // STATX_BASIC_STATS
     buf[4..8].copy_from_slice(&4096u32.to_le_bytes());
@@ -4316,12 +4325,71 @@ fn sys_statx(
     buf[32..40].copy_from_slice(&info.ino.to_le_bytes());
     buf[40..48].copy_from_slice(&info.size.to_le_bytes());
     buf[48..56].copy_from_slice(&info.blocks.to_le_bytes());
-    for off in [64usize, 80, 96, 112] {
-        buf[off..off + 8].copy_from_slice(&now.to_le_bytes());
+    for (off,(sec,nsec)) in [(64usize, info.times.access), (96, info.times.change), (112, info.times.modify)] {
+        buf[off..off + 8].copy_from_slice(&sec.to_le_bytes());
+        buf[off + 8..off + 12].copy_from_slice(&nsec.to_le_bytes());
     }
 
     let guard = pcb.lock();
     write_user_bytes(&guard, buf_ptr, &buf)?;
+    Ok(0)
+}
+
+fn sys_utimensat(dirfd: usize, path_ptr: usize, times_ptr: usize, flags: usize) -> AxResult<isize> {
+    const NOFOLLOW: usize = 0x100;
+    const EMPTY_PATH: usize = 0x1000;
+    const NOW: i64 = (1 << 30) - 1;
+    const OMIT: i64 = (1 << 30) - 2;
+    let pcb = current_pcb();
+    let now = memfs::timestamp();
+    let mut times = [Some(now); 2];
+    let mut both_now = true;
+    if times_ptr != 0 {
+        let raw = read_user_vec(&pcb.lock(), times_ptr, 32)?;
+        for (i, spec) in raw.chunks_exact(16).enumerate() {
+            let sec = i64::from_le_bytes(spec[..8].try_into().unwrap());
+            let nsec = i64::from_le_bytes(spec[8..].try_into().unwrap());
+            both_now &= nsec == NOW;
+            times[i] = match nsec {
+                NOW => Some(now),
+                OMIT => None,
+                0..1_000_000_000 => Some((sec, nsec as u32)),
+                _ => return Err(AxError::InvalidInput),
+            };
+        }
+        if times == [None, None] { return Ok(0); }
+    }
+
+    let cred = pcb.lock().model.cred;
+    if flags & !(NOFOLLOW | EMPTY_PATH) != 0 { return Err(AxError::InvalidInput); }
+    let update = memfs::TimeUpdate { times, now, both_now };
+    let path = if path_ptr == 0 {
+        if flags != 0 { return Err(AxError::InvalidInput); }
+        String::new()
+    } else {
+        let name = read_user_string(&pcb.lock(), path_ptr, 4096)?;
+        if name.is_empty() && flags & EMPTY_PATH == 0 { return Err(AxError::NotFound); }
+        name
+    };
+    if path.is_empty() && dirfd as isize != AT_FDCWD {
+        let entry = fd_entry_of(dirfd)?;
+        entry.file_system.require_writable()?;
+        if entry.flags & process::O_PATH != 0 && path_ptr == 0 { return Err(AxError::BadFileDescriptor); }
+        if let Some(file) = entry.file {
+            file.set_times(&update, &cred)?;
+            return Ok(0);
+        }
+        if let Some(node) = entry.special {
+            node.set_times(&update, &cred)?;
+            return Ok(0);
+        }
+        if !matches!(entry.kind, FdKind::Dir | FdKind::File) { return Err(AxError::OperationNotSupported); }
+        entry.file_system.set_times(&entry.path, &update, &cred)?;
+    } else {
+        if path_ptr == 0 { return Err(AxError::BadFileDescriptor); }
+        let path = resolve_at_with(dirfd, if path.is_empty() { "." } else { &path }, flags & NOFOLLOW == 0)?;
+        path.file_system.set_times(&path, &update, &cred)?;
+    }
     Ok(0)
 }
 
@@ -5545,7 +5613,7 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize) -> AxResul
     let cmd = op & 0x7f;
 
     if !matches!(cmd, FUTEX_WAIT | FUTEX_WAIT_BITSET | FUTEX_WAKE | FUTEX_WAKE_BITSET) {
-        return Err(AxError::Unsupported);
+        return Err(AxError::OperationNotSupported);
     }
     if uaddr % core::mem::align_of::<u32>() != 0 {
         return Err(AxError::InvalidInput);
