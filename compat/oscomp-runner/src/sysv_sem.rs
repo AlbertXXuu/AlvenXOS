@@ -1,6 +1,6 @@
 //! System V semaphore sets and the shared undo lists used by CLONE_SYSVSEM.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -52,14 +52,16 @@ static TABLE: Mutex<Table> = Mutex::new(Table {
     undo: BTreeMap::new(),
 });
 
-struct Changes {
-    version: AtomicUsize,
+struct Completion {
+    status: Mutex<Option<AxResult<()>>>,
+    done: AtomicBool,
     queue: Arc<axtask::WaitQueue>,
 }
 
-impl Changes {
-    fn publish(&self) {
-        self.version.fetch_add(1, Ordering::Release);
+impl Completion {
+    fn finish(&self, result: AxResult<()>) {
+        *self.status.lock() = Some(result);
+        self.done.store(true, Ordering::Release);
         self.queue.notify_all(false);
     }
 }
@@ -68,8 +70,6 @@ impl Changes {
 struct Semaphore {
     value: i32,
     pid: i32,
-    waiting_decrease: usize,
-    waiting_zero: usize,
 }
 
 struct Set {
@@ -83,7 +83,7 @@ struct Set {
     otime: u64,
     ctime: u64,
     sems: Vec<Semaphore>,
-    changes: Arc<Changes>,
+    waiting: VecDeque<Waiting>,
 }
 
 impl Set {
@@ -223,10 +223,7 @@ pub fn semget(key: i32, n: i32, flags: usize) -> AxResult<isize> {
             ctime: now(),
             otime: 0,
             sems,
-            changes: Arc::new(Changes {
-                version: AtomicUsize::new(0),
-                queue: Arc::new(axtask::WaitQueue::new()),
-            }),
+            waiting: VecDeque::new(),
         },
     );
     Ok(id as isize)
@@ -258,6 +255,7 @@ impl Drop for UndoOwner {
     fn drop(&mut self) {
         let mut table = TABLE.lock();
         let pid = self.last_pid.load(Ordering::Relaxed);
+        let mut changed = BTreeSet::new();
         let Table { sets, undo, .. } = &mut *table;
         // Undo is applied only when the last task sharing this list exits.
         undo.retain(|&(id, num, owner), delta| {
@@ -272,10 +270,13 @@ impl Drop for UndoOwner {
                 sem.value = (sem.value + *delta).clamp(0, SEMVMX);
                 sem.pid = pid;
                 set.otime = now();
-                set.changes.publish();
+                changed.insert(id);
             }
             false
         });
+        for id in changed {
+            grant_waiters(&mut table, id);
+        }
     }
 }
 
@@ -341,7 +342,9 @@ pub fn semctl(id: i32, num: i32, command: usize, arg: usize) -> AxResult<isize> 
             let removed = table.sets.remove(&((id as u16) & SLOT_MASK)).unwrap();
             table.total -= removed.sems.len();
             table.undo.retain(|&(sid, _, _), _| sid != id);
-            removed.changes.publish();
+            for waiter in removed.waiting {
+                waiter.completion.finish(Err(LinuxError::EIDRM.into()));
+            }
             Ok(0)
         }
         IPC_STAT | SEM_STAT | SEM_STAT_ANY => {
@@ -402,8 +405,8 @@ pub fn semctl(id: i32, num: i32, command: usize, arg: usize) -> AxResult<isize> 
                 sem.pid = pid;
             }
             set.ctime = now();
-            set.changes.publish();
             table.undo.retain(|&(sid, _, _), _| sid != id);
+            grant_waiters(&mut table, id);
             Ok(0)
         }
         GETPID | GETVAL | GETNCNT | GETZCNT | SETVAL => {
@@ -415,8 +418,13 @@ pub fn semctl(id: i32, num: i32, command: usize, arg: usize) -> AxResult<isize> 
             match cmd {
                 GETPID => Ok(sem.pid as isize),
                 GETVAL => Ok(sem.value as isize),
-                GETNCNT => Ok(sem.waiting_decrease as isize),
-                GETZCNT => Ok(sem.waiting_zero as isize),
+                GETNCNT | GETZCNT => Ok(set
+                    .waiting
+                    .iter()
+                    .filter(|w| {
+                        i32::from(w.blocked.num) == num && w.blocked.zero == (cmd == GETZCNT)
+                    })
+                    .count() as isize),
                 _ => {
                     let value = arg as i32;
                     if !(0..=SEMVMX).contains(&value) {
@@ -425,10 +433,10 @@ pub fn semctl(id: i32, num: i32, command: usize, arg: usize) -> AxResult<isize> 
                     sem.value = value;
                     sem.pid = pid;
                     set.ctime = now();
-                    set.changes.publish();
                     table
                         .undo
                         .retain(|&(sid, n, _), _| sid != id || i32::from(n) != num);
+                    grant_waiters(&mut table, id);
                     Ok(0)
                 }
             }
@@ -444,14 +452,60 @@ struct Op {
     flags: u16,
 }
 
-struct Wait {
+struct Blocked {
     num: u16,
     zero: bool,
-    changes: Arc<Changes>,
-    version: usize,
+}
+struct Waiting {
+    ops: Vec<Op>,
+    pid: i32,
+    owner: usize,
+    blocked: Blocked,
+    completion: Arc<Completion>,
 }
 
-fn apply(table: &mut Table, id: i32, ops: &[Op], pid: i32, owner: usize) -> AxResult<Option<Wait>> {
+/// Complete eligible requests while the publishing operation still holds the
+/// set lock, before a later caller can consume the newly available resources.
+fn grant_waiters(table: &mut Table, id: i32) {
+    let mut pending = core::mem::take(
+        &mut table
+            .sets
+            .get_mut(&((id as u16) & SLOT_MASK))
+            .unwrap()
+            .waiting,
+    );
+    let mut index = 0;
+    while index < pending.len() {
+        let w = &mut pending[index];
+        match apply(table, id, &w.ops, w.pid, w.owner) {
+            Ok(Some(blocked)) => {
+                w.blocked = blocked;
+                index += 1;
+            }
+            result => {
+                let w = pending.remove(index).unwrap();
+                // A granted modifying operation can enable an earlier waiter.
+                if result.is_ok() && w.ops.iter().any(|o| o.delta != 0) {
+                    index = 0;
+                }
+                w.completion.finish(result.map(|_| ()));
+            }
+        }
+    }
+    table
+        .sets
+        .get_mut(&((id as u16) & SLOT_MASK))
+        .unwrap()
+        .waiting = pending;
+}
+
+fn apply(
+    table: &mut Table,
+    id: i32,
+    ops: &[Op],
+    pid: i32,
+    owner: usize,
+) -> AxResult<Option<Blocked>> {
     let Table { sets, undo, .. } = table;
     let set = sets
         .get_mut(&((id as u16) & SLOT_MASK))
@@ -471,17 +525,9 @@ fn apply(table: &mut Table, id: i32, ops: &[Op], pid: i32, owner: usize) -> AxRe
             if op.flags & IPC_NOWAIT != 0 {
                 return Err(AxError::WouldBlock);
             }
-            let blocked = &mut set.sems[usize::from(op.num)];
-            if op.delta == 0 {
-                blocked.waiting_zero += 1;
-            } else {
-                blocked.waiting_decrease += 1;
-            }
-            return Ok(Some(Wait {
+            return Ok(Some(Blocked {
                 num: op.num,
                 zero: op.delta == 0,
-                changes: set.changes.clone(),
-                version: set.changes.version.load(Ordering::Acquire),
             }));
         }
         if next > SEMVMX {
@@ -507,9 +553,6 @@ fn apply(table: &mut Table, id: i32, ops: &[Op], pid: i32, owner: usize) -> AxRe
         }
     }
     set.otime = now();
-    if ops.iter().any(|s| s.delta != 0) {
-        set.changes.publish();
-    }
     Ok(None)
 }
 
@@ -563,47 +606,65 @@ pub fn semop(id: i32, ptr: usize, n: usize, timeout: usize) -> AxResult<isize> {
             4
         },
     )?;
+    let Some(blocked) = apply(&mut table, id, &ops, pid, owner)? else {
+        if ops.iter().any(|o| o.delta != 0) {
+            grant_waiters(&mut table, id);
+        }
+        return Ok(0);
+    };
+    let completion = Arc::new(Completion {
+        status: Mutex::new(None),
+        done: AtomicBool::new(false),
+        queue: Arc::new(axtask::WaitQueue::new()),
+    });
+    get_set(&mut table, id)?.waiting.push_back(Waiting {
+        ops,
+        pid,
+        owner,
+        blocked,
+        completion: completion.clone(),
+    });
+    drop(table);
+
+    let interrupted = Arc::new(AtomicBool::new(false));
     loop {
-        let Some(wait) = apply(&mut table, id, &ops, pid, owner)? else {
-            return Ok(0);
-        };
-        drop(table);
-        let interrupted = Arc::new(AtomicBool::new(false));
+        interrupted.store(false, Ordering::Release);
         pending.lock().io_sleep = Some(process::IoSleep {
-            queue: wait.changes.queue.clone(),
+            queue: completion.queue.clone(),
             task: task_ref.clone(),
             interrupted: interrupted.clone(),
         });
         let has_signal =
             || task::pending_group_exit_code().is_some() || task::has_interrupting_signal();
         if !has_signal() {
-            let unchanged = || {
-                wait.changes.version.load(Ordering::Acquire) == wait.version
-                    && !interrupted.load(Ordering::Acquire)
-            };
+            let waiting =
+                || !completion.done.load(Ordering::Acquire) && !interrupted.load(Ordering::Acquire);
             match deadline {
                 Some(end) => {
-                    let left = end.saturating_sub(axhal::time::monotonic_time());
-                    wait.changes.queue.wait_timeout_if(left, unchanged);
+                    completion.queue.wait_timeout_if(
+                        end.saturating_sub(axhal::time::monotonic_time()),
+                        waiting,
+                    );
                 }
-                None => wait.changes.queue.wait_if(unchanged),
+                None => completion.queue.wait_if(waiting),
             }
         }
         pending.lock().io_sleep = None;
         let signal = has_signal();
-        table = TABLE.lock();
-        let set = get_set(&mut table, id).map_err(|_| LinuxError::EIDRM)?;
-        let sem = &mut set.sems[usize::from(wait.num)];
-        if wait.zero {
-            sem.waiting_zero -= 1;
-        } else {
-            sem.waiting_decrease -= 1;
+        let mut table = TABLE.lock();
+        if let Some(result) = completion.status.lock().take() {
+            return result.map(|_| 0);
         }
-        if signal {
-            return Err(LinuxError::EINTR.into());
-        }
-        if deadline.is_some_and(|end| axhal::time::monotonic_time() >= end) {
-            return Err(AxError::WouldBlock);
+        let timeout = deadline.is_some_and(|end| axhal::time::monotonic_time() >= end);
+        if signal || timeout {
+            get_set(&mut table, id)?
+                .waiting
+                .retain(|w| !Arc::ptr_eq(&w.completion, &completion));
+            return Err(if signal {
+                LinuxError::EINTR.into()
+            } else {
+                AxError::WouldBlock
+            });
         }
     }
 }
