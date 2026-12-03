@@ -2628,9 +2628,14 @@ fn wait_on_pipe(queue: &axtask::WaitQueue, generation: &AtomicUsize, observed: u
     Ok(())
 }
 
-/// Small writes up to PIPE_BUF enter a pipe together. A nonblocking larger
-/// write may transfer the available portion, or return EAGAIN when full.
-fn write_pipe(pipe: &process::MemPipe, flags: u32, data: &[u8]) -> AxResult<isize> {
+/// Writes up to the pipe's atomic limit must fit together. Stream sockets
+/// use a zero limit and may fill the remaining buffer with a partial write.
+fn write_buffered_stream(
+    pipe: &process::MemPipe,
+    flags: u32,
+    data: &[u8],
+    atomic_limit: usize,
+) -> AxResult<isize> {
     let mut written = 0;
     while written < data.len() {
         let generation = pipe.write_generation.load(Ordering::Acquire);
@@ -2642,7 +2647,7 @@ fn write_pipe(pipe: &process::MemPipe, flags: u32, data: &[u8]) -> AxResult<isiz
         }
         let available = pipe.capacity().saturating_sub(queue.len());
         let remaining = data.len() - written;
-        if available > 0 && (data.len() > PAGE_SIZE_4K || remaining <= available) {
+        if available > 0 && (data.len() > atomic_limit || remaining <= available) {
             let n = available.min(remaining);
             if queue.try_reserve(n).is_err() {
                 return if written == 0 { Err(AxError::NoMemory) } else { Ok(written as isize) };
@@ -2692,7 +2697,9 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             Ok(received as isize)
         }
         FdKind::Dir => Err(AxError::IsADirectory),
-        FdKind::PipeRead(pipe) | FdKind::PipeReadWrite(pipe) => {
+        FdKind::PipeRead(pipe)
+        | FdKind::PipeReadWrite(pipe)
+        | FdKind::SocketPair { rx: pipe, .. } => {
             let data = loop {
                 let generation = pipe.read_generation.load(Ordering::Acquire);
                 let mut q = pipe.buffer.lock();
@@ -2723,33 +2730,6 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             Ok(data.len() as isize)
         }
         FdKind::PipeWrite(_) | FdKind::SpecialPath => Err(AxError::BadFileDescriptor),
-        FdKind::SocketPair { rx, .. } => {
-            let data = loop {
-                let mut q = rx.buffer.lock();
-                if !q.is_empty() {
-                    let mut out = Vec::with_capacity(count.min(q.len()));
-                    while out.len() < count {
-                        match q.pop_front() {
-                            Some(b) => out.push(b),
-                            None => break,
-                        }
-                    }
-                    break out;
-                }
-                if rx.writers.load(Ordering::Acquire) == 0 {
-                    break Vec::new();
-                }
-                drop(q);
-                if crate::task::pending_group_exit_code().is_some() {
-                    return Err(linux_err(LinuxError::EINTR));
-                }
-                axtask::yield_now();
-            };
-            let pcb = current_pcb();
-            let guard = pcb.lock();
-            write_user_bytes(&guard, buf_ptr, &data)?;
-            Ok(data.len() as isize)
-        }
         FdKind::Stdout | FdKind::StdErr => Err(AxError::BadFileDescriptor),
         // 阶段 8：字符设备 —— 读到什么由驱动决定（EOF / 全零 / 随机字节 /
         // 串口输入），见 `crate::drivers::chardev`。
@@ -3283,14 +3263,11 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         }
         FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe) => {
             drop(pcb_guard);
-            write_pipe(&pipe, entry.flags, &buf)
+            write_buffered_stream(&pipe, entry.flags, &buf, PAGE_SIZE_4K)
         }
         FdKind::SocketPair { tx, .. } => {
-            if tx.readers.load(Ordering::Acquire) == 0 {
-                return Err(AxError::BrokenPipe);
-            }
-            tx.buffer.lock().extend(buf.iter().copied());
-            Ok(buf.len() as isize)
+            drop(pcb_guard);
+            write_buffered_stream(&tx, entry.flags, &buf, 0)
         }
         FdKind::File => {
             if entry.flags & O_WRONLY as u32 == 0 && entry.flags & O_RDWR as u32 == 0 {
@@ -3364,7 +3341,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
         }
         Ok(process::FdEntry { kind: FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe), flags, .. }) => {
             let (iovecs, count) = positioned_iovecs(iov_ptr, iovcnt, 0)?;
-            return write_pipe(&pipe, flags, &gather_vector_data(&iovecs, count)?);
+            return write_buffered_stream(&pipe, flags, &gather_vector_data(&iovecs, count)?, PAGE_SIZE_4K);
         }
         Ok(_) => None,
         Err(_) => Some(crate::net::Socket::from_fd(fd)?),
@@ -7408,13 +7385,13 @@ fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
             }
         }
         FdKind::SocketPair { rx, tx } => {
-            if !rx.buffer.lock().is_empty() {
+            if !rx.buffer.lock().is_empty() || rx.writers.load(Ordering::Acquire) == 0 {
                 rev |= POLLIN;
             }
             if rx.writers.load(Ordering::Acquire) == 0 {
                 rev |= POLLHUP;
             }
-            if tx.readers.load(Ordering::Acquire) != 0 {
+            if tx.readers.load(Ordering::Acquire) != 0 && tx.buffer.lock().len() < tx.capacity() {
                 rev |= POLLOUT;
             }
         }

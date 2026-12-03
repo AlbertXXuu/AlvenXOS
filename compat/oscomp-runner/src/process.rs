@@ -463,8 +463,12 @@ impl FdKind {
                 if p.writers.fetch_sub(1, Ordering::AcqRel) == 1 { p.notify_readers(); }
             }
             FdKind::SocketPair { rx, tx } => {
-                rx.readers.fetch_sub(1, Ordering::Relaxed);
-                tx.writers.fetch_sub(1, Ordering::Relaxed);
+                if rx.readers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    rx.notify_writers();
+                }
+                if tx.writers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    tx.notify_readers();
+                }
             }
             _ => {}
         }
