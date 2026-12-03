@@ -108,6 +108,7 @@ fn run_elf_test_inner(
     let envp: alloc::vec::Vec<String> = alloc::vec![
         format!("PATH=/bin:/usr/bin:/sbin:/usr/sbin:{libc_root}:{libc_root}/ltp/testcases/bin"),
         format!("LD_LIBRARY_PATH={libraries}"),
+        format!("LTPROOT={libc_root}/ltp"),
         String::from("HOME=/"),
         String::from("TERM=console"),
         String::from("USER=root"),
