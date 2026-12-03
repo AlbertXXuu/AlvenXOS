@@ -1259,14 +1259,20 @@ pub fn account_cpu_time(user: bool, ticks: u64) {
     };
     let pcb = process::process_manager().lock().get(pid);
     if let Some(pcb) = pcb {
-        let mut p = pcb.lock();
-        if user {
-            p.model.utime_ticks += ticks;
-            p.thread_group.lock().cpu_user += ticks;
-        } else {
-            p.model.stime_ticks += ticks;
-            p.thread_group.lock().cpu_system += ticks;
-        }
+        let group = {
+            let mut p = pcb.lock();
+            if user { p.model.utime_ticks += ticks; } else { p.model.stime_ticks += ticks; }
+            p.thread_group.clone()
+        };
+        let (virtual_due, prof_due) = {
+            let mut tg = group.lock();
+            if user { tg.cpu_user += ticks; } else { tg.cpu_system += ticks; }
+            let delta = core::time::Duration::from_nanos(ticks.saturating_mul(crate::timer::TICK_INTERVAL_NANOS));
+            (user && tg.cpu_timers[0].charge(delta), tg.cpu_timers[1].charge(delta))
+        };
+        // Group selection may lock a PCB. Drop the accounting locks first.
+        if virtual_due { crate::timer::signal_group_timer(&group, SIGVTALRM); }
+        if prof_due { crate::timer::signal_group_timer(&group, SIGPROF); }
     }
 }
 

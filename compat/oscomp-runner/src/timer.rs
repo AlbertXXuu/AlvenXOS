@@ -17,6 +17,31 @@ use core::time::Duration;
 
 use crate::process::{self, Pid, ProcessState, ThreadGroup};
 
+/// A CPU timer belongs to the thread group. Its remaining value changes
+/// only when the scheduler accounts the applicable execution time.
+#[derive(Clone, Copy, Default)]
+pub struct CpuTimer {
+    pub interval: Duration,
+    pub left: Duration,
+}
+
+impl CpuTimer {
+    pub fn charge(&mut self, elapsed: Duration) -> bool {
+        if self.left.is_zero() { return false; }
+        if self.left > elapsed {
+            self.left -= elapsed;
+            return false;
+        }
+        self.left = if self.interval.is_zero() { Duration::ZERO } else {
+            // ITIMER values have microsecond precision. Preserve phase and
+            // coalesce missed periods into one pending standard signal.
+            let overrun = (elapsed - self.left).as_micros() % self.interval.as_micros();
+            self.interval - Duration::from_micros(overrun as u64)
+        };
+        true
+    }
+}
+
 struct RealTimer {
     group: Weak<Mutex<ThreadGroup>>,
     expires: Duration,
@@ -91,14 +116,23 @@ fn real_timer_worker() {
             true
         });
         for group in expired.into_iter().filter_map(|group| group.upgrade()) {
-            signal_alarm(&group);
+            signal_group_timer(&group, crate::task::SIGALRM);
         }
     }
 }
 
-fn signal_alarm(group: &Arc<Mutex<ThreadGroup>>) {
+fn queue_timer_signal(pcb: &process::ProcessControlBlock, signo: i32) {
+    let mut pending = pcb.pending_signals.lock();
+    if !pending.contains(signo) {
+        const SI_KERNEL: i32 = 0x80;
+        pcb.model.rt_pending.lock().push(crate::cred::SigInfo::new(signo, SI_KERNEL, 0, 0, 0));
+        pending.add(signo);
+    }
+}
+
+pub(crate) fn signal_group_timer(group: &Arc<Mutex<ThreadGroup>>, signo: usize) {
     let members = group.lock().threads.clone();
-    let signal = crate::task::SIGALRM as i32;
+    let signal = signo as i32;
     let mut blocked_target = None;
     for tid in members {
         let target = { process::process_manager().lock().get(tid) };
@@ -108,7 +142,7 @@ fn signal_alarm(group: &Arc<Mutex<ThreadGroup>>) {
             continue;
         }
         if !pcb.signal_mask.lock().contains(signal) {
-            pcb.pending_signals.lock().add(signal);
+            queue_timer_signal(&pcb, signal);
             return;
         }
         blocked_target.get_or_insert_with(|| target.clone());
@@ -116,7 +150,7 @@ fn signal_alarm(group: &Arc<Mutex<ThreadGroup>>) {
     if let Some(target) = blocked_target {
         let pcb = target.lock();
         if pcb.state != ProcessState::Exited {
-            pcb.pending_signals.lock().add(signal);
+            queue_timer_signal(&pcb, signal);
         }
     }
 }

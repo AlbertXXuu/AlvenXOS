@@ -5397,11 +5397,8 @@ fn read_timeval_duration(bytes: &[u8]) -> AxResult<core::time::Duration> {
 fn sys_itimer(which: usize, new_ptr: Option<usize>, old_ptr: usize) -> AxResult<isize> {
     use core::time::Duration;
 
-    match which {
-        0 => (), // ITIMER_REAL uses the process's elapsed time.
-        1 | 2 => return Err(linux_err(LinuxError::EOPNOTSUPP)),
-        _ => return Err(AxError::InvalidInput),
-    }
+    if which > 2 { return Err(AxError::InvalidInput); }
+    if which != 0 { crate::task::flush_kernel_ticks(); }
     if new_ptr.is_none() && old_ptr == 0 {
         return Err(linux_err(LinuxError::EFAULT));
     }
@@ -5421,7 +5418,7 @@ fn sys_itimer(which: usize, new_ptr: Option<usize>, old_ptr: usize) -> AxResult<
             ))
         }
     };
-    crate::timer::update_real_timer(tgid, &group, next, |interval, left| {
+    let report = |interval: Duration, left: Duration| {
         if old_ptr == 0 {
             return Ok(());
         }
@@ -5431,7 +5428,17 @@ fn sys_itimer(which: usize, new_ptr: Option<usize>, old_ptr: usize) -> AxResult<
             slot[8..].copy_from_slice(&u64::from(value.subsec_micros()).to_le_bytes());
         }
         crate::uaccess::copy_to_user(&mut aspace.lock(), old_ptr, &bytes)
-    })?;
+    };
+    if which == 0 {
+        crate::timer::update_real_timer(tgid, &group, next, report)?;
+    } else {
+        let mut tg = group.lock();
+        let timer = &mut tg.cpu_timers[which - 1];
+        report(timer.interval, timer.left)?;
+        if let Some((interval, left)) = next {
+            *timer = crate::timer::CpuTimer { interval, left };
+        }
+    }
     Ok(0)
 }
 

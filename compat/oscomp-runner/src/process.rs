@@ -806,6 +806,8 @@ pub struct ThreadGroup {
     pub parent_tid: Pid,
     /// CPU ticks of the group (including retired threads) and of waited-for descendants.
     pub cpu_user: u64,
+    /// ITIMER_VIRTUAL and ITIMER_PROF, shared by threads and cleared on fork.
+    pub cpu_timers: [crate::timer::CpuTimer; 2],
     pub cpu_system: u64,
     pub child_user: u64,
     pub child_system: u64,
@@ -835,6 +837,7 @@ impl ThreadGroup {
             parent_signal,
             parent_tid,
             cpu_user: 0,
+            cpu_timers: [crate::timer::CpuTimer::default(); 2],
             cpu_system: 0,
             child_user: 0,
             child_system: 0,
