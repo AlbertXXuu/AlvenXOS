@@ -93,7 +93,7 @@ pub struct MemPipe {
     pub writers: AtomicUsize,
     pub reader_opens: AtomicUsize,
     pub writer_opens: AtomicUsize,
-    pub read_wait: axtask::WaitQueue,
+    pub read_wait: Arc<axtask::WaitQueue>,
     pub read_generation: AtomicUsize,
     pub write_wait: axtask::WaitQueue,
     pub write_generation: AtomicUsize,
@@ -112,7 +112,7 @@ impl MemPipe {
             writers: AtomicUsize::new(1),
             reader_opens: AtomicUsize::new(0),
             writer_opens: AtomicUsize::new(0),
-            read_wait: axtask::WaitQueue::new(),
+            read_wait: Arc::new(axtask::WaitQueue::new()),
             read_generation: AtomicUsize::new(0),
             write_wait: axtask::WaitQueue::new(),
             write_generation: AtomicUsize::new(0),
@@ -802,6 +802,50 @@ impl ExecBacking {
     }
 }
 
+/// Per-thread pending signal bitmap and the current interruptible I/O sleep.
+pub struct PendingSignals {
+    signals: axtask::SigSet,
+    pub io_sleep: Option<IoSleep>,
+}
+
+pub struct IoSleep {
+    pub queue: Arc<axtask::WaitQueue>,
+    pub task: axtask::WeakTaskRef,
+    pub interrupted: Arc<AtomicBool>,
+}
+
+impl Default for PendingSignals {
+    fn default() -> Self {
+        Self { signals: axtask::SigSet::new(), io_sleep: None }
+    }
+}
+
+impl core::ops::Deref for PendingSignals {
+    type Target = axtask::SigSet;
+    fn deref(&self) -> &Self::Target { &self.signals }
+}
+
+impl core::ops::DerefMut for PendingSignals {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.signals }
+}
+
+impl PendingSignals {
+    pub fn add(&mut self, signo: i32) -> bool {
+        let added = self.signals.add(signo);
+        self.interrupt_io();
+        added
+    }
+
+    pub fn interrupt_io(&self) {
+        if let Some(wait) = &self.io_sleep {
+            wait.interrupted.store(true, Ordering::Release);
+            if let Some(task) = wait.task.upgrade() {
+                wait.queue.notify_task(false, &task);
+            }
+        }
+    }
+}
+
 /// Process Control Block.
 pub struct ProcessControlBlock {
     pub pid: Pid,
@@ -885,7 +929,7 @@ pub struct ProcessControlBlock {
     /// Pending signals for this process.
     /// Mask restored by rt_sigreturn after rt_sigsuspend delivers a handler.
     pub suspend_saved_mask: Option<u64>,
-    pub pending_signals: Arc<Mutex<axtask::SigSet>>,
+    pub pending_signals: Arc<Mutex<PendingSignals>>,
     /// Signal stack info.
     pub sig_stack: Arc<Mutex<SigStackInfo>>,
 
@@ -2255,6 +2299,13 @@ pub fn request_group_exit(tgid: Pid, exit_code: i32) -> usize {
         alive
     };
 
+    if alive > 1 {
+        let threads = process_manager().lock().threads_of(tgid);
+        for (_, member) in threads {
+            member.lock().pending_signals.lock().interrupt_io();
+        }
+    }
+
     crate::trace_log!(
         "exit_group: tgid{} requested exit code={}, {} thread(s) to stop",
         tgid,
@@ -2502,7 +2553,7 @@ pub fn create_init_process(
         page_table_root: Arc::new(Mutex::new(page_table_root)),
         signal_actions: Arc::new(Mutex::new([SigAction::default(); MAX_SIGNUM])),
         signal_mask: Arc::new(Mutex::new(axtask::SigSet::new())),
-        pending_signals: Arc::new(Mutex::new(axtask::SigSet::new())),
+        pending_signals: Arc::new(Mutex::new(Default::default())),
         suspend_saved_mask: None,
         sig_stack: Arc::new(Mutex::new(SigStackInfo::default())),
         wait_queue: Arc::new(axtask::WaitQueue::new()),

@@ -782,7 +782,7 @@ fn sys_fork_with_stack(
         page_table_root: Arc::new(axstd::sync::Mutex::new(page_table_root)),
         signal_actions: Arc::new(axstd::sync::Mutex::new(*parent.signal_actions.lock())),
         signal_mask: Arc::new(axstd::sync::Mutex::new(parent.signal_mask.lock().clone())),
-        pending_signals: Arc::new(axstd::sync::Mutex::new(axtask::SigSet::new())),
+        pending_signals: Arc::new(axstd::sync::Mutex::new(Default::default())),
         suspend_saved_mask: None,
         sig_stack: Arc::new(axstd::sync::Mutex::new(*parent.sig_stack.lock())),
         wait_queue: Arc::new(axtask::WaitQueue::new()),
@@ -1035,7 +1035,7 @@ fn sys_clone(
             Arc::new(Mutex::new(*parent.signal_actions.lock()))
         },
         signal_mask: Arc::new(axstd::sync::Mutex::new(parent.signal_mask.lock().clone())),
-        pending_signals: Arc::new(axstd::sync::Mutex::new(axtask::SigSet::new())),
+        pending_signals: Arc::new(axstd::sync::Mutex::new(Default::default())),
         suspend_saved_mask: None,
         sig_stack: Arc::new(axstd::sync::Mutex::new(process::SigStackInfo::default())),
         // 线程共享 leader 的等待队列：`mark_exited` 唤醒的是父进程（TGID）挂在
@@ -2297,6 +2297,54 @@ fn with_poll_sigmask(
     result
 }
 
+/// A single local read endpoint can publish every event this caller watches,
+/// including the last writer closing. Other descriptor sets use the poll scan.
+fn poll_read_source(pcb: &Arc<Mutex<ProcessControlBlock>>, fds: &[u8])
+    -> Option<(Arc<process::MemPipe>, usize)>
+{
+    if fds.len() != POLLFD_SIZE { return None; }
+    let events = i16::from_le_bytes(fds[4..6].try_into().ok()?);
+    let read_events = SocketPoll::READ as i16 | SocketPoll::READ_HANG_UP as i16 | POLLIN;
+    if events & !read_events != 0 { return None; }
+    let fd = i32::from_le_bytes(fds[..4].try_into().ok()?);
+    let guard = pcb.lock();
+    let table = guard.fd_table.lock();
+    let source = match &table.get(usize::try_from(fd).ok()?)?.kind {
+        FdKind::PipeRead(p) | FdKind::PipeReadWrite(p) | FdKind::SocketPair { rx: p, .. } => p,
+        _ => return None,
+    };
+    Some((source.clone(), source.read_generation.load(Ordering::Acquire)))
+}
+
+/// Register before checking pending signals. A signal arriving before the
+/// atomic queue insertion sets the flag, and a later one wakes this exact TID.
+fn wait_poll_read(pcb: &Arc<Mutex<ProcessControlBlock>>, source: &process::MemPipe,
+    generation: usize, remaining: Option<core::time::Duration>)
+{
+    let interrupted = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let signals = {
+        let guard = pcb.lock();
+        let pending = guard.pending_signals.clone();
+        pending.lock().io_sleep = Some(process::IoSleep {
+            queue: source.read_wait.clone(),
+            task: guard.model.task_ref.clone(),
+            interrupted: interrupted.clone(),
+        });
+        pending
+    };
+    crate::task::stop_self_if_requested();
+    if crate::task::pending_group_exit_code().is_none() && !crate::task::has_interrupting_signal() {
+        let unchanged = || source.read_generation.load(Ordering::Acquire) == generation
+            && !interrupted.load(Ordering::Acquire);
+        if let Some(time) = remaining {
+            source.read_wait.wait_timeout_if(time, unchanged);
+        } else {
+            source.read_wait.wait_if(unchanged);
+        }
+    }
+    signals.lock().io_sleep = None;
+}
+
 fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize) -> AxResult<isize> {
     if nfds > process::MAX_FD {
         return Err(AxError::InvalidInput);
@@ -2317,6 +2365,7 @@ fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize) -> AxResult<isize>
     let mut fds = read_user_vec(&pcb.lock(), fds_ptr, nbytes)
         .map_err(|_| AxError::BadAddress)?;
     let result = loop {
+        let read_source = poll_read_source(&pcb, &fds);
         let mut ready = 0;
         let mut network_available = None;
         for entry in fds.chunks_exact_mut(POLLFD_SIZE) {
@@ -2337,15 +2386,15 @@ fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize) -> AxResult<isize>
             break Err(linux_err(LinuxError::EINTR));
         }
 
-        // Check state at each timer tick since the socket and pipe paths do
-        // not yet have a shared readiness wait queue.
         let elapsed = axhal::time::monotonic_time().saturating_sub(started);
-        let tick = core::time::Duration::from_nanos(crate::timer::TICK_INTERVAL_NANOS);
-        let sleep = timeout.map_or(tick, |limit| tick.min(limit.saturating_sub(elapsed)));
-        if sleep.is_zero() {
-            break Ok(0);
+        let remaining = timeout.map(|limit| limit.saturating_sub(elapsed));
+        if remaining.is_some_and(|time| time.is_zero()) { break Ok(0); }
+        if let Some((source, generation)) = read_source {
+            wait_poll_read(&pcb, &source, generation, remaining);
+        } else {
+            let tick = core::time::Duration::from_nanos(crate::timer::TICK_INTERVAL_NANOS);
+            axtask::sleep(remaining.map_or(tick, |time| time.min(tick)));
         }
-        axtask::sleep(sleep);
     };
 
     let guard = pcb.lock();
@@ -3559,7 +3608,7 @@ fn open_named_pipe(pipe: Arc<process::MemPipe>, flags: u32) -> AxResult<FdKind> 
     };
     if !nonblock && mode != O_RDWR && !had_peer {
         let (queue, generation) = if writer { (&pipe.write_wait, &pipe.write_generation) }
-            else { (&pipe.read_wait, &pipe.read_generation) };
+            else { (pipe.read_wait.as_ref(), &pipe.read_generation) };
         loop {
             let sequence = generation.load(Ordering::Acquire);
             if peers.load(Ordering::Acquire) != 0 || opens.load(Ordering::Acquire) != observed {

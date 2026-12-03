@@ -1083,6 +1083,7 @@ pub fn stop_group(tgid: Pid, signum: usize) {
                 continue;
             }
             g.model.stop_signal = signum;
+            g.pending_signals.lock().interrupt_io();
             g.model.stop_reported = false;
             g.state = process::ProcessState::Stopped;
             parent = Some(g.ppid);
@@ -1213,6 +1214,7 @@ pub fn ptrace_stop(target_tid: Pid, signum: usize) -> bool {
         let mut g = pcb.lock();
         g.model.ptrace.stop = crate::cred::TraceStop::Signal(signum);
         g.model.ptrace.stop_signal = signum;
+        g.pending_signals.lock().interrupt_io();
         g.state = process::ProcessState::Traced;
         g.ppid
     };

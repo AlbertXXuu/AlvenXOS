@@ -81,6 +81,17 @@ impl WaitQueue {
         self.cancel_events(crate::current(), false);
     }
 
+    /// Sleep if the condition is still true while holding the wait-queue lock.
+    /// The condition must only read state which cannot block.
+    pub fn wait_if(&self, condition: impl FnOnce() -> bool) {
+        let mut rq = current_run_queue::<NoPreemptIrqSave>();
+        let queue = self.queue.lock();
+        if condition() {
+            rq.blocked_resched(queue);
+            self.cancel_events(crate::current(), false);
+        }
+    }
+
     /// Waits once, if the predicate still holds under the queue lock.
     ///
     /// The predicate must neither block nor acquire a task mutex.
@@ -219,7 +230,7 @@ impl WaitQueue {
     ///
     /// If `resched` is true, the current task will be preempted when the
     /// preemption is enabled.
-    pub fn notify_task(&mut self, resched: bool, task: &AxTaskRef) -> bool {
+    pub fn notify_task(&self, resched: bool, task: &AxTaskRef) -> bool {
         let mut wq = self.queue.lock();
         if let Some(index) = wq.iter().position(|t| Arc::ptr_eq(t, task)) {
             unblock_one_task(wq.remove(index).unwrap(), resched);
