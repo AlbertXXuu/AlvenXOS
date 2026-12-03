@@ -3614,7 +3614,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         if !meta.allows(&pcb_guard.model.cred, access) { return Err(AxError::PermissionDenied); }
     }
     if meta.is_dir {
-        if flags & (O_WRONLY | O_RDWR) != 0 {
+        if flags & (O_WRONLY | O_RDWR | O_CREAT) != 0 && flags & process::O_PATH == 0 {
             return Err(AxError::IsADirectory);
         }
         let fd = fd_table
@@ -4009,6 +4009,7 @@ fn stat_for_path(
     file_system: &memfs::FileSystem,
 ) -> AxResult<StatInfo> {
     if let Some(node) = file_system.special_node(path) { return Ok(stat_special(&node)); }
+    if let Some(node) = crate::drivers::chardev::lookup(path) { return Ok(char_stat(node)); }
     if let Some(node) = crate::drivers::blockdev::lookup(path) {
         return Ok(block_stat(node));
     }
@@ -4067,16 +4068,7 @@ fn stat_for_fd(
             rdev: 0,
         }),
         // 阶段 8：真实的 `dev_t`，`ls -l /dev` 才能打印出 `1, 3`。
-        FdKind::Char(node) => Ok(StatInfo {
-            ino: 0x100 + fd as u64,
-            mode: S_IFCHR | 0o666,
-            nlink: 1,
-            uid: 0,
-            gid: 0,
-            size: 0,
-            blocks: 0,
-            rdev: node.rdev(),
-        }),
+        FdKind::Char(node) => Ok(char_stat(node)),
         FdKind::Block(node) => Ok(block_stat(node)),
         FdKind::SocketPair { .. } => Ok(StatInfo {
             ino: 0x400 + fd as u64,
@@ -4132,6 +4124,11 @@ fn stat_for_fd(
             })
         }
     }
+}
+
+fn char_stat(node: &crate::drivers::chardev::CharNode) -> StatInfo {
+    StatInfo { ino: 0x10000 + node.rdev(), mode: S_IFCHR | 0o666, nlink: 1,
+        uid: 0, gid: 0, size: 0, blocks: 0, rdev: node.rdev() }
 }
 
 fn block_stat(node: &crate::drivers::blockdev::BlockNode) -> StatInfo {
@@ -4465,8 +4462,11 @@ fn sys_mkdirat(dirfd: usize, path_ptr: usize, mode: usize) -> AxResult<isize> {
         let guard = pcb.lock();
         read_user_string(&guard, path_ptr, 4096)?
     };
-    let path = resolve_at(dirfd, &path)?;
-    if path.file_system.exists(&path) {
+    // mkdir creates the final directory even when the caller spells it "dir/".
+    let leaf = path.trim_end_matches('/');
+    let leaf = if leaf.is_empty() && !path.is_empty() { "/" } else { leaf };
+    let path = resolve_at_nofollow(dirfd, leaf)?;
+    if stat_for_path(&pcb.lock(), &path, &path.file_system).is_ok() {
         return Err(AxError::AlreadyExists);
     }
     path.file_system.require_writable()?;
