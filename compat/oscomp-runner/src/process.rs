@@ -1755,6 +1755,7 @@ pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_s
 pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signal: usize) {
     let (pid, tgid, group, fd_table, attachments) = {
         let mut guard = pcb.lock();
+        crate::task::release_current_thread_trap_page(&guard);
         let limit = guard.fd_table.lock().limit;
         let fd_table = core::mem::replace(
             &mut guard.fd_table,
@@ -1980,19 +1981,15 @@ pub mod layout {
     const THREAD_TRAP_CONTEXT_TOP: usize = 0x3F80_0000;
     const THREAD_TRAP_CONTEXT_SLOTS: usize = 0x800;
 
-    pub fn thread_trap_context(pid: usize) -> VirtAddr {
-        VirtAddr::from_usize(
-            THREAD_TRAP_CONTEXT_TOP - (pid % THREAD_TRAP_CONTEXT_SLOTS) * PAGE_SIZE_4K,
-        )
+    pub fn thread_trap_range() -> VirtAddrRange {
+        let end = VirtAddr::from_usize(THREAD_TRAP_CONTEXT_TOP + PAGE_SIZE_4K);
+        VirtAddrRange { start: end - THREAD_TRAP_CONTEXT_SLOTS * PAGE_SIZE_4K, end }
     }
 
     /// Reserved virtual ranges, in ascending address order.
     pub fn reserved_memory() -> [VirtAddrRange; 3] {
         [
-            VirtAddrRange {
-                start: thread_trap_context(THREAD_TRAP_CONTEXT_SLOTS - 1),
-                end: thread_trap_context(0) + PAGE_SIZE_4K,
-            },
+            thread_trap_range(),
             VirtAddrRange {
                 start: sigtrampoline(),
                 end: trap_context_base() + PAGE_SIZE_4K,

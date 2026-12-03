@@ -919,7 +919,9 @@ fn sys_clone(
 
     // Each thread needs its own trap-context page inside the shared space.
     // Trap assembly accesses this page in supervisor mode with SUM clear.
-    let tc_addr = layout::thread_trap_context(child_pid);
+    let range = layout::thread_trap_range();
+    let tc_addr = aspace.find_free_area(range.start, PAGE_SIZE_4K, range)
+        .ok_or_else(|| linux_err(LinuxError::EAGAIN))?;
     aspace.map_alloc(
         tc_addr,
         4096,
@@ -946,13 +948,22 @@ fn sys_clone(
             ctx.x[4] = tls;
         }
     }
-    aspace.write(tc_addr, &ctx_bytes)?;
+    let setup = (|| -> AxResult {
+        aspace.write(tc_addr, &ctx_bytes)?;
 
-    if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
-        crate::uaccess::copy_to_user(&mut aspace, ptid, &(child_pid as u32).to_le_bytes())?;
-    }
-    if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 && ctid != 0 {
-        crate::uaccess::copy_to_user(&mut aspace, ctid, &(child_pid as u32).to_le_bytes())?;
+        if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
+            crate::uaccess::copy_to_user(&mut aspace, ptid, &(child_pid as u32).to_le_bytes())?;
+        }
+        // A clear-only address may already hold a userspace synchronization word.
+        // Linux writes it only when the child exits unless CHILD_SETTID is set.
+        if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
+            crate::uaccess::copy_to_user(&mut aspace, ctid, &(child_pid as u32).to_le_bytes())?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = setup {
+        let _ = aspace.unmap(tc_addr, PAGE_SIZE_4K);
+        return Err(err);
     }
     drop(aspace);
 
@@ -1446,6 +1457,7 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         // Only the old address space's last live owner drops its attachments.
         let old_attachments = core::mem::take(&mut guard.shm_attachments);
         old_attachments.lock().record_owner(guard.tgid as i32);
+        crate::task::release_current_thread_trap_page(&guard);
         guard.aspace = Arc::new(axstd::sync::Mutex::new(new_aspace));
         drop(old_attachments);
         guard.page_table_root = Arc::new(axstd::sync::Mutex::new(page_table_root));

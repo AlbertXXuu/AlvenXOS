@@ -269,6 +269,15 @@ pub fn set_current_trap_ctx_vaddr(vaddr: VirtAddr) {
     unsafe { (*ext).trap_ctx_vaddr = vaddr };
 }
 
+/// Release the shared-address-space slot after the final trap for this image.
+/// A process leader's fixed page belongs to the address space itself.
+pub fn release_current_thread_trap_page(pcb: &ProcessControlBlock) {
+    let addr = VirtAddr::from_usize(current_trap_cx_user_va());
+    if addr != layout::trap_context_base() {
+        let _ = pcb.aspace.lock().unmap(addr, memory_addr::PAGE_SIZE_4K);
+    }
+}
+
 /// Get the current user page table token (satp value).
 pub fn current_user_token() -> usize {
     let pcb = current_pcb();
