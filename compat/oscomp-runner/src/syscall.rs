@@ -5781,6 +5781,7 @@ fn sys_getrusage(who: usize, buf_ptr: usize) -> AxResult<isize> {
     Ok(0)
 }
 fn sys_sysinfo(buf_ptr: usize) -> AxResult<isize> {
+    let procs = process::process_manager().lock().count() as u16;
     let pcb = current_pcb();
     let guard = pcb.lock();
     let ga = axalloc::global_allocator();
@@ -5791,7 +5792,6 @@ fn sys_sysinfo(buf_ptr: usize) -> AxResult<isize> {
     buf[0..8].copy_from_slice(&uptime.to_le_bytes());
     buf[32..40].copy_from_slice(&(free + used).to_le_bytes()); // totalram
     buf[40..48].copy_from_slice(&free.to_le_bytes()); // freeram
-    let procs = process::process_manager().lock().count() as u16;
     buf[80..82].copy_from_slice(&procs.to_le_bytes());
     buf[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
     write_user_bytes(&guard, buf_ptr, &buf)?;
