@@ -20,6 +20,23 @@ const SUITE_NAMES: &[&str] = &[
     "libctest",
 ];
 
+// Ordinary RV64 syscall regression set available in both contest directories.
+#[cfg(target_arch = "riscv64")]
+const DEFAULT_LTP: &str = concat!(
+    "fork01:60,getpid01:60,getpid02:60,stat01:60,stat02:60,stat03:60,chdir04:60,close01:60,",
+    "close02:60,dup01:60,dup02:60,dup03:60,dup04:60,dup05:60,dup06:60,dup07:60,",
+    "dup201:60,dup202:60,dup203:60,dup204:60,dup205:60,dup206:60,dup207:60,dup3_01:60,",
+    "dup3_02:60,fstat02:60,fstat03:60,getegid01:60,getegid02:60,geteuid01:60,geteuid02:60,getgid01:60,",
+    "getgid03:60,getppid01:60,getppid02:60,getuid01:60,getuid03:60,mkdir02:60,mkdir03:60,mkdir04:60,",
+    "mkdir05:60,open01:60,open02:60,open03:60,open04:60,open06:60,open07:60,open08:60,",
+    "open09:60,open10:60,open11:60,pipe01:60,pipe02:60,pipe03:60,pipe06:60,pipe07:60,",
+    "pipe08:60,pipe10:60,pipe11:60,pipe12:60,pipe13:60,pipe14:60,pipe15:60,pipe2_01:60,",
+    "pipe2_02:60,pipe2_04:60,preadv01:60,preadv02:60,preadv201:60,preadv202:60,pwritev01:60,pwritev02:60,",
+    "pwritev201:60,pwritev202:60,read01:60,read02:60,read03:60,read04:60,times01:60,times03:60,",
+    "umask01:60,uname01:60,uname02:60,unlink05:60,unlink07:60,unlink08:60,unlink09:60,write01:60,",
+    "write02:60,write03:60,write04:60,write05:60,write06:60",
+);
+#[cfg(not(target_arch = "riscv64"))]
 const DEFAULT_LTP: &str = "fork01:30,getpid01:30,getpid02:30,stat01:30,stat02:30,stat03:30";
 
 struct Suite<'a> {
@@ -382,7 +399,7 @@ impl Suite<'_> {
     }
 }
 
-fn setup_environment(root: &str) {
+fn setup_environment(root: &str) -> Vec<(String, String)> {
     // The image entries refer to these paths, but the disk only ships the
     // multicall binary below the selected libc root. Keep aliases in RAM.
     let fs = crate::memfs::FileSystem::default();
@@ -410,38 +427,34 @@ fn setup_environment(root: &str) {
             }
         }
     }
+    let mut created = Vec::new();
+    let mut add_alias = |target: &str, link: &str| {
+        if fs.create_symlink(target, link) {
+            created.push((String::from(link), String::from(target)));
+        }
+    };
     let busybox = format!("{root}/busybox");
-    let _ = fs.create_symlink(&busybox, "/busybox");
+    add_alias(&busybox, "/busybox");
     for applet in [
         "busybox", "sh", "sleep", "ls", "cp", "sort", "cat", "rm", "touch", "mkdir", "grep", "wc",
         "awk", "basename", "true",
     ] {
-        let _ = fs.create_symlink(&busybox, &format!("/bin/{applet}"));
+        add_alias(&busybox, &format!("/bin/{applet}"));
     }
-    let _ = fs.create_symlink(
-        &format!("{root}/lmbench_all"),
-        "/code/lmbench_src/bin/build/lmbench_all",
-    );
+    add_alias(&format!("{root}/lmbench_all"), "/code/lmbench_src/bin/build/lmbench_all");
+    created
 }
 
-pub fn run_all_tests() {
-    let libc = option_env!("ALVENX_TEST_ABI").unwrap_or("glibc");
-    let root = match libc {
-        "glibc" => "/glibc",
-        "musl" => "/musl",
-        _ => {
-            println!("[test_runner] unsupported libc selection {libc}");
-            return;
-        }
-    };
+fn run_directory(libc: &str, switch_directory: bool) -> bool {
+    let root = if libc == "musl" { "/musl" } else { "/glibc" };
     let Some(busybox) = axstd::fs::read(&format!("{root}/busybox"))
         .ok()
         .filter(|data| data.starts_with(b"\x7fELF"))
     else {
         println!("[test_runner] missing BusyBox for {libc}");
-        return;
+        return false;
     };
-    setup_environment(root);
+    let aliases = setup_environment(root);
     crate::trace::set_verbose(option_env!("ALVENX_TEST_TRACE") == Some("1"));
     let selected = option_env!("ALVENX_TEST_SUITES");
     let runner = Suite {
@@ -460,9 +473,34 @@ pub fn run_all_tests() {
             println!(
                 "[test_runner] {group}: session cleanup incomplete; stopping remaining groups"
             );
-            return;
+            return false;
         }
         println!("#### OS COMP TEST GROUP END {group} ####");
+    }
+    if switch_directory {
+        let fs = crate::memfs::FileSystem::default();
+        for (link, target) in aliases {
+            if fs.read_link(&link).as_deref() == Some(target.as_str()) {
+                fs.remove_file(&link);
+            }
+        }
+    }
+    true
+}
+
+pub fn run_all_tests() {
+    let default_abi = if cfg!(target_arch = "riscv64") { "both" } else { "glibc" };
+    let abis: &[&str] = match option_env!("ALVENX_TEST_ABI").unwrap_or(default_abi) {
+        "both" => &["glibc", "musl"],
+        "glibc" => &["glibc"],
+        "musl" => &["musl"],
+        other => {
+            println!("[test_runner] unsupported libc selection {other}");
+            return;
+        }
+    };
+    for (index, &abi) in abis.iter().enumerate() {
+        if !run_directory(abi, index + 1 < abis.len()) { return; }
     }
     println!("[test_runner] all suites completed.");
 }
