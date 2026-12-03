@@ -58,6 +58,8 @@ pub struct FileMapping {
     pub device: (u32, u32),
     pub inode: u64,
     pub path: ::alloc::string::String,
+    /// Keep the open file description alive through splits and fork.
+    pub file_lifetime: Option<Arc<dyn Send + Sync>>,
 }
 
 /// A unified enum type for different memory mapping backends.

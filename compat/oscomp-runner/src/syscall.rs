@@ -1206,24 +1206,27 @@ struct ExecImage {
 }
 
 impl ExecImage {
-    fn open(fs: &memfs::FileSystem, path: &str) -> Option<Self> {
+    fn open(fs: &memfs::FileSystem, path: &str) -> AxResult<Option<Self>> {
         let (bytes, backing) = if let Some(file) = fs.open_file(path) {
-            (Arc::new(file.read_all()?), process::ExecBacking::File(file))
+            let access = file.acquire(memfs::FileUse::Execute)?;
+            let bytes = file.read_all().ok_or(AxError::NotFound)?;
+            (Arc::new(bytes), process::ExecBacking::File(access))
         } else {
-            let bytes = Arc::new(fs.read_all(path)?);
+            let Some(data) = fs.read_all(path) else { return Ok(None); };
+            let bytes = Arc::new(data);
             (bytes.clone(), process::ExecBacking::Embedded(bytes))
         };
-        Some(Self { path: String::from(path), bytes, backing })
+        Ok(Some(Self { path: String::from(path), bytes, backing }))
     }
 }
 
-fn find_executable(resolved: &memfs::ResolvedPath, envp: &[String]) -> Option<ExecImage> {
+fn find_executable(resolved: &memfs::ResolvedPath, envp: &[String]) -> AxResult<Option<ExecImage>> {
     let path = resolved.name.as_str();
-    if let Some(image) = ExecImage::open(&resolved.file_system, path) {
-        return Some(image);
+    if let Some(image) = ExecImage::open(&resolved.file_system, path)? {
+        return Ok(Some(image));
     }
     if path.contains('/') {
-        return None;
+        return Ok(None);
     }
     let mut dirs: Vec<String> = Vec::new();
     for e in envp {
@@ -1240,12 +1243,12 @@ fn find_executable(resolved: &memfs::ResolvedPath, envp: &[String]) -> Option<Ex
     for d in dirs {
         let cand = alloc::format!("{}/{}", d, path);
         if let Ok(resolved) = resolve_at(AT_FDCWD as usize, &cand) {
-            if let Some(image) = ExecImage::open(&resolved.file_system, &resolved.name) {
-                return Some(image);
+            if let Some(image) = ExecImage::open(&resolved.file_system, &resolved.name)? {
+                return Ok(Some(image));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Resolve an executable, expanding script arguments as the interpreter expects.
@@ -1275,7 +1278,7 @@ fn resolve_exec_image(
         let image = if let Some((path, backing, cred)) = current {
             ExecImage { path, bytes: backing.reexec(&cred)?, backing }
         } else {
-            find_executable(&resolved, envp).ok_or(AxError::NotFound)?
+            find_executable(&resolved, envp)?.ok_or(AxError::NotFound)?
         };
         let data = image.bytes.as_slice();
         if data.starts_with(b"\x7fELF") {
@@ -1976,7 +1979,7 @@ fn sys_mmap(
         }
         offset.checked_add(aligned_length).ok_or(LinuxError::EOVERFLOW)?;
         mapped_file = Some((entry.file_system.mapping_device(), entry.file_metadata().map_or(0, |m| m.ino),
-                            entry.path.clone()));
+                            entry.path.clone(), entry.file_writer.clone()));
         if flags & MAP_SHARED == 0 {
             Some(entry.read_file_at(offset as u64, aligned_length)?)
         } else {
@@ -2040,8 +2043,9 @@ fn sys_mmap(
             .ok_or(AxError::NoMemory)?
     };
 
-    if let Some((device, inode, path)) = mapped_file {
-        let origin = axmm::FileMapping { base: start, offset, device, inode, path };
+    if let Some((device, inode, path, writer)) = mapped_file {
+        let origin = axmm::FileMapping { base: start, offset, device, inode, path,
+            file_lifetime: writer.map(|lease| lease as Arc<dyn Send + Sync>) };
         let shared = shared_file.is_some();
         let backend = match shared_file {
             Some((pages, file_offset, may_write)) => axmm::Backend::new_shared(start, pages, file_offset, may_write),
@@ -3807,15 +3811,25 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         table.get_mut(fd).unwrap().special = Some(node);
         return Ok(fd as isize);
     }
-    if flags & O_TRUNC != 0 {
-        file_system.truncate(&path, 0)?;
+    let file = file_system.open_file(&path);
+    let writable = flags & process::O_PATH == 0 && flags & (O_WRONLY | O_RDWR) != 0;
+    let truncate = flags & process::O_PATH == 0 && flags & O_TRUNC != 0;
+    let writer = if writable || truncate {
+        file.as_ref().map(|inode| inode.acquire(memfs::FileUse::Write)).transpose()?
+    } else { None };
+    if truncate {
+        match &file {
+            Some(inode) => inode.truncate(0)?,
+            None => file_system.truncate(&path, 0)?,
+        }
     }
 
-    let fd = fd_table
-        .alloc_fs_entry(flags, path, FdKind::File, file_system)
-        .ok_or(AxError::TooManyOpenFiles)?;
+    let fd = fd_table.alloc_entry(flags, path, FdKind::File).ok_or(AxError::TooManyOpenFiles)?;
     if let Some(entry) = fd_table.get_mut(fd) {
+        entry.file = file;
+        entry.file_system = file_system;
         entry.mount_writer = mount_writer;
+        if writable { entry.file_writer = writer; }
         if flags & O_APPEND != 0 {
             *entry.offset.lock() = meta.size;
         }

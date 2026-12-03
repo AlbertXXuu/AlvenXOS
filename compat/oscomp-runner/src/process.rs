@@ -404,6 +404,7 @@ pub struct FdEntry {
     pub file_system: crate::memfs::FileSystem,
     pub special: Option<Arc<crate::memfs::SpecialNode>>,
     pub mount_writer: Option<Arc<crate::memfs::MountWriter>>,
+    pub file_writer: Option<Arc<crate::memfs::FileAccess>>,
     shared_status: Option<Arc<AtomicU32>>,
     /// Regular overlay files remain open independently of their names.
     pub file: Option<crate::memfs::FileHandle>,
@@ -431,6 +432,7 @@ impl FdEntry {
             directory_flags: None,
             special: None,
             mount_writer: None,
+            file_writer: None,
             shared_status,
         }
     }
@@ -522,6 +524,7 @@ impl FdEntry {
             file_system: self.file_system.clone(),
             special: self.special.clone(),
             mount_writer: self.mount_writer.clone(),
+            file_writer: self.file_writer.clone(),
             shared_status: self.shared_status.clone(),
             file: self.file.clone(),
             proc_snapshot: self.proc_snapshot.clone(),
@@ -779,7 +782,7 @@ pub const OUTPUT_BUF_SIZE: usize = 256 * 1024;
 /// test programs have no directory entry and keep their immutable input.
 #[derive(Clone, Debug)]
 pub enum ExecBacking {
-    File(crate::memfs::FileHandle),
+    File(Arc<crate::memfs::FileAccess>),
     Embedded(Arc<Vec<u8>>),
 }
 
@@ -790,7 +793,8 @@ impl ExecBacking {
 
     pub fn reexec(&self, cred: &crate::cred::Cred) -> AxResult<Arc<Vec<u8>>> {
         match self {
-            Self::File(file) => {
+            Self::File(access) => {
+                let file = &access.file;
                 let meta = file.metadata();
                 if meta.mode & 0o111 == 0 || !meta.allows(cred, 1) {
                     return Err(AxError::PermissionDenied);
@@ -2017,6 +2021,7 @@ fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signa
             return;
         }
         guard.state = ProcessState::Exited;
+        guard.exe_backing = None;
         guard.exit_code = exit_code;
         guard.exit_signal = exit_signal;
         (guard.pid, guard.ppid, guard.wait_queue.clone(), guard.vfork_completion.take())

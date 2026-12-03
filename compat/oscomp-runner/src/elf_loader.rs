@@ -277,7 +277,7 @@ pub fn load_elf_image(
                 let size = align_up_4k(segment_end) - start.as_usize();
                 let flags = elf_flags_to_mapping(phdr.p_flags);
                 let filesystem = crate::memfs::filesystem(path);
-                let origin = axmm::FileMapping { base: start, offset: file_off & !(PAGE_SIZE_4K - 1),
+                let origin = axmm::FileMapping { file_lifetime: None, base: start, offset: file_off & !(PAGE_SIZE_4K - 1),
                     path: path.into(), device: filesystem.mapping_device(),
                     inode: filesystem.metadata(path).map_or(0, |m| m.ino) };
                 let file_pages = if filesz == 0 { 0 } else {

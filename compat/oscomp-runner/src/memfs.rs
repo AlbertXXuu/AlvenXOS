@@ -240,6 +240,8 @@ enum FileData {
 }
 
 struct RegularFile {
+    writers: usize,
+    executors: usize,
     flags: InodeFlags,
     meta: Meta,
     data: FileData,
@@ -278,6 +280,26 @@ impl RegularFile {
 #[derive(Clone)]
 pub struct FileHandle(Arc<Mutex<RegularFile>>);
 
+#[derive(Clone, Copy, Debug)]
+pub enum FileUse { Write, Execute }
+
+/// Shared by duplicates, forked processes and any surviving mappings.
+#[derive(Debug)]
+pub struct FileAccess {
+    pub file: FileHandle,
+    usage: FileUse,
+}
+
+impl Drop for FileAccess {
+    fn drop(&mut self) {
+        let mut inode = self.file.0.lock();
+        match self.usage {
+            FileUse::Write => inode.writers -= 1,
+            FileUse::Execute => inode.executors -= 1,
+        }
+    }
+}
+
 impl core::fmt::Debug for FileHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("FileHandle")
@@ -286,7 +308,17 @@ impl core::fmt::Debug for FileHandle {
 
 impl FileHandle {
     fn new(meta: Meta, data: FileData) -> Self {
-        Self(Arc::new(Mutex::new(RegularFile { meta, data, flags: InodeFlags::default() })))
+        Self(Arc::new(Mutex::new(RegularFile { meta, data, writers: 0, executors: 0, flags: InodeFlags::default() })))
+    }
+
+    pub fn acquire(&self, usage: FileUse) -> AxResult<Arc<FileAccess>> {
+        let mut inode = self.0.lock();
+        match usage {
+            FileUse::Write if inode.executors == 0 => inode.writers += 1,
+            FileUse::Execute if inode.writers == 0 => inode.executors += 1,
+            _ => return Err(LinuxError::ETXTBSY.into()),
+        }
+        Ok(Arc::new(FileAccess { file: self.clone(), usage }))
     }
 
     pub fn flags(&self) -> InodeFlags { self.0.lock().flags }
@@ -354,6 +386,7 @@ impl FileHandle {
 
     pub fn write_at(&self, offset: Option<u64>, bytes: &[u8]) -> AxResult<(usize, u64)> {
         let mut file = self.0.lock();
+        if file.executors != 0 { return Err(LinuxError::ETXTBSY.into()); }
         file.flags.check_write(offset.is_none())?;
         let offset = offset.unwrap_or(file.meta.size);
         let start = usize::try_from(offset).map_err(|_| AxError::InvalidInput)?;
@@ -382,6 +415,7 @@ impl FileHandle {
 
     pub fn truncate(&self, len: usize) -> AxResult {
         let mut file = self.0.lock();
+        if file.executors != 0 { return Err(LinuxError::ETXTBSY.into()); }
         file.flags.check_write(false)?;
         if file.meta.size == len as u64 {
             return Ok(());
