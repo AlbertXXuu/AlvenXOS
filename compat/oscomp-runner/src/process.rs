@@ -14,7 +14,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use axmm::AddrSpace;
 use axstd::sync::Mutex;
 use memory_addr::{PAGE_SIZE_4K, VirtAddr};
@@ -91,6 +91,8 @@ pub struct MemPipe {
     pub buffer: Mutex<VecDeque<u8>>,
     pub readers: AtomicUsize,
     pub writers: AtomicUsize,
+    pub reader_opens: AtomicUsize,
+    pub writer_opens: AtomicUsize,
     pub read_wait: axtask::WaitQueue,
     pub read_generation: AtomicUsize,
     pub write_wait: axtask::WaitQueue,
@@ -108,6 +110,8 @@ impl MemPipe {
             buffer: Mutex::new(VecDeque::new()),
             readers: AtomicUsize::new(1),
             writers: AtomicUsize::new(1),
+            reader_opens: AtomicUsize::new(0),
+            writer_opens: AtomicUsize::new(0),
             read_wait: axtask::WaitQueue::new(),
             read_generation: AtomicUsize::new(0),
             write_wait: axtask::WaitQueue::new(),
@@ -130,6 +134,13 @@ impl MemPipe {
         pipe.owner = Some(uid);
         pipe.capacity.store(pages * PAGE_SIZE_4K, Ordering::Relaxed);
         pipe
+    }
+
+    pub fn new_fifo(uid: u32, privileged: bool) -> Self {
+        let mut stream = Self::new_pipe(uid, privileged);
+        *stream.readers.get_mut() = 0;
+        *stream.writers.get_mut() = 0;
+        stream
     }
 
     pub fn capacity(&self) -> usize {
@@ -213,6 +224,8 @@ pub enum FdKind {
     Block(&'static crate::drivers::blockdev::BlockNode),
     PipeRead(Arc<MemPipe>),
     PipeWrite(Arc<MemPipe>),
+    PipeReadWrite(Arc<MemPipe>),
+    SpecialPath,
     /// Bidirectional AF_UNIX socketpair endpoint.
     SocketPair { rx: Arc<MemPipe>, tx: Arc<MemPipe> },
     /// 维度四：`eventfd(2)` —— 一个能被 `poll`/`epoll` 等的 64 位计数器。
@@ -294,10 +307,14 @@ pub struct FdEntry {
     pub directory_entries: Option<Arc<Mutex<Vec<(String, u8)>>>>,
     pub kind: FdKind,
     pub file_system: crate::memfs::FileSystem,
+    pub special: Option<Arc<crate::memfs::SpecialNode>>,
+    pipe_status: Option<Arc<AtomicU32>>,
 }
 
 impl FdEntry {
     pub fn new(fd: usize, flags: u32, path: String, kind: FdKind) -> Self {
+        let pipe_status = matches!(kind, FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_))
+            .then(|| Arc::new(AtomicU32::new(flags & (O_NONBLOCK | O_APPEND))));
         Self {
             fd,
             flags,
@@ -306,6 +323,15 @@ impl FdEntry {
             directory_entries: matches!(kind, FdKind::Dir).then(|| Arc::new(Mutex::new(Vec::new()))),
             kind,
             file_system: crate::memfs::FileSystem::default(),
+            special: None,
+            pipe_status,
+        }
+    }
+
+    pub fn effective_flags(&self) -> u32 {
+        match &self.pipe_status {
+            Some(status) => (self.flags & !(O_NONBLOCK | O_APPEND)) | status.load(Ordering::Acquire),
+            None => self.flags,
         }
     }
 
@@ -316,6 +342,10 @@ impl FdEntry {
                 p.readers.fetch_add(1, Ordering::Relaxed);
             }
             FdKind::PipeWrite(p) => {
+                p.writers.fetch_add(1, Ordering::Relaxed);
+            }
+            FdKind::PipeReadWrite(p) => {
+                p.readers.fetch_add(1, Ordering::Relaxed);
                 p.writers.fetch_add(1, Ordering::Relaxed);
             }
             FdKind::SocketPair { rx, tx } => {
@@ -332,11 +362,19 @@ impl FdEntry {
             directory_entries: self.directory_entries.clone(),
             kind: self.kind.clone(),
             file_system: self.file_system.clone(),
+            special: self.special.clone(),
+            pipe_status: self.pipe_status.clone(),
         }
     }
 
     pub fn release_handle(&self) {
-        match &self.kind {
+        self.kind.release_endpoint();
+    }
+}
+
+impl FdKind {
+    pub fn release_endpoint(&self) {
+        match self {
             FdKind::PipeRead(p) => {
                 if p.readers.fetch_sub(1, Ordering::AcqRel) == 1 {
                     p.notify_writers();
@@ -346,6 +384,10 @@ impl FdEntry {
                 if p.writers.fetch_sub(1, Ordering::AcqRel) == 1 {
                     p.notify_readers();
                 }
+            }
+            FdKind::PipeReadWrite(p) => {
+                if p.readers.fetch_sub(1, Ordering::AcqRel) == 1 { p.notify_writers(); }
+                if p.writers.fetch_sub(1, Ordering::AcqRel) == 1 { p.notify_readers(); }
             }
             FdKind::SocketPair { rx, tx } => {
                 rx.readers.fetch_sub(1, Ordering::Relaxed);
@@ -723,13 +765,13 @@ impl FdTable {
     }
 
     /// Create a pipe and return `(read_fd, write_fd)`.
-    pub fn create_pipe(&mut self, uid: u32, privileged: bool) -> Option<(usize, usize)> {
+    pub fn create_pipe(&mut self, uid: u32, privileged: bool, flags: u32) -> Option<(usize, usize)> {
         let pipe = Arc::new(MemPipe::new_pipe(uid, privileged));
         let r = self.alloc_entry(
-            O_RDONLY, String::from("pipe:[read]"), FdKind::PipeRead(pipe.clone()),
+            O_RDONLY | flags, String::from("pipe:[read]"), FdKind::PipeRead(pipe.clone()),
         )?;
         let Some(w) = self.alloc_entry(
-            O_WRONLY, String::from("pipe:[write]"), FdKind::PipeWrite(pipe),
+            O_WRONLY | flags, String::from("pipe:[write]"), FdKind::PipeWrite(pipe),
         ) else {
             let _ = self.close(r);
             return None;
@@ -816,7 +858,7 @@ impl FdTable {
             return Err(AxError::BadFileDescriptor);
         }
         if let Some(entry) = self.table[fd].as_ref() {
-            return Ok(entry.flags);
+            return Ok(entry.effective_flags());
         }
         if let Some(sock) = self.sockets.get(&fd) {
             let status = if sock.socket.is_nonblocking() { O_NONBLOCK } else { 0 };
@@ -856,6 +898,7 @@ impl FdTable {
         const CHANGEABLE: u32 = O_APPEND | O_NONBLOCK;
         if let Some(entry) = self.table[fd].as_mut() {
             entry.flags = (entry.flags & !CHANGEABLE) | (flags & CHANGEABLE);
+            if let Some(status) = &entry.pipe_status { status.store(flags & CHANGEABLE, Ordering::Release); }
         } else if let Some(sock) = self.sockets.get_mut(&fd) {
             sock.socket.set_nonblocking(flags & O_NONBLOCK != 0)?;
             sock.flags = (sock.flags & !O_APPEND) | (flags & O_APPEND);

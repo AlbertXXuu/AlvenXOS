@@ -8,7 +8,8 @@ extern crate alloc;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use axerrno::{AxError, AxResult, LinuxError};
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -34,8 +35,76 @@ impl Meta {
     }
 }
 
+/// Special files retain their inode identity while unlinked descriptors remain
+/// open. An idle named FIFO retains only a weak reference to its old stream.
+pub struct SpecialNode {
+    pub device: u32,
+    pub links: AtomicU32,
+    attrs: Mutex<Meta>,
+    fifo: Mutex<Weak<crate::process::MemPipe>>,
+}
+
+impl SpecialNode {
+    fn new(mode: u32, device: u32, uid: u32, gid: u32) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1 << 60);
+        Self {
+            device,
+            links: AtomicU32::new(1),
+            attrs: Mutex::new(Meta { size: 0, is_dir: false, mode, uid, gid,
+                ino: NEXT.fetch_add(1, Ordering::Relaxed), blocks: 0 }),
+            fifo: Mutex::new(Weak::new()),
+        }
+    }
+
+    pub fn metadata(&self) -> Meta { self.attrs.lock().clone() }
+
+    pub fn chmod(&self, cred: crate::cred::Cred, mode: u32) -> AxResult {
+        let mut attrs = self.attrs.lock();
+        if cred.fsuid != 0 && cred.fsuid != attrs.uid {
+            return Err(LinuxError::EPERM.into());
+        }
+        let mut permissions = mode & 0o7777;
+        if cred.fsuid != 0 && cred.fsgid != attrs.gid {
+            permissions &= !0o2000;
+        }
+        attrs.mode = (attrs.mode & !0o7777) | permissions;
+        Ok(())
+    }
+
+    pub fn chown(&self, cred: crate::cred::Cred, uid: u32, gid: u32) -> AxResult {
+        let mut attrs = self.attrs.lock();
+        let uid = if uid == u32::MAX { attrs.uid } else { uid };
+        let gid = if gid == u32::MAX { attrs.gid } else { gid };
+        if cred.fsuid != 0 && (cred.fsuid != attrs.uid || uid != attrs.uid
+            || (gid != attrs.gid && gid != cred.fsgid)) {
+            return Err(LinuxError::EPERM.into());
+        }
+        if (uid, gid) != (attrs.uid, attrs.gid) { attrs.mode &= !0o6000; }
+        attrs.uid = uid;
+        attrs.gid = gid;
+        Ok(())
+    }
+
+    pub fn pipe(&self, uid: u32, privileged: bool) -> Arc<crate::process::MemPipe> {
+        let mut slot = self.fifo.lock();
+        if let Some(pipe) = slot.upgrade() { return pipe; }
+        let pipe = Arc::new(crate::process::MemPipe::new_fifo(uid, privileged));
+        *slot = Arc::downgrade(&pipe);
+        pipe
+    }
+}
+
+impl core::fmt::Debug for SpecialNode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SpecialNode").field("ino", &self.attrs.lock().ino).finish()
+    }
+}
+
+pub enum CreateKind { Regular, Directory, Special { file_type: u32, device: u32 } }
+
 struct MemFs {
     files: BTreeMap<String, Vec<u8>>,
+    special: BTreeMap<String, Arc<SpecialNode>>,
     dirs: BTreeSet<String>,
     /// Symbolic links created at runtime: link path -> target.
     symlinks: BTreeMap<String, String>,
@@ -53,6 +122,7 @@ impl MemFs {
     fn new(dirs: BTreeSet<String>) -> Self {
         Self {
             files: BTreeMap::new(),
+            special: BTreeMap::new(),
             dirs,
             symlinks: BTreeMap::new(),
             links: BTreeMap::new(),
@@ -583,6 +653,10 @@ impl FileSystem {
             ino: hash_path(path), blocks: 0, uid, gid })
     }
 
+    pub fn special_node(&self, path: &str) -> Option<Arc<SpecialNode>> {
+        self.overlay().lock().special.get(path).cloned()
+    }
+
     pub fn metadata(&self, path: &str) -> Option<Meta> {
         if let Some((volume, relative)) = self.vfat_path(path) {
             let (is_dir, size) = volume.metadata(relative)?;
@@ -606,6 +680,9 @@ impl FileSystem {
         let g = self.overlay().lock();
         if g.removed.contains(path) {
             return None;
+        }
+        if let Some(node) = g.special.get(path) {
+            return Some(node.metadata());
         }
         let (uid, gid) = *g.owners.get(path).unwrap_or(&(0, 0));
         if let Some(data) = g.files.get(path) {
@@ -679,6 +756,18 @@ impl FileSystem {
         self.overlay().lock().owners.insert(path.to_string(), (uid, gid));
     }
 
+    pub fn check_special_parent(&self, path: &str, cred: crate::cred::Cred, remove: bool) -> AxResult {
+        let parent = self.metadata(parent_of(path)).ok_or(AxError::NotFound)?;
+        if !parent.is_dir { return Err(AxError::NotADirectory); }
+        if !parent.allows(&cred, 3) { return Err(AxError::PermissionDenied); }
+        if remove && parent.mode & 0o1000 != 0 && cred.fsuid != 0 && parent.uid != cred.fsuid {
+            if self.metadata(path).is_some_and(|m| m.uid != cred.fsuid) {
+                return Err(LinuxError::EPERM.into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn exists(&self, path: &str) -> bool {
         self.metadata(path).is_some()
     }
@@ -699,7 +788,7 @@ impl FileSystem {
         let target = self.dereference(path)?;
         let path = target.as_str();
         let g = self.overlay().lock();
-        if g.removed.contains(path) {
+        if g.removed.contains(path) || g.special.contains_key(path) {
             return None;
         }
         if let Some(data) = g.files.get(path) {
@@ -712,8 +801,12 @@ impl FileSystem {
 
     /// Create a directory or regular file with the caller's filesystem IDs.
     /// Keep new contents and inode attributes under the same overlay lock.
-    pub fn create_user_node(&self, path: &str, directory: bool, exclusive: bool,
+    pub fn create_user_node(&self, path: &str, kind: CreateKind, exclusive: bool,
                             mut mode: u32, cred: crate::cred::Cred) -> AxResult {
+        let directory = matches!(kind, CreateKind::Directory);
+        if matches!(kind, CreateKind::Special { .. }) {
+            self.require_overlay_mutation()?;
+        }
         let parent = self.metadata(parent_of(path)).ok_or(AxError::NotFound)?;
         if !parent.is_dir {
             return Err(AxError::NotADirectory);
@@ -734,8 +827,14 @@ impl FileSystem {
             mode &= !0o2000;
         }
         let mut fs = self.overlay().lock();
-        if fs.dirs.contains(path) || fs.files.contains_key(path) || fs.symlinks.contains_key(path) || fs.links.contains_key(path) {
+        if fs.dirs.contains(path) || fs.files.contains_key(path) || fs.special.contains_key(path) || fs.symlinks.contains_key(path) || fs.links.contains_key(path) {
             return if exclusive { Err(AxError::AlreadyExists) } else { Ok(()) };
+        }
+        if let CreateKind::Special { file_type, device } = kind {
+            let node = SpecialNode::new(file_type | (mode & 0o7777), device, cred.fsuid, gid);
+            fs.special.insert(path.into(), Arc::new(node));
+            fs.removed.remove(path);
+            return Ok(());
         }
         if directory {
             fs.dirs.insert(path.into());
@@ -823,7 +922,14 @@ impl FileSystem {
             return false;
         }
         let mut g = self.overlay().lock();
-        g.links.insert(new.to_string(), old.to_string());
+        if let Some(node) = g.special.get(old).cloned() {
+            if g.special.contains_key(new) || g.files.contains_key(new) || g.links.contains_key(new)
+                || g.dirs.contains(new) || g.symlinks.contains_key(new) { return false; }
+            node.links.fetch_add(1, Ordering::Relaxed);
+            g.special.insert(new.to_string(), node);
+        } else {
+            g.links.insert(new.to_string(), old.to_string());
+        }
         g.removed.remove(new);
         true
     }
@@ -856,7 +962,9 @@ impl FileSystem {
         if overlay.dirs.contains(path) {
             return false;
         }
-        let removed_overlay = overlay.symlinks.remove(path).is_some()
+        let special = overlay.special.remove(path);
+        if let Some(node) = &special { node.links.fetch_sub(1, Ordering::Relaxed); }
+        let removed_overlay = special.is_some() || overlay.symlinks.remove(path).is_some()
             || overlay.links.remove(path).is_some()
             || overlay.files.remove(path).is_some();
         let removed_base = has_base && overlay.removed.insert(path.to_string());
@@ -874,7 +982,7 @@ impl FileSystem {
             return false;
         }
         let prefix = alloc::format!("{}/", path);
-        if g.files.keys().any(|p| p.starts_with(&prefix))
+        if g.special.keys().any(|p| p.starts_with(&prefix)) || g.files.keys().any(|p| p.starts_with(&prefix))
             || g.dirs.iter().any(|p| p.starts_with(&prefix))
             || g.symlinks.keys().any(|p| p.starts_with(&prefix))
             || g.links.keys().any(|p| p.starts_with(&prefix))
@@ -891,6 +999,7 @@ impl FileSystem {
         }
         let target = self.dereference(path).ok_or(AxError::NotFound)?;
         let overlay = self.overlay().lock();
+        if overlay.special.contains_key(&target) { return Err(LinuxError::ESPIPE.into()); }
         if overlay.removed.contains(&target) {
             return Err(AxError::NotFound);
         }
@@ -910,6 +1019,7 @@ impl FileSystem {
         update: impl FnOnce(&mut Vec<u8>) -> AxResult<T>,
     ) -> AxResult<T> {
         let mut overlay = self.overlay().lock();
+        if overlay.special.contains_key(path) { return Err(AxError::InvalidInput); }
         if let Some(file) = overlay.files.get_mut(path) {
             return update(file);
         }
@@ -990,12 +1100,12 @@ impl FileSystem {
         }
         let mut g = self.overlay().lock();
         if !g.dirs.contains(old) { return Err(AxError::NotFound); }
-        if g.files.contains_key(new) || g.symlinks.contains_key(new) || g.links.contains_key(new)
+        if g.special.contains_key(new) || g.files.contains_key(new) || g.symlinks.contains_key(new) || g.links.contains_key(new)
             || (lower_dst && !g.removed.contains(new) && dst_entries.is_none()) {
             return Err(AxError::NotADirectory);
         }
         let is_child = |name: &String| name != new && under(name, new);
-        if g.dirs.iter().any(is_child) || g.files.keys().any(is_child)
+        if g.special.keys().any(is_child) || g.dirs.iter().any(is_child) || g.files.keys().any(is_child)
             || g.symlinks.keys().any(is_child) || g.links.keys().any(is_child) {
             return Err(AxError::DirectoryNotEmpty);
         }
@@ -1005,6 +1115,7 @@ impl FileSystem {
         move_dir_names(&mut g.dirs, old, new);
         move_dir_names(&mut g.removed, old, new);
         move_dir_entries(&mut g.files, old, new);
+        move_dir_entries(&mut g.special, old, new);
         move_dir_entries(&mut g.symlinks, old, new);
         move_dir_entries(&mut g.links, old, new);
         move_dir_entries(&mut g.modes, old, new);
@@ -1019,12 +1130,31 @@ impl FileSystem {
     }
 
     pub fn rename(&self, old: &str, new: &str) -> bool {
+        {
+            let mut fs = self.overlay().lock();
+            if let Some(node) = fs.special.get(old).cloned() {
+                if fs.special.get(new).is_some_and(|other| Arc::ptr_eq(&node, other)) { return true; }
+                fs.special.remove(old);
+                if let Some(dest) = fs.special.insert(new.into(), node) {
+                    dest.links.fetch_sub(1, Ordering::Relaxed);
+                }
+                fs.files.remove(new);
+                fs.symlinks.remove(new);
+                fs.links.remove(new);
+                fs.modes.remove(new);
+                fs.owners.remove(new);
+                fs.removed.remove(new);
+                fs.removed.insert(old.into());
+                return true;
+            }
+        }
         let data = match self.read_all(old) {
             Some(d) => d,
             None => return false,
         };
         let old_is_ext4 = self.read_base(old).is_some();
         let mut g = self.overlay().lock();
+        if let Some(dest) = g.special.remove(new) { dest.links.fetch_sub(1, Ordering::Relaxed); }
         g.files.insert(new.to_string(), data);
         g.removed.remove(new);
         g.files.remove(old);
@@ -1047,7 +1177,7 @@ impl FileSystem {
         let overlay_dir = g.dirs.contains(path);
         let overlay_children: Vec<(String, bool)> = g
             .files
-            .keys()
+            .keys().chain(g.special.keys())
             .filter(|p| parent_of(p) == path)
             .map(|p| (base_name(p).to_string(), false))
             .chain(

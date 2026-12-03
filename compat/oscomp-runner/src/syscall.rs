@@ -124,6 +124,7 @@ pub const SYS_MPROTECT:   usize = 226;
 pub const SYS_CHDIR:      usize = 49;
 pub const SYS_GETCWD:     usize = 17;
 pub const SYS_UNLINKAT:   usize = 35;
+pub const SYS_MKNODAT:    usize = 33;
 pub const SYS_MKDIRAT:    usize = 34;
 pub const SYS_LINKAT:     usize = 37;
 pub const SYS_RENAMEAT:   usize = 38;
@@ -410,6 +411,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         // File system
         SYS_CHDIR      => sys_chdir(args[0]),
         SYS_GETCWD     => sys_getcwd(args[0], args[1]),
+        SYS_MKNODAT    => sys_mknodat(args[0], args[1], args[2] as u32, args[3] as u32),
         SYS_MKDIRAT    => sys_mkdirat(args[0], args[1], args[2]),
         SYS_UNLINKAT   => sys_unlinkat(args[0], args[1], args[2]),
         SYS_LINKAT     => sys_linkat(args[0], args[1], args[2], args[3], args[4]),
@@ -2235,8 +2237,9 @@ fn write_user_bytes(
 fn fd_entry_of(fd: usize) -> AxResult<crate::process::FdEntry> {
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let entry = guard.fd_table.lock().get(fd).cloned();
-    entry.ok_or(AxError::BadFileDescriptor)
+    let mut entry = guard.fd_table.lock().get(fd).cloned().ok_or(AxError::BadFileDescriptor)?;
+    entry.flags = entry.effective_flags();
+    Ok(entry)
 }
 
 // RV64 pollfd is an i32 fd followed by two 16-bit event masks.
@@ -2655,7 +2658,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             Ok(received as isize)
         }
         FdKind::Dir => Err(AxError::IsADirectory),
-        FdKind::PipeRead(pipe) => {
+        FdKind::PipeRead(pipe) | FdKind::PipeReadWrite(pipe) => {
             let data = loop {
                 let generation = pipe.read_generation.load(Ordering::Acquire);
                 let mut q = pipe.buffer.lock();
@@ -2685,7 +2688,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             write_user_bytes(&guard, buf_ptr, &data)?;
             Ok(data.len() as isize)
         }
-        FdKind::PipeWrite(_) => Err(AxError::BadFileDescriptor),
+        FdKind::PipeWrite(_) | FdKind::SpecialPath => Err(AxError::BadFileDescriptor),
         FdKind::SocketPair { rx, .. } => {
             let data = loop {
                 let mut q = rx.buffer.lock();
@@ -2717,6 +2720,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         // 阶段 8：字符设备 —— 读到什么由驱动决定（EOF / 全零 / 随机字节 /
         // 串口输入），见 `crate::drivers::chardev`。
         FdKind::Char(node) => {
+            if entry.flags & O_WRONLY != 0 { return Err(AxError::BadFileDescriptor); }
             let mut data = alloc::vec![0u8; count];
             let n = node.driver.read(&mut data)?;
             let n = n.min(count);
@@ -3241,7 +3245,7 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             }
             Ok(buf.len() as isize)
         }
-        FdKind::PipeWrite(pipe) => {
+        FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe) => {
             drop(pcb_guard);
             write_pipe(&pipe, entry.flags, &buf)
         }
@@ -3288,7 +3292,7 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         FdKind::TimerFd(_) | FdKind::SignalFd(_) | FdKind::Epoll(_) => {
             Err(linux_err(LinuxError::EINVAL))
         }
-        FdKind::Stdin | FdKind::PipeRead(_) => Err(AxError::BadFileDescriptor),
+        FdKind::Stdin | FdKind::PipeRead(_) | FdKind::SpecialPath => Err(AxError::BadFileDescriptor),
     }
 }
 
@@ -3320,10 +3324,9 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
         Ok(entry) if matches!(entry.kind, FdKind::File | FdKind::Block(_)) => {
             return write_file_vectors(entry, iov_ptr, iovcnt, -1, false);
         }
-        Ok(entry) if matches!(entry.kind, FdKind::PipeWrite(_)) => {
-            let FdKind::PipeWrite(pipe) = entry.kind else { unreachable!() };
+        Ok(process::FdEntry { kind: FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe), flags, .. }) => {
             let (iovecs, count) = positioned_iovecs(iov_ptr, iovcnt, 0)?;
-            return write_pipe(&pipe, entry.flags, &gather_vector_data(&iovecs, count)?);
+            return write_pipe(&pipe, flags, &gather_vector_data(&iovecs, count)?);
         }
         Ok(_) => None,
         Err(_) => Some(crate::net::Socket::from_fd(fd)?),
@@ -3412,6 +3415,73 @@ fn resolve_at_with(dirfd: usize, path: &str, follow_final: bool) -> AxResult<mem
         if !dir.allows(&cred, 1) { return Err(AxError::PermissionDenied); }
         Ok(())
     })
+}
+
+/// An opening FIFO counts as a prospective endpoint. Remembering the peer's
+/// open sequence permits a rendezvous even if the peer closes immediately.
+fn open_named_pipe(pipe: Arc<process::MemPipe>, flags: u32) -> AxResult<FdKind> {
+    let mode = flags & 3;
+    if mode == 3 { return Err(AxError::InvalidInput); }
+    let writer = mode == O_WRONLY;
+    let nonblock = flags & process::O_NONBLOCK != 0;
+    let (peers, opens) = if writer {
+        (&pipe.readers, &pipe.reader_opens)
+    } else {
+        (&pipe.writers, &pipe.writer_opens)
+    };
+    let observed = opens.load(Ordering::Acquire);
+    let had_peer = peers.load(Ordering::Acquire) != 0;
+    if writer && nonblock && !had_peer {
+        return Err(linux_err(LinuxError::ENXIO));
+    }
+    if mode != O_WRONLY {
+        pipe.readers.fetch_add(1, Ordering::AcqRel);
+        pipe.reader_opens.fetch_add(1, Ordering::Release);
+        pipe.notify_writers();
+    }
+    if mode != O_RDONLY {
+        pipe.writers.fetch_add(1, Ordering::AcqRel);
+        pipe.writer_opens.fetch_add(1, Ordering::Release);
+        pipe.notify_readers();
+    }
+    let kind = match mode {
+        O_RDONLY => FdKind::PipeRead(pipe.clone()),
+        O_WRONLY => FdKind::PipeWrite(pipe.clone()),
+        _ => FdKind::PipeReadWrite(pipe.clone()),
+    };
+    if !nonblock && mode != O_RDWR && !had_peer {
+        let (queue, generation) = if writer { (&pipe.write_wait, &pipe.write_generation) }
+            else { (&pipe.read_wait, &pipe.read_generation) };
+        loop {
+            let sequence = generation.load(Ordering::Acquire);
+            if peers.load(Ordering::Acquire) != 0 || opens.load(Ordering::Acquire) != observed {
+                break;
+            }
+            if let Err(err) = wait_on_pipe(queue, generation, sequence) {
+                kind.release_endpoint();
+                return Err(err);
+            }
+        }
+    }
+    Ok(kind)
+}
+
+fn open_special_node(node: &memfs::SpecialNode, flags: u32, cred: crate::cred::Cred) -> AxResult<FdKind> {
+    if flags & process::O_PATH != 0 { return Ok(FdKind::SpecialPath); }
+    let meta = node.metadata();
+    let access = match flags & 3 { O_RDONLY => 4, O_WRONLY => 2, O_RDWR => 6, _ => return Err(AxError::InvalidInput) };
+    if !meta.allows(&cred, access) { return Err(AxError::PermissionDenied); }
+    // Linux dev_t uses 12 major bits and 20 minor bits in the syscall argument.
+    let major = (node.device >> 8) & 0xfff;
+    let minor = (node.device & 0xff) | ((node.device >> 12) & 0xfff00);
+    match meta.mode & 0o170000 {
+        S_IFIFO => open_named_pipe(node.pipe(cred.uid, cred.is_root()), flags),
+        S_IFCHR => crate::drivers::chardev::lookup_dev(major, minor).map(FdKind::Char)
+            .ok_or_else(|| linux_err(LinuxError::ENXIO)),
+        S_IFBLK => crate::drivers::blockdev::nodes().find(|n| n.major == major && n.minor == minor)
+            .map(FdKind::Block).ok_or_else(|| linux_err(LinuxError::ENXIO)),
+        _ => Err(AxError::InvalidInput),
+    }
 }
 
 /// sys_openat: Open a file relative to a directory fd.
@@ -3523,7 +3593,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
             return Err(AxError::NotFound);
         }
         let mode = mode & !pcb_guard.umask.load(Ordering::Relaxed);
-        file_system.create_user_node(&path, false, flags & O_EXCL != 0, mode as u32, pcb_guard.model.cred)?;
+        file_system.create_user_node(&path, memfs::CreateKind::Regular, flags & O_EXCL != 0, mode as u32, pcb_guard.model.cred)?;
     } else if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
         return Err(AxError::AlreadyExists);
     }
@@ -3549,6 +3619,20 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     }
     if flags & O_DIRECTORY != 0 {
         return Err(AxError::NotADirectory);
+    }
+    if let Some(node) = file_system.special_node(&path) {
+        let cred = pcb_guard.model.cred;
+        drop(fd_table);
+        drop(pcb_guard);
+        let kind = open_special_node(&node, flags, cred)?;
+        let guard = pcb.lock();
+        let mut table = guard.fd_table.lock();
+        let Some(fd) = table.alloc_fs_entry(flags, path, kind.clone(), file_system) else {
+            kind.release_endpoint();
+            return Err(AxError::TooManyOpenFiles);
+        };
+        table.get_mut(fd).unwrap().special = Some(node);
+        return Ok(fd as isize);
     }
     if flags & O_TRUNC != 0 {
         file_system.truncate(&path, 0)?;
@@ -3643,7 +3727,7 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
         F_SETPIPE_SZ | F_GETPIPE_SZ => {
             let entry = fd_table.get(fd).ok_or(AxError::BadFileDescriptor)?;
             let pipe = match &entry.kind {
-                FdKind::PipeRead(pipe) | FdKind::PipeWrite(pipe) => pipe.clone(),
+                FdKind::PipeRead(pipe) | FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe) => pipe.clone(),
                 _ => return Err(AxError::BadFileDescriptor),
             };
             let privileged = pcb_guard.model.cred.is_root();
@@ -3724,7 +3808,8 @@ fn file_size(entry: &process::FdEntry) -> i64 {
 /// sys_lseek: Seek to a position in a file.
 fn sys_lseek(fd: usize, offset: i64, whence: usize) -> AxResult<isize> {
     let entry = fd_entry_of(fd)?;
-    if matches!(entry.kind, FdKind::Epoll(_)) {
+    if matches!(entry.kind, FdKind::SpecialPath) { return Err(AxError::BadFileDescriptor); }
+    if matches!(entry.kind, FdKind::Epoll(_) | FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_)) {
         return Err(linux_err(LinuxError::ESPIPE));
     }
     // 阶段 8：`/dev/vda` 的"文件大小"就是盘的容量 —— `memfs` 里没有这个
@@ -3791,7 +3876,7 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
         // 与 Linux 一致（`ioctl(2)`: "inappropriate ioctl for device"）。
         FIONREAD => {
             let used = match &entry.kind {
-                FdKind::PipeRead(pipe) | FdKind::PipeWrite(pipe) => pipe.buffer.lock().len(),
+                FdKind::PipeRead(pipe) | FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe) => pipe.buffer.lock().len(),
                 _ => return Err(linux_err(LinuxError::ENOTTY)),
             } as i32;
             write_user_bytes(&current_pcb().lock(), arg, &used.to_ne_bytes())?;
@@ -3917,6 +4002,7 @@ fn stat_for_path(
     path: &str,
     file_system: &memfs::FileSystem,
 ) -> AxResult<StatInfo> {
+    if let Some(node) = file_system.special_node(path) { return Ok(stat_special(&node)); }
     if let Some(node) = crate::drivers::blockdev::lookup(path) {
         return Ok(block_stat(node));
     }
@@ -3950,13 +4036,20 @@ fn stat_for_path(
     })
 }
 
+fn stat_special(node: &memfs::SpecialNode) -> StatInfo {
+    let m = node.metadata();
+    StatInfo { ino: m.ino, mode: m.mode, nlink: node.links.load(Ordering::Relaxed),
+        uid: m.uid, gid: m.gid, size: 0, blocks: 0, rdev: node.device as u64 }
+}
+
 fn stat_for_fd(
     guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
     fd: usize,
     entry: &process::FdEntry,
 ) -> AxResult<StatInfo> {
+    if let Some(node) = &entry.special { return Ok(stat_special(node)); }
     match &entry.kind {
-        FdKind::File | FdKind::Dir => stat_for_path(guard, &entry.path, &entry.file_system),
+        FdKind::SpecialPath | FdKind::File | FdKind::Dir => stat_for_path(guard, &entry.path, &entry.file_system),
         FdKind::Stdout | FdKind::StdErr => Ok(StatInfo {
             ino: 0x100 + fd as u64,
             mode: S_IFCHR | 0o666,
@@ -3989,7 +4082,7 @@ fn stat_for_fd(
             blocks: 0,
             rdev: 0,
         }),
-        FdKind::PipeRead(pipe) | FdKind::PipeWrite(pipe) => Ok(StatInfo {
+        FdKind::PipeRead(pipe) | FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe) => Ok(StatInfo {
             ino: pipe.ino,
             mode: S_IFIFO | 0o600,
             nlink: 1,
@@ -4153,6 +4246,11 @@ fn sys_statx(
     let mut buf = [0u8; 256];
     buf[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // STATX_BASIC_STATS
     buf[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    let raw_dev = info.rdev as u32;
+    buf[128..132].copy_from_slice(&((raw_dev >> 8) & 0xfff).to_le_bytes());
+    buf[132..136].copy_from_slice(&((raw_dev & 0xff) | ((raw_dev >> 12) & 0xfff00)).to_le_bytes());
+    buf[20..24].copy_from_slice(&info.uid.to_le_bytes());
+    buf[24..28].copy_from_slice(&info.gid.to_le_bytes());
     buf[16..20].copy_from_slice(&info.nlink.to_le_bytes());
     buf[28..30].copy_from_slice(&(info.mode as u16).to_le_bytes());
     buf[32..40].copy_from_slice(&info.ino.to_le_bytes());
@@ -4316,13 +4414,9 @@ fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
     let mut fd_table = guard.fd_table.lock();
-    let (r, w) = fd_table.create_pipe(guard.model.cred.uid, guard.model.cred.is_root())
+    let fd_flags = flags as u32 & (O_CLOEXEC | process::O_NONBLOCK);
+    let (r, w) = fd_table.create_pipe(guard.model.cred.uid, guard.model.cred.is_root(), fd_flags)
         .ok_or(AxError::TooManyOpenFiles)?;
-    for fd in [r, w] {
-        if let Some(e) = fd_table.get_mut(fd) {
-            e.flags |= (flags as u32) & (O_CLOEXEC | crate::process::O_NONBLOCK);
-        }
-    }
     let pipefds = [r as u32, w as u32];
     let mut bytes = [0u8; 8];
     bytes[0..4].copy_from_slice(&pipefds[0].to_le_bytes());
@@ -4332,6 +4426,30 @@ fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> AxResult<isize> {
         let _ = fd_table.close(w);
         return Err(err);
     }
+    Ok(0)
+}
+
+fn sys_mknodat(dirfd: usize, path_ptr: usize, mode: u32, device: u32) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let (name, cred, mask) = {
+        let guard = pcb.lock();
+        (read_user_string(&guard, path_ptr, 4096)?, guard.model.cred, guard.umask.load(Ordering::Relaxed) as u32)
+    };
+    if name.is_empty() { return Err(AxError::NotFound); }
+    let path = resolve_at_nofollow(dirfd, &name)?;
+    path.file_system.require_writable()?;
+    if path.file_system.exists(&path) || path.file_system.read_link(&path).is_some() {
+        return Err(AxError::AlreadyExists);
+    }
+    let file_type = mode & 0o170000;
+    let kind = match file_type {
+        0 | S_IFREG => memfs::CreateKind::Regular,
+        S_IFIFO => memfs::CreateKind::Special { file_type, device: 0 },
+        S_IFCHR | S_IFBLK if cred.is_root() => memfs::CreateKind::Special { file_type, device },
+        S_IFCHR | S_IFBLK | S_IFDIR => return Err(linux_err(LinuxError::EPERM)),
+        _ => return Err(AxError::InvalidInput),
+    };
+    path.file_system.create_user_node(&path, kind, true, mode & !mask & 0o7777, cred)?;
     Ok(0)
 }
 
@@ -4348,7 +4466,7 @@ fn sys_mkdirat(dirfd: usize, path_ptr: usize, mode: usize) -> AxResult<isize> {
     path.file_system.require_writable()?;
     let guard = pcb.lock();
     let mode = mode & !guard.umask.load(Ordering::Relaxed);
-    path.file_system.create_user_node(&path, true, true, mode as u32, guard.model.cred)?;
+    path.file_system.create_user_node(&path, memfs::CreateKind::Directory, true, mode as u32, guard.model.cred)?;
     Ok(0)
 }
 
@@ -4402,6 +4520,13 @@ fn sys_linkat(
     };
     let old = resolve_at_nofollow(olddirfd, &old)?;
     let new = resolve_at_nofollow(newdirfd, &new)?;
+    if let Some(node) = old.file_system.special_node(&old) {
+        let cred = pcb.lock().model.cred;
+        if cred.fsuid != 0 && cred.fsuid != node.metadata().uid {
+            return Err(linux_err(LinuxError::EPERM));
+        }
+        new.file_system.check_special_parent(&new, cred, false)?;
+    }
     if !old.file_system.exists(&old) {
         return Err(AxError::NotFound);
     }
@@ -4447,6 +4572,11 @@ fn sys_renameat(
         return Err(linux_err(LinuxError::EBUSY));
     }
     old.file_system.require_overlay_mutation()?;
+    if old.file_system.special_node(&old).is_some() || new.file_system.special_node(&new).is_some() {
+        let cred = pcb.lock().model.cred;
+        old.file_system.check_special_parent(&old, cred, true)?;
+        new.file_system.check_special_parent(&new, cred, true)?;
+    }
     if old.name == new.name {
         return Ok(0);
     }
@@ -4588,6 +4718,10 @@ fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, _flags: usize) -> Ax
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at(dirfd, &path)?;
+    if let Some(node) = path.file_system.special_node(&path) {
+        node.chmod(current_pcb().lock().model.cred, mode as u32)?;
+        return Ok(0);
+    }
     if !path.file_system.exists(&path) {
         return Err(AxError::NotFound);
     }
@@ -4599,6 +4733,11 @@ fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, _flags: usize) -> Ax
 /// sys_fchmod: Change file permissions by fd.
 fn sys_fchmod(fd: usize, mode: usize) -> AxResult<isize> {
     let entry = fd_entry_of(fd)?;
+    if let Some(node) = entry.special {
+        if matches!(entry.kind, FdKind::SpecialPath) { return Err(AxError::BadFileDescriptor); }
+        node.chmod(current_pcb().lock().model.cred, mode as u32)?;
+        return Ok(0);
+    }
     if !matches!(entry.kind, FdKind::File | FdKind::Dir) {
         return Err(AxError::InvalidInput);
     }
@@ -4615,6 +4754,10 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, owner: usize, group: usize, _flag
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at(dirfd, &path)?;
+    if let Some(node) = path.file_system.special_node(&path) {
+        node.chown(current_pcb().lock().model.cred, owner as u32, group as u32)?;
+        return Ok(0);
+    }
     let meta = path.file_system.metadata(&path).ok_or(AxError::NotFound)?;
     let uid = if owner == usize::MAX { meta.uid } else { owner as u32 };
     let gid = if group == usize::MAX { meta.gid } else { group as u32 };
@@ -4626,6 +4769,11 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, owner: usize, group: usize, _flag
 /// sys_fchown: Change file ownership by fd.
 fn sys_fchown(fd: usize, owner: usize, group: usize) -> AxResult<isize> {
     let entry = fd_entry_of(fd)?;
+    if let Some(node) = entry.special {
+        if matches!(entry.kind, FdKind::SpecialPath) { return Err(AxError::BadFileDescriptor); }
+        node.chown(current_pcb().lock().model.cred, owner as u32, group as u32)?;
+        return Ok(0);
+    }
     let meta = entry.file_system.metadata(&entry.path).ok_or(AxError::NotFound)?;
     let uid = if owner == usize::MAX { meta.uid } else { owner as u32 };
     let gid = if group == usize::MAX { meta.gid } else { group as u32 };
@@ -7001,6 +7149,12 @@ struct PollFd {
 fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
     let mut rev = 0i16;
     match kind {
+        FdKind::SpecialPath => {}
+        FdKind::PipeReadWrite(p) => {
+            let bytes = p.buffer.lock().len();
+            if bytes > 0 { rev |= POLLIN; }
+            if bytes < p.capacity() { rev |= POLLOUT; }
+        }
         FdKind::PipeRead(p) => {
             if !p.buffer.lock().is_empty() {
                 rev |= POLLIN;

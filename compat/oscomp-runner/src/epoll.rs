@@ -43,6 +43,7 @@ impl EpollTarget {
         let readiness = match &entry.kind {
             FdKind::PipeRead(pipe) => DescriptorReadiness::PipeRead(Arc::downgrade(pipe)),
             FdKind::PipeWrite(pipe) => DescriptorReadiness::PipeWrite(Arc::downgrade(pipe)),
+            FdKind::PipeReadWrite(pipe) => DescriptorReadiness::PipeReadWrite(Arc::downgrade(pipe)),
             FdKind::SocketPair { rx, tx } => DescriptorReadiness::SocketPair {
                 rx: Arc::downgrade(rx),
                 tx: Arc::downgrade(tx),
@@ -55,7 +56,7 @@ impl EpollTarget {
             | FdKind::StdErr
             | FdKind::Char(_)
             | FdKind::Block(_) => DescriptorReadiness::Device(entry.kind.clone()),
-            FdKind::File | FdKind::Dir | FdKind::Epoll(_) => {
+            FdKind::SpecialPath | FdKind::File | FdKind::Dir | FdKind::Epoll(_) => {
                 return Err(LinuxError::EPERM.into());
             }
         };
@@ -71,6 +72,7 @@ enum DescriptorReadiness {
     Device(FdKind),
     PipeRead(Weak<MemPipe>),
     PipeWrite(Weak<MemPipe>),
+    PipeReadWrite(Weak<MemPipe>),
     SocketPair {
         rx: Weak<MemPipe>,
         tx: Weak<MemPipe>,
@@ -86,6 +88,7 @@ impl DescriptorReadiness {
             Self::Device(kind) => kind.clone(),
             Self::PipeRead(pipe) => FdKind::PipeRead(pipe.upgrade()?),
             Self::PipeWrite(pipe) => FdKind::PipeWrite(pipe.upgrade()?),
+            Self::PipeReadWrite(pipe) => FdKind::PipeReadWrite(pipe.upgrade()?),
             Self::SocketPair { rx, tx } => FdKind::SocketPair {
                 rx: rx.upgrade()?,
                 tx: tx.upgrade()?,
