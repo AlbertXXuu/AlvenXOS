@@ -1284,8 +1284,17 @@ impl FileSystem {
         let meta = self.metadata(path)?;
         if !meta.is_dir { return None; }
         let dir = Arc::new(Mutex::new(DirectoryFlags { flags: InodeFlags::default(), meta }));
-        self.overlay().lock().dir_flags.insert(path.into(), dir.clone());
-        Some(dir)
+        Some(self.overlay().lock().dir_flags.entry(path.into()).or_insert(dir).clone())
+    }
+
+    /// Follow an open directory across rename. Unlinked directories no longer
+    /// have a name in this mount, even if their old path has been reused.
+    pub fn open_dir_path(&self, path: &str, dir: &Arc<Mutex<DirectoryFlags>>) -> Option<String> {
+        let fs = self.overlay().lock();
+        if fs.dir_flags.get(path).is_some_and(|entry| Arc::ptr_eq(entry, dir)) {
+            return Some(path.into());
+        }
+        fs.dir_flags.iter().find_map(|(name, entry)| Arc::ptr_eq(entry, dir).then(|| name.clone()))
     }
 
     pub fn inode_flags(&self, path: &str) -> InodeFlags {

@@ -80,6 +80,7 @@ pub const SYS_PWRITEV2:   usize = 287;
 pub const SYS_OPENAT:     usize = 56;
 pub const SYS_CLOSE:      usize = 57;
 pub const SYS_STATFS:     usize = 43;
+pub const SYS_FSTATFS:    usize = 44;
 pub const SYS_FSTAT:      usize = 80;
 pub const SYS_NEWFSTATAT: usize = 79;
 pub const SYS_STATX:      usize = 291;
@@ -410,6 +411,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_EPOLL_CTL => sys_epoll_ctl(args[0] as i32, args[1] as i32, args[2] as i32, args[3]),
         SYS_EPOLL_PWAIT | SYS_EPOLL_PWAIT2 => sys_epoll_pwait(args, sys_num == SYS_EPOLL_PWAIT2),
         SYS_STATFS     => sys_statfs(args[0], args[1]),
+        SYS_FSTATFS    => sys_fstatfs(args[0], args[1]),
         SYS_FSTAT      => sys_fstat(args[0], args[1]),
         SYS_NEWFSTATAT => sys_newfstatat(args[0], args[1], args[2], args[3]),
         SYS_STATX      => sys_statx(args[0], args[1], args[2], args[3], args[4]),
@@ -4317,6 +4319,36 @@ fn sys_statfs(path_ptr: usize, buf_ptr: usize) -> AxResult<isize> {
         stat_for_path(&pcb.lock(), &path, &path.file_system)?;
         path.file_system.stats()?
     };
+    write_statfs(buf_ptr, stat)
+}
+
+fn sys_fstatfs(fd: usize, buf_ptr: usize) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let (entry, socket) = {
+        let guard = pcb.lock();
+        let table = guard.fd_table.lock();
+        (table.get(fd).cloned(), table.get_socket(fd).is_some())
+    };
+    let pseudo = |magic| memfs::FsStats { magic, block_size: 4096, ..Default::default() };
+    let stats = if let Some(entry) = entry {
+        match entry.kind {
+            FdKind::SocketPair { .. } => pseudo(0x534f434b), // SOCKFS_MAGIC
+            FdKind::EventFd(_) | FdKind::SignalFd(_) | FdKind::TimerFd(_) | FdKind::Epoll(_) =>
+                pseudo(0x09041934), // ANON_INODE_FS_MAGIC
+            FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_) if entry.special.is_none() =>
+                pseudo(0x50495045), // PIPEFS_MAGIC
+            _ if crate::procfs::lookup(&pcb.lock(), &entry.path).is_some() => pseudo(0x9fa0),
+            _ => entry.file_system.stats()?,
+        }
+    } else if socket {
+        pseudo(0x534f434b)
+    } else {
+        return Err(AxError::BadFileDescriptor);
+    };
+    write_statfs(buf_ptr, stats)
+}
+
+fn write_statfs(buf_ptr: usize, stat: memfs::FsStats) -> AxResult<isize> {
     let words = [
         stat.magic, stat.block_size, stat.blocks, stat.free, stat.available,
         stat.files, stat.free_files, 0, 255, stat.block_size,
@@ -4326,7 +4358,7 @@ fn sys_statfs(path_ptr: usize, buf_ptr: usize) -> AxResult<isize> {
     for (chunk, word) in buf.chunks_exact_mut(8).zip(words) {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
-    write_user_bytes(&pcb.lock(), buf_ptr, &buf)?;
+    write_user_bytes(&current_pcb().lock(), buf_ptr, &buf)?;
     Ok(0)
 }
 
@@ -4562,7 +4594,11 @@ fn directory_entries(
 /// sys_getdents64: Fill the user buffer with Linux `linux_dirent64` records.
 fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
     let count = crate::uaccess::clamp_rw_count(count);
-    let entry = fd_entry_of(fd)?;
+    let mut entry = fd_entry_of(fd)?;
+    if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
+    if let Some(dir) = &entry.directory_flags {
+        entry.path = entry.file_system.open_dir_path(&entry.path, dir).ok_or(AxError::NotFound)?;
+    }
     let snapshot = entry.directory_entries.as_ref().ok_or(AxError::NotADirectory)?;
     let pcb = current_pcb();
     let guard = pcb.lock();
