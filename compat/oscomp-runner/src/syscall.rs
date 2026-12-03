@@ -4962,7 +4962,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, bufsiz: usize) 
         read_user_string(&guard, path_ptr, 4096)?
     };
     if path.is_empty() {
-        if dirfd as i32 == AT_FDCWD { return Err(AxError::NotFound); }
+        if dirfd as isize == AT_FDCWD { return Err(AxError::NotFound); }
         let guard = pcb.lock();
         let table = guard.fd_table.lock();
         if table.get_socket(dirfd).is_some() { return Err(AxError::NotFound); }
