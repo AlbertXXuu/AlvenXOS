@@ -1206,12 +1206,15 @@ struct ExecImage {
 }
 
 impl ExecImage {
-    fn open(fs: &memfs::FileSystem, path: &str) -> AxResult<Option<Self>> {
+    fn open(fs: &memfs::FileSystem, path: &str, cred: &crate::cred::Cred) -> AxResult<Option<Self>> {
         let (bytes, backing) = if let Some(file) = fs.open_file(path) {
+            file.metadata().check_execute(cred)?;
             let access = file.acquire(memfs::FileUse::Execute)?;
             let bytes = file.read_all().ok_or(AxError::NotFound)?;
             (Arc::new(bytes), process::ExecBacking::File(access))
         } else {
+            let Some(meta) = fs.metadata(path) else { return Ok(None); };
+            meta.check_execute(cred)?;
             let Some(data) = fs.read_all(path) else { return Ok(None); };
             let bytes = Arc::new(data);
             (bytes.clone(), process::ExecBacking::Embedded(bytes))
@@ -1222,7 +1225,8 @@ impl ExecImage {
 
 fn find_executable(resolved: &memfs::ResolvedPath, envp: &[String]) -> AxResult<Option<ExecImage>> {
     let path = resolved.name.as_str();
-    if let Some(image) = ExecImage::open(&resolved.file_system, path)? {
+    let cred = current_pcb().lock().model.cred.clone();
+    if let Some(image) = ExecImage::open(&resolved.file_system, path, &cred)? {
         return Ok(Some(image));
     }
     if path.contains('/') {
@@ -1243,7 +1247,7 @@ fn find_executable(resolved: &memfs::ResolvedPath, envp: &[String]) -> AxResult<
     for d in dirs {
         let cand = alloc::format!("{}/{}", d, path);
         if let Ok(resolved) = resolve_at(AT_FDCWD as usize, &cand) {
-            if let Some(image) = ExecImage::open(&resolved.file_system, &resolved.name)? {
+            if let Some(image) = ExecImage::open(&resolved.file_system, &resolved.name, &cred)? {
                 return Ok(Some(image));
             }
         }

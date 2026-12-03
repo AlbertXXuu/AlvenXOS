@@ -77,6 +77,13 @@ pub struct Meta {
 }
 
 impl Meta {
+    pub fn check_execute(&self, cred: &crate::cred::Cred) -> AxResult {
+        if self.mode & 0o170000 != 0o100000 || self.mode & 0o111 == 0 || !self.allows(cred, 1) {
+            return Err(AxError::PermissionDenied);
+        }
+        Ok(())
+    }
+
     pub fn allows(&self, cred: &crate::cred::Cred, mask: u32) -> bool {
         cred.allows_mode(self.mode, self.uid, self.gid, mask)
     }

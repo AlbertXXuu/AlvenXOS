@@ -893,10 +893,7 @@ impl ExecBacking {
         match self {
             Self::File(access) => {
                 let file = &access.file;
-                let meta = file.metadata();
-                if meta.mode & 0o111 == 0 || !meta.allows(cred, 1) {
-                    return Err(AxError::PermissionDenied);
-                }
+                file.metadata().check_execute(cred)?;
                 file.read_all().map(Arc::new).ok_or(AxError::NotFound)
             }
             Self::Embedded(data) => Ok(data.clone()),
