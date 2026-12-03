@@ -143,6 +143,20 @@ impl Backend {
         matches!(self, Self::Lazy { backing: LazyBacking::Shared { .. }, .. })
     }
 
+    pub(crate) fn read_unmapped(&self, start: VirtAddr, output: &mut [u8]) -> bool {
+        match self {
+            Self::Lazy { backing: LazyBacking::Shared { frames, base }, .. } => {
+                frames.read(start - *base, output);
+            }
+            Self::Lazy { backing: LazyBacking::Image(source), .. } => {
+                output.fill(0);
+                source.copy_to(start, output);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub(crate) fn page_source(&self) -> Option<&dyn PageSource> {
         if let Self::Lazy { backing: LazyBacking::Image(source), .. } = self {
             Some(source.as_ref())

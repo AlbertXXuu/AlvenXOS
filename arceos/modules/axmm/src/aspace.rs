@@ -704,10 +704,10 @@ impl AddrSpace {
             }
         } else if let Some(data) = self.compressed_pages.get(page) {
             compressed::read(data, page_offset, dest);
-        } else if let Some(source) = self.areas.find(page).and_then(|area| area.backend().page_source()) {
-            dest.fill(0);
-            source.copy_to(page + page_offset, dest);
-        } else {
+        } else if !self.areas.find(page)
+            .is_some_and(|area| area.flags().contains(MappingFlags::READ)
+                && area.backend().read_unmapped(page + page_offset, dest))
+        {
             return Err(AxError::BadAddress);
         }
         Ok(())

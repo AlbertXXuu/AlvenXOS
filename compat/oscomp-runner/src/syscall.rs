@@ -1908,6 +1908,7 @@ const MAP_SHARED: usize = 0x01;
 const MAP_PRIVATE: usize = 0x02;
 const MAP_FIXED: usize = 0x10;
 const MAP_ANONYMOUS: usize = 0x20;
+const MAP_POPULATE: usize = 0x8000;
 const MAP_FIXED_NOREPLACE: usize = 0x100000;
 
 /// mprotect prot constants (Linux ABI)
@@ -2044,7 +2045,9 @@ fn sys_mmap(
     let mut pcb_guard = pcb.lock();
 
     // Validate and stage the file before replacing any existing mapping.
-    let file = if is_anonymous {
+    let lazy_file = !is_anonymous && flags & MAP_SHARED != 0
+        && !map_flags.contains(MappingFlags::WRITE) && flags & MAP_POPULATE == 0;
+    let mut file = if is_anonymous {
         None
     } else {
         if offset % PAGE_SIZE_4K != 0 {
@@ -2065,7 +2068,7 @@ fn sys_mmap(
             return Err(AxError::PermissionDenied);
         }
         if flags & MAP_SHARED != 0 && map_flags.contains(MappingFlags::WRITE) { entry.check_attr_change()?; }
-        Some(entry.read_file().ok_or(AxError::NotFound)?)
+        Some(entry.read_file_at(offset as u64, aligned_length)?)
     };
 
     let mut attachments = pcb_guard.shm_attachments.lock();
@@ -2112,27 +2115,21 @@ fn sys_mmap(
             .ok_or(AxError::NoMemory)?
     };
 
-    // Perform the mapping. Anonymous regions are mapped *without* physical
-    // pages (like Linux): the pages are handed out on the first access, which
-    // keeps a large `malloc()`/thread-stack reservation from failing just
-    // because the whole range does not fit into RAM at once. File-backed
-    // mappings are populated eagerly because the file contents are copied in
-    // below.
-    if flags & MAP_SHARED != 0 {
+    // Read-only shared file pages are instantiated on first access. Their
+    // backing survives fork and remains available to reads made by the kernel.
+    if lazy_file {
+        let pages = axmm::SharedPages::from_bytes(file.take().ok_or(AxError::BadState)?);
+        aspace.map_shared_pages(start, aligned_length, map_flags, Arc::new(pages))?;
+    } else if flags & MAP_SHARED != 0 {
         aspace.map_shared(start, aligned_length, map_flags)?;
     } else {
         aspace.map_alloc(start, aligned_length, map_flags, file.is_some())?;
     }
     let map_end = start + aligned_length;
-
-    // File-backed mapping: copy the requested file range into the pages.
-    if let Some(file) = file {
-        if offset < file.len() {
-            let n = aligned_length.min(file.len() - offset);
-            if let Err(err) = aspace.write(start, &file[offset..offset + n]) {
-                aspace.unmap(start, aligned_length)?;
-                return Err(err.into());
-            }
+    if let Some(bytes) = file.filter(|bytes| !bytes.is_empty()) {
+        if let Err(err) = aspace.write(start, &bytes) {
+            aspace.unmap(start, aligned_length)?;
+            return Err(err.into());
         }
     }
     drop(aspace);
