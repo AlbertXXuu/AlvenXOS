@@ -775,7 +775,7 @@ fn root_fs() -> &'static Mutex<MemFs> {
         let mut dirs = BTreeSet::new();
         for d in [
             "/", "/tmp", "/var", "/var/tmp", "/dev", "/proc", "/sys", "/etc",
-            "/bin", "/sbin", "/lib", "/usr", "/usr/bin", "/usr/lib", "/home",
+            "/boot", "/bin", "/sbin", "/lib", "/usr", "/usr/bin", "/usr/lib", "/home",
             // The oscomp `openat` test opens "./mnt" as a directory before
             // creating a file inside it; the contest image has no /mnt.
             "/mnt",
@@ -783,6 +783,8 @@ fn root_fs() -> &'static Mutex<MemFs> {
             dirs.insert(String::from(d));
         }
         let mut fs = MemFs::new(dirs);
+        let config = alloc::format!("/boot/config-{}", crate::config::KERNEL_RELEASE);
+        fs.install_regular(&config, crate::config::abi_config().into_bytes(), 0o444, 0, 0);
         // POSIX shared-memory objects live in a writable, shared directory.
         if matches!(axstd::fs::metadata("/dev/shm"), Err(axstd::io::Error::NotFound)) {
             fs.dirs.insert("/dev/shm".into());

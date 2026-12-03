@@ -259,13 +259,61 @@ pub enum FdKind {
     Epoll(Arc<crate::epoll::Epoll>),
 }
 
-/// `eventfd(2)` 的内核对象：`write` 加、`read` 取走并清零（或 `semaphore`
-/// 模式每次减 1）。
-#[derive(Debug)]
+/// An event counter and its waiters belong to the open file description.
 pub struct EventFdObj {
-    pub counter: AtomicU64,
-    /// `EFD_SEMAPHORE`：读一次减 1，而不是一次性取走全部。
-    pub semaphore: bool,
+    count: Mutex<u64>,
+    semaphore: bool,
+    pub wait: axtask::WaitQueue,
+    pub read_generation: AtomicUsize,
+    pub write_generation: AtomicUsize,
+}
+
+impl EventFdObj {
+    pub const MAX: u64 = u64::MAX - 1;
+
+    pub fn new(init: u32, semaphore: bool) -> Self {
+        Self {
+            count: Mutex::new(init.into()),
+            semaphore,
+            wait: axtask::WaitQueue::new(),
+            read_generation: AtomicUsize::new(0),
+            write_generation: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn try_read(&self) -> Option<u64> {
+        let mut count = self.count.lock();
+        if *count == 0 { return None; }
+        let value = if self.semaphore { 1 } else { *count };
+        *count -= value;
+        self.write_generation.fetch_add(1, Ordering::Release);
+        drop(count);
+        self.wait.notify_all(false);
+        Some(value)
+    }
+
+    pub fn try_write(&self, value: u64) -> bool {
+        let mut count = self.count.lock();
+        if value > Self::MAX - *count { return false; }
+        *count += value;
+        self.read_generation.fetch_add(1, Ordering::Release);
+        drop(count);
+        self.wait.notify_all(false);
+        true
+    }
+
+    /// Return the level and both wake sequences under the same counter lock.
+    pub fn sample(&self) -> (u64, [u64; 3]) {
+        let count = self.count.lock();
+        (*count, [self.read_generation.load(Ordering::Relaxed) as u64,
+                  self.write_generation.load(Ordering::Relaxed) as u64, 0])
+    }
+}
+
+impl core::fmt::Debug for EventFdObj {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("EventFd")
+    }
 }
 
 /// A timer and its unread expiration count are shared by duplicate descriptors.
@@ -366,7 +414,7 @@ pub struct FdEntry {
 
 impl FdEntry {
     pub fn new(fd: usize, flags: u32, path: String, kind: FdKind) -> Self {
-        let shared_status = matches!(kind, FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_) | FdKind::TimerFd(_))
+        let shared_status = matches!(kind, FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_) | FdKind::EventFd(_) | FdKind::TimerFd(_))
             .then(|| Arc::new(AtomicU32::new(flags & (O_NONBLOCK | O_APPEND))));
         Self {
             fd,

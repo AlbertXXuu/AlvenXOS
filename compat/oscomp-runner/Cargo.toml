@@ -69,4 +69,6 @@ virtio-drivers = { path = "../virtio-drivers" }
 ext4-view = { path = "../ext4_view" }
 
 [features]
+default = ["eventfd"]
+eventfd = []
 axstd = []

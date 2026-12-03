@@ -44,7 +44,7 @@ impl EpollTarget {
             Self::Socket(_) => true,
             Self::Other(d) => matches!(&d.readiness, DescriptorReadiness::PipeRead(_)
                 | DescriptorReadiness::PipeWrite(_) | DescriptorReadiness::PipeReadWrite(_)
-                | DescriptorReadiness::SocketPair { .. }),
+                | DescriptorReadiness::SocketPair { .. } | DescriptorReadiness::EventFd(_)),
         }
     }
 
@@ -397,6 +397,10 @@ impl Epoll {
                             return None;
                         }
                         readiness?
+                    }
+                    RegisteredTarget::Other { readiness: DescriptorReadiness::EventFd(event), .. } => {
+                        let (ready, epochs) = crate::syscall::eventfd_sample(event.upgrade()?.as_ref(), requested);
+                        (ready, Some(epochs))
                     }
                     RegisteredTarget::Other { readiness, .. } => {
                         use core::sync::atomic::Ordering::Acquire;

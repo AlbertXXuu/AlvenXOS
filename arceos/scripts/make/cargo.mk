@@ -17,6 +17,11 @@ build_args := \
   $(build_args-$(MODE)) \
   $(verbose)
 
+# Rust applications may opt out of their default Cargo features.
+ifeq ($(APP_TYPE):$(APP_DEFAULT_FEATURES),rust:n)
+  build_args += --no-default-features
+endif
+
 RUSTFLAGS := -A unsafe_op_in_unsafe_fn
 RUSTFLAGS_LINK_ARGS := -C link-arg=-T$(LD_SCRIPT) -C link-arg=-no-pie -C link-arg=-znostart-stop-gc
 RUSTDOCFLAGS := -Z unstable-options --enable-index-page -D rustdoc::broken_intra_doc_links

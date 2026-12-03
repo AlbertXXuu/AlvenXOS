@@ -31,3 +31,12 @@ pub const MAX_PROCESS_NUM: usize = 256;
 
 /// Maximum path length for file operations.
 pub const MAX_PATH_LEN: usize = 256;
+
+/// Release shared by uname(2) and the installed ABI configuration.
+pub const KERNEL_RELEASE: &str = "5.0.0";
+
+pub fn abi_config() -> alloc::string::String {
+    let eventfd = if cfg!(feature = "eventfd") { "CONFIG_EVENTFD=y" }
+        else { "# CONFIG_EVENTFD is not set" };
+    alloc::format!("# AlvenXOS lists only Linux ABI features mapped to this build\n{eventfd}\n")
+}

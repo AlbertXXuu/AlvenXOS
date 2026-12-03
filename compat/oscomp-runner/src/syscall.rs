@@ -477,7 +477,10 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         // 这是"进程能同时等一堆事件"的能力：没有它，进程只能串行等待，
         // 模型上就退化成批处理，而不是事件驱动。
         SYS_PSELECT6       => sys_select(args[0], args[1], args[2], args[3], args[4], args[5]),
-        SYS_EVENTFD2       => sys_eventfd2(args[0], args[1]),
+        #[cfg(feature = "eventfd")]
+        SYS_EVENTFD2       => sys_eventfd2(args[0] as u32, args[1] as u32),
+        #[cfg(not(feature = "eventfd"))]
+        SYS_EVENTFD2       => Err(linux_err(LinuxError::ENOSYS)),
         SYS_TIMERFD_CREATE => sys_timerfd_create(args[0], args[1]),
         SYS_TIMERFD_SETTIME => sys_timerfd_settime(args[0], args[1], args[2], args[3]),
         SYS_TIMERFD_GETTIME => sys_timerfd_gettime(args[0], args[1]),
@@ -2577,9 +2580,9 @@ fn read_console_input(flags: u32, buffer: &mut [u8]) -> AxResult<usize> {
     }
 }
 
-/// Sleep until a pipe endpoint changes state. The sequence closes the race
+/// Sleep until an I/O object changes state. The sequence closes the race
 /// between testing the buffer and enqueuing, and the timed wake checks signals.
-fn wait_on_pipe(queue: &axtask::WaitQueue, generation: &AtomicUsize, observed: usize) -> AxResult<()> {
+fn wait_for_io(queue: &axtask::WaitQueue, generation: &AtomicUsize, observed: usize) -> AxResult<()> {
     if crate::task::pending_group_exit_code().is_some() || crate::task::has_interrupting_signal() {
         return Err(linux_err(LinuxError::EINTR));
     }
@@ -2615,7 +2618,7 @@ fn writable_pipe_buffer(pipe: &process::MemPipe, flags: u32, minimum: usize)
         if pipe.capacity().saturating_sub(queue.len()) >= minimum { return Ok(queue); }
         drop(queue);
         if flags & process::O_NONBLOCK != 0 { return Err(AxError::WouldBlock); }
-        wait_on_pipe(&pipe.write_wait, &pipe.write_generation, generation)?;
+        wait_for_io(&pipe.write_wait, &pipe.write_generation, generation)?;
     }
 }
 
@@ -2760,7 +2763,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         Err(error) => return Err(error),
     };
     if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
-    if count == 0 && !matches!(entry.kind, FdKind::Stdin | FdKind::Epoll(_) | FdKind::TimerFd(_)) {
+    if count == 0 && !matches!(entry.kind, FdKind::Stdin | FdKind::Epoll(_) | FdKind::EventFd(_) | FdKind::TimerFd(_)) {
         return Ok(0);
     }
 
@@ -2803,7 +2806,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
                 if entry.flags & process::O_NONBLOCK != 0 {
                     return Err(AxError::WouldBlock);
                 }
-                wait_on_pipe(&pipe.read_wait, &pipe.read_generation, generation)?;
+                wait_for_io(&pipe.read_wait, &pipe.read_generation, generation)?;
             };
             let pcb = current_pcb();
             let guard = pcb.lock();
@@ -2848,20 +2851,15 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             *offset += n as u64;
             Ok(n as isize)
         }
-        // 维度四：eventfd —— 读走计数（`EFD_SEMAPHORE` 时每次 1）。
-        FdKind::EventFd(ef) => {
-            let val = loop {
-                let c = ef.counter.load(Ordering::Acquire);
-                if c > 0 {
-                    let take = if ef.semaphore { 1 } else { c };
-                    ef.counter.store(c - take, Ordering::Release);
-                    break take;
-                }
-                axtask::sleep(core::time::Duration::from_millis(1));
+        FdKind::EventFd(ref event) => {
+            if count < 8 { return Err(AxError::InvalidInput); }
+            let value = loop {
+                let observed = event.read_generation.load(Ordering::Acquire);
+                if let Some(value) = event.try_read() { break value; }
+                if entry.effective_flags() & process::O_NONBLOCK != 0 { return Err(AxError::WouldBlock); }
+                wait_for_io(&event.wait, &event.read_generation, observed)?;
             };
-            let pcb = current_pcb();
-            let guard = pcb.lock();
-            write_user_bytes(&guard, buf_ptr, &val.to_le_bytes())?;
+            write_user_bytes(&current_pcb().lock(), buf_ptr, &value.to_ne_bytes())?;
             Ok(8)
         }
         // 维度四：timerfd —— 读到期的次数。
@@ -3318,6 +3316,7 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
     let count = crate::uaccess::clamp_rw_count(count);
     let entry = match fd_entry_of(fd) {
         Ok(entry) if matches!(entry.kind, FdKind::Epoll(_)) => return Err(AxError::InvalidInput),
+        Ok(entry) if matches!(entry.kind, FdKind::EventFd(_)) && count < 8 => return Err(AxError::InvalidInput),
         _ if count == 0 => return Ok(0),
         Ok(entry) => entry,
         Err(AxError::BadFileDescriptor) => return crate::net::sys_send(fd, buf_ptr, count, 0),
@@ -3326,6 +3325,8 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
     if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
+    // eventfd, like Linux 5.x, consumes just the first native-endian u64.
+    let count = if matches!(entry.kind, FdKind::EventFd(_)) { 8 } else { count };
     let buf = read_user_vec(&pcb_guard, buf_ptr, count)?;
 
     match entry.kind {
@@ -3372,14 +3373,16 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         }
         // Keep raw writes from invalidating the read-only root disk cache.
         FdKind::Block(_) => Err(AxError::ReadOnlyFilesystem),
-        // 维度四：eventfd —— 写入即累加（这就是 sem_post 的内核侧）。
-        FdKind::EventFd(ef) => {
-            if buf.len() < 8 {
-                return Err(AxError::InvalidInput);
+        FdKind::EventFd(ref event) => {
+            drop(pcb_guard);
+            let value = u64::from_ne_bytes(buf[..8].try_into().unwrap());
+            if value == u64::MAX { return Err(AxError::InvalidInput); }
+            loop {
+                let observed = event.write_generation.load(Ordering::Acquire);
+                if event.try_write(value) { return Ok(8); }
+                if entry.effective_flags() & process::O_NONBLOCK != 0 { return Err(AxError::WouldBlock); }
+                wait_for_io(&event.wait, &event.write_generation, observed)?;
             }
-            let val = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-            ef.counter.fetch_add(val, Ordering::AcqRel);
-            Ok(8)
         }
         FdKind::TimerFd(_) | FdKind::SignalFd(_) | FdKind::Epoll(_) => {
             Err(linux_err(LinuxError::EINVAL))
@@ -3555,7 +3558,7 @@ fn open_named_pipe(pipe: Arc<process::MemPipe>, flags: u32) -> AxResult<FdKind> 
             if peers.load(Ordering::Acquire) != 0 || opens.load(Ordering::Acquire) != observed {
                 break;
             }
-            if let Err(err) = wait_on_pipe(queue, generation, sequence) {
+            if let Err(err) = wait_for_io(queue, generation, sequence) {
                 kind.release_endpoint();
                 return Err(err);
             }
@@ -5376,7 +5379,7 @@ fn sys_uname(buf_ptr: usize) -> AxResult<isize> {
     let nodename = b"oscomp\0";
     buf[65..65 + nodename.len()].copy_from_slice(nodename);
     // release
-    let release = b"5.0.0\0";
+    let release = crate::config::KERNEL_RELEASE.as_bytes();
     buf[130..130 + release.len()].copy_from_slice(release);
     // version
     let version = b"ArceOS oscomp-runner\0";
@@ -7256,22 +7259,14 @@ fn now_ms() -> u64 {
     axhal::time::monotonic_time().as_millis() as u64
 }
 
-/// `eventfd2(2)`。
-fn sys_eventfd2(initval: usize, flags: usize) -> AxResult<isize> {
-    const EFD_SEMAPHORE: usize = 1;
-    const EFD_CLOEXEC: usize = 0o2000000;
-    const EFD_NONBLOCK: usize = 0o4000;
-    let obj = Arc::new(process::EventFdObj {
-        counter: AtomicU64::new(initval as u64),
-        semaphore: flags & EFD_SEMAPHORE != 0,
-    });
-    let mut fd_flags = 0u32;
-    if flags & EFD_CLOEXEC != 0 {
-        fd_flags |= O_CLOEXEC;
+#[cfg(feature = "eventfd")]
+fn sys_eventfd2(initval: u32, flags: u32) -> AxResult<isize> {
+    const EFD_SEMAPHORE: u32 = 1;
+    if flags & !(O_CLOEXEC | process::O_NONBLOCK | EFD_SEMAPHORE) != 0 {
+        return Err(AxError::InvalidInput);
     }
-    if flags & EFD_NONBLOCK != 0 {
-        fd_flags |= 0o4000;
-    }
+    let obj = Arc::new(process::EventFdObj::new(initval, flags & EFD_SEMAPHORE != 0));
+    let fd_flags = (flags & (O_CLOEXEC | process::O_NONBLOCK)) | O_RDWR;
     let pcb = current_pcb();
     let guard = pcb.lock();
     let mut table = guard.fd_table.lock();
@@ -7415,6 +7410,14 @@ struct PollFd {
     revents: i16,
 }
 
+pub(crate) fn eventfd_sample(event: &process::EventFdObj, requested: u32) -> (u32, [u64; 3]) {
+    let (count, epochs) = event.sample();
+    let mut ready = 0;
+    if count > 0 { ready |= POLLIN as u32; }
+    if count < process::EventFdObj::MAX { ready |= POLLOUT as u32; }
+    (ready & requested, epochs)
+}
+
 /// 单个 fd 的就绪位（`SignalFd` 需要 PCB，单独在 [`poll_once`] 里补充）。
 fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
     let mut rev = 0i16;
@@ -7451,12 +7454,7 @@ fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
                 rev |= POLLOUT;
             }
         }
-        FdKind::EventFd(o) => {
-            if o.counter.load(Ordering::Acquire) > 0 {
-                rev |= POLLIN;
-            }
-            rev |= POLLOUT;
-        }
+        FdKind::EventFd(o) => return eventfd_sample(o, events as u32).0 as i16,
         FdKind::TimerFd(o) => {
             let mut state = o.state.lock();
             state.refresh();
