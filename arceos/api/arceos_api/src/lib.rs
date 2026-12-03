@@ -331,6 +331,8 @@ pub mod net {
         pub fn ax_tcp_try_recv(socket: &AxTcpSocketHandle, buf: &mut [u8]) -> AxResult<usize>;
         /// Returns whether the TCP socket is readable or writable.
         pub fn ax_tcp_poll(socket: &AxTcpSocketHandle) -> AxResult<AxPollState>;
+        /// Whether a connected stream has received FIN from its peer.
+        pub fn ax_tcp_peer_read_closed(socket: &AxTcpSocketHandle) -> bool;
         /// Returns readiness and the pending-error and terminal flags from one connect snapshot.
         pub fn ax_tcp_poll_with_connect_status(socket: &AxTcpSocketHandle) -> AxResult<(AxPollState, bool, bool)>;
         /// Returns the receive or accept drain, send backpressure, and active connect epochs.

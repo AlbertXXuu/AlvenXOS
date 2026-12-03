@@ -2363,6 +2363,8 @@ const EPOLL_SUPPORTED_EVENTS: u32 = SocketPoll::READ
     | SocketPoll::WRITE
     | SocketPoll::ERROR
     | SocketPoll::HANG_UP
+    | SocketPoll::READ_HANG_UP
+    | 0x0002 // EPOLLPRI
     | EPOLLET
     | EPOLLONESHOT;
 
@@ -2466,7 +2468,7 @@ fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event_ptr: usize) -> AxResult<isiz
     let events = u32::from_le_bytes(event[..4].try_into().unwrap());
     let data = u64::from_le_bytes(event[8..].try_into().unwrap());
     if events & !EPOLL_SUPPORTED_EVENTS != 0
-        || (matches!(target, EpollTarget::Other(_)) && events & (EPOLLET | EPOLLONESHOT) != 0)
+        || (events & EPOLLET != 0 && !target.tracks_edges())
     {
         return Err(AxError::OperationNotSupported);
     }
@@ -7486,7 +7488,7 @@ fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
                 rev |= POLLIN;
             }
             if rx.writers.load(Ordering::Acquire) == 0 {
-                rev |= POLLHUP;
+                rev |= POLLHUP | SocketPoll::READ_HANG_UP as i16;
             }
             if tx.readers.load(Ordering::Acquire) != 0 && tx.buffer.lock().len() < tx.capacity() {
                 rev |= POLLOUT;
@@ -7525,6 +7527,8 @@ fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
         // 错误在 `write` 里报，不在 `poll` 里报）。
         FdKind::Block(_) => rev |= POLLIN | POLLOUT,
     }
+    if rev & POLLIN != 0 { rev |= SocketPoll::READ as i16; }
+    if rev & POLLOUT != 0 { rev |= SocketPoll::WRITE as i16; }
     rev & (events | POLLERR | POLLHUP)
 }
 

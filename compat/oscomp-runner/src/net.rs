@@ -102,12 +102,14 @@ pub(crate) struct SocketPoll {
     writable: bool,
     error: bool,
     hung_up: bool,
+    read_closed: bool,
 }
 
 impl SocketPoll {
     pub(crate) const READ: u32 = 0x0001 | 0x0040; // POLLIN | POLLRDNORM
     pub(crate) const WRITE: u32 = 0x0004 | 0x0100; // POLLOUT | POLLWRNORM
     pub(crate) const ERROR: u32 = 0x0008;
+    pub(crate) const READ_HANG_UP: u32 = 0x2000;
     pub(crate) const HANG_UP: u32 = 0x0010;
 
     /// ppoll and epoll use the same requestable bits and unconditional errors.
@@ -122,6 +124,7 @@ impl SocketPoll {
         if self.error {
             events |= Self::ERROR;
         }
+        if self.read_closed { events |= requested & Self::READ_HANG_UP; }
         if self.hung_up {
             events |= Self::HANG_UP;
         }
@@ -322,7 +325,7 @@ impl TcpSocket {
 
     fn poll(&self) -> AxResult<SocketPoll> {
         if self.full_shut.load(Ordering::Acquire) {
-            return Ok(SocketPoll { readable: true, writable: false, error: false, hung_up: true });
+            return Ok(SocketPoll { readable: true, writable: false, error: false, hung_up: true, read_closed: true });
         }
         let (state, error, hung_up) = api::ax_tcp_poll_with_connect_status(&self.handle)?;
         Ok(SocketPoll {
@@ -330,6 +333,7 @@ impl TcpSocket {
             writable: state.writable,
             error,
             hung_up,
+            read_closed: self.read_shut.load(Ordering::Acquire) || api::ax_tcp_peer_read_closed(&self.handle),
         })
     }
 
@@ -457,6 +461,7 @@ impl UdpSocket {
             writable: state.writable,
             error: false,
             hung_up: false,
+            read_closed: false,
         })
     }
 

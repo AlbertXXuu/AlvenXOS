@@ -1,4 +1,4 @@
-//! Bounded level-triggered readiness for descriptors and edge-triggered readiness for sockets.
+//! Level-triggered and one-shot descriptor events, with edge tracking for pipes and sockets.
 
 extern crate alloc;
 
@@ -39,6 +39,15 @@ pub(crate) struct OpenDescriptor {
 }
 
 impl EpollTarget {
+    pub(crate) fn tracks_edges(&self) -> bool {
+        match self {
+            Self::Socket(_) => true,
+            Self::Other(d) => matches!(&d.readiness, DescriptorReadiness::PipeRead(_)
+                | DescriptorReadiness::PipeWrite(_) | DescriptorReadiness::PipeReadWrite(_)
+                | DescriptorReadiness::SocketPair { .. }),
+        }
+    }
+
     pub(crate) fn descriptor(entry: &FdEntry) -> AxResult<Self> {
         let readiness = match &entry.kind {
             FdKind::PipeRead(pipe) => DescriptorReadiness::PipeRead(Arc::downgrade(pipe)),
@@ -394,7 +403,20 @@ impl Epoll {
                         readiness?
                     }
                     RegisteredTarget::Other { readiness, .. } => {
-                        (poll_other(&readiness.upgrade()?, requested), None)
+                        use core::sync::atomic::Ordering::Acquire;
+                        let kind = readiness.upgrade()?;
+                        let epochs = if entry.events & EPOLLET == 0 { None } else {
+                            match &kind {
+                                FdKind::PipeRead(p) | FdKind::PipeWrite(p) | FdKind::PipeReadWrite(p) =>
+                                    Some([p.read_generation.load(Acquire) as u64,
+                                          p.write_generation.load(Acquire) as u64, 0]),
+                                FdKind::SocketPair { rx, tx } =>
+                                    Some([rx.read_generation.load(Acquire) as u64,
+                                          tx.write_generation.load(Acquire) as u64, 0]),
+                                _ => None,
+                            }
+                        };
+                        (poll_other(&kind, requested), epochs)
                     }
                 };
                 Some(ReadySample {

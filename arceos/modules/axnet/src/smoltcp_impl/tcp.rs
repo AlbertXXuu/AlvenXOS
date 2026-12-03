@@ -774,6 +774,16 @@ impl TcpSocket {
         }
     }
 
+    /// The remote endpoint sent FIN even if buffered bytes remain readable.
+    pub fn peer_read_closed(&self) -> bool {
+        if !self.is_connected() { return false; }
+        let Ok(handle) = self.socket_handle() else { return false };
+        SOCKET_SET.with_socket::<tcp::Socket, _, _>(handle, |sock| {
+            matches!(sock.state(), tcp::State::CloseWait | tcp::State::LastAck
+                | tcp::State::Closing | tcp::State::TimeWait | tcp::State::Closed)
+        })
+    }
+
     fn poll_stream(&self, require_connected: bool) -> AxResult<PollState> {
         let handle = self.socket_handle()?;
         SOCKET_SET.with_socket::<tcp::Socket, _, _>(handle, |socket| {
