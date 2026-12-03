@@ -308,11 +308,11 @@ impl GlobalAllocator {
 
 unsafe impl GlobalAlloc for GlobalAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if let Ok(ptr) = GlobalAllocator::alloc(self, layout) {
-            ptr.as_ptr()
-        } else {
-            alloc::alloc::handle_alloc_error(layout)
-        }
+        // Let fallible collections return TryReserveError to their caller.
+        // Infallible Rust allocations invoke their own allocation error handler.
+        GlobalAllocator::alloc(self, layout)
+            .map(NonNull::as_ptr)
+            .unwrap_or(core::ptr::null_mut())
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
