@@ -1299,6 +1299,7 @@ impl Default for FdTable {
 pub fn spawn_user_task(mut task: axtask::TaskInner, pcb: &Arc<Mutex<ProcessControlBlock>>) {
     task.set_nice(pcb.lock().model.nice as isize);
     axtask::spawn_task_with(task, |task_ref| {
+        axtask::inherit_fair_share(task_ref);
         let mut process = pcb.lock();
         axtask::set_task_policy(task_ref, process.model.scheduling.class());
         process.model.task_ref = Arc::downgrade(task_ref);

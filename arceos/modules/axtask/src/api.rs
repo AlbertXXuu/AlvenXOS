@@ -199,6 +199,12 @@ pub fn set_task_nice(task: &AxTaskRef, nice: isize) {
     crate::run_queue::update_task_schedule(task, |s| s.set_priority(task, nice));
 }
 
+/// Put a newly spawned user task in the fair-share tree of its caller.
+#[cfg(feature = "sched-cfs")]
+pub fn inherit_fair_share(task: &AxTaskRef) {
+    task.inherit_branch(current().as_task_ref());
+}
+
 /// Adds the given task to the run queue, returns the task reference.
 pub fn spawn_task(task: TaskInner) -> AxTaskRef {
     spawn_task_with(task, |_| {})

@@ -15,9 +15,58 @@ enum ReadyKey {
     Fair(u64, isize),
 }
 
+// Fair CPU time is shared recursively. The parent task and each active
+// child subtree compete at one level. Sleeping branches leave the run queue.
+struct FairBranch {
+    parent: Option<Arc<FairBranch>>,
+    id: u64,
+    depth: usize,
+    runtime: AtomicU64,
+    floor: AtomicU64,
+}
+
+const MAX_FAIR_DEPTH: usize = 8;
+
+impl FairBranch {
+    fn child(parent: Option<&Arc<Self>>) -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        // At the depth bound, treat further descendants as peers. This bounds
+        // both work on a scheduling decision and metadata held by orphan chains.
+        if let Some(parent) = parent.filter(|node| node.depth >= MAX_FAIR_DEPTH) {
+            return parent.clone();
+        }
+        Arc::new(Self {
+            parent: parent.cloned(),
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            depth: parent.map_or(1, |node| node.depth + 1),
+            runtime: AtomicU64::new(u64::MAX),
+            floor: AtomicU64::new(0),
+        })
+    }
+
+    fn parent_id(&self) -> u64 {
+        self.parent.as_ref().map_or(0, |node| node.id)
+    }
+}
+
+// A group and a leaf may have the same runtime and numeric ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Member {
+    Group(u64),
+    Leaf(isize),
+}
+
+type FairKey = (u64, u64, Member);
+
+enum FairItem<T> {
+    Group(Arc<FairBranch>),
+    Leaf(Arc<CFSTask<T>>),
+}
+
 /// task for CFS
 pub struct CFSTask<T> {
     inner: T,
+    fair_branch: lazyinit::LazyInit<Arc<FairBranch>>,
     vruntime: AtomicU64,
     running_since: AtomicU64,
     policy: AtomicU16,
@@ -46,6 +95,7 @@ impl<T> CFSTask<T> {
     pub const fn new(inner: T) -> Self {
         Self {
             inner,
+            fair_branch: lazyinit::LazyInit::new(),
             vruntime: AtomicU64::new(0),
             running_since: AtomicU64::new(0),
             policy: AtomicU16::new(0),
@@ -53,6 +103,30 @@ impl<T> CFSTask<T> {
             nice: AtomicIsize::new(0_isize),
             id: AtomicIsize::new(-1),
         }
+    }
+
+    pub(crate) fn inherit_branch(&self, parent: &Self) {
+        self.fair_branch
+            .init_once(FairBranch::child(parent.fair_branch.get()));
+    }
+
+    fn group_id(&self) -> u64 {
+        self.fair_branch.get().map_or(0, |node| node.id)
+    }
+
+    fn fair_path(&self) -> [(u64, Member); MAX_FAIR_DEPTH + 1] {
+        let mut path = [(0, Member::Group(0)); MAX_FAIR_DEPTH + 1];
+        let mut node = self.fair_branch.get();
+        let depth = node.map_or(0, |group| group.depth);
+        path[depth] = (self.get_vruntime(), Member::Leaf(self.get_id()));
+        while let Some(group) = node {
+            path[group.depth - 1] = (
+                group.runtime.load(Ordering::Relaxed),
+                Member::Group(group.id),
+            );
+            node = group.parent.as_ref();
+        }
+        path
     }
 
     fn get_weight(&self) -> isize {
@@ -135,6 +209,11 @@ impl<T> CFSTask<T> {
             }
             let weighted = elapsed.saturating_mul(1024) / self.get_weight() as u64;
             self.vruntime.fetch_add(weighted, Ordering::AcqRel);
+            let mut branch = self.fair_branch.get();
+            while let Some(group) = branch {
+                group.runtime.fetch_add(weighted, Ordering::Relaxed);
+                branch = group.parent.as_ref();
+            }
         }
     }
 
@@ -167,6 +246,10 @@ impl<T> Deref for CFSTask<T> {
 /// [1]: https://en.wikipedia.org/wiki/Completely_Fair_Scheduler
 pub struct CFScheduler<T> {
     ready_queue: BTreeMap<ReadyKey, Arc<CFSTask<T>>>,
+    // The first field of FairKey selects the parent queue. Each nonempty
+    // branch has exactly one entry in that queue, irrespective of fan-out.
+    fair: BTreeMap<FairKey, FairItem<T>>,
+    published: BTreeMap<u64, u64>,
     min_vruntime: u64,
     id_pool: AtomicIsize,
 }
@@ -176,24 +259,129 @@ impl<T> CFScheduler<T> {
     pub const fn new() -> Self {
         Self {
             ready_queue: BTreeMap::new(),
+            fair: BTreeMap::new(),
+            published: BTreeMap::new(),
             min_vruntime: 0,
             id_pool: AtomicIsize::new(0_isize),
         }
     }
+    fn floor_of(&self, group: Option<&Arc<FairBranch>>) -> u64 {
+        group.map_or(self.min_vruntime, |node| node.floor.load(Ordering::Relaxed))
+    }
+
+    fn first_in(&self, group: u64) -> Option<(&FairKey, &FairItem<T>)> {
+        self.fair
+            .range((group, 0, Member::Group(0))..)
+            .next()
+            .filter(|(key, _)| key.0 == group)
+    }
+
+    fn next_fair(&self) -> Option<Arc<CFSTask<T>>> {
+        let mut level = 0;
+        loop {
+            match self.first_in(level)?.1 {
+                FairItem::Group(node) => level = node.id,
+                FairItem::Leaf(task) => return Some(task.clone()),
+            }
+        }
+    }
+
+    /// Publish each nonempty child queue once in its parent, using the
+    /// group's aggregate CPU time as its key. Empty subtrees own no entry.
+    fn refresh(&mut self, mut group: Option<&Arc<FairBranch>>) {
+        while let Some(node) = group {
+            let parent = node.parent_id();
+            let old = self.published.get(&node.id).copied();
+            let candidate = self
+                .first_in(node.id)
+                .map(|_| node.runtime.load(Ordering::Relaxed));
+            if old != candidate {
+                if let Some(time) = old {
+                    self.fair.remove(&(parent, time, Member::Group(node.id)));
+                    self.published.remove(&node.id);
+                }
+                if let Some(time) = candidate {
+                    self.published.insert(node.id, time);
+                    self.fair.insert(
+                        (parent, time, Member::Group(node.id)),
+                        FairItem::Group(node.clone()),
+                    );
+                }
+            }
+            group = node.parent.as_ref();
+        }
+    }
+
+    fn enqueue(&mut self, task: Arc<CFSTask<T>>) {
+        if task.class_rank() > 0 {
+            self.ready_queue.insert(task.ready_key(), task);
+        } else {
+            let key = (
+                task.group_id(),
+                task.get_vruntime(),
+                Member::Leaf(task.get_id()),
+            );
+            self.fair.insert(key, FairItem::Leaf(task.clone()));
+            self.refresh(task.fair_branch.get());
+        }
+    }
+
+    fn dequeue(&mut self, task: &Arc<CFSTask<T>>) -> Option<Arc<CFSTask<T>>> {
+        if task.class_rank() > 0 {
+            return self.ready_queue.remove(&task.ready_key());
+        }
+        let key = (
+            task.group_id(),
+            task.get_vruntime(),
+            Member::Leaf(task.get_id()),
+        );
+        let FairItem::Leaf(removed) = self.fair.remove(&key)? else {
+            unreachable!()
+        };
+        self.refresh(task.fair_branch.get());
+        Some(removed)
+    }
+
+    fn update_floors(&mut self, task: &CFSTask<T>) {
+        let mut time = task.get_vruntime();
+        let mut group = task.fair_branch.get();
+        while let Some(node) = group {
+            let ready = self.first_in(node.id).map_or(time, |(key, _)| key.1);
+            node.floor.fetch_max(time.min(ready), Ordering::Relaxed);
+            time = node.runtime.load(Ordering::Relaxed);
+            group = node.parent.as_ref();
+        }
+        let ready = self.first_in(0).map_or(time, |(key, _)| key.1);
+        self.min_vruntime = self.min_vruntime.max(time.min(ready));
+    }
+
+    pub(crate) fn account_departing(&mut self, task: &Arc<CFSTask<T>>) {
+        task.account_runtime(axhal::time::monotonic_time_nanos(), false);
+        self.refresh(task.fair_branch.get());
+    }
+
     /// Bound a sleeper's virtual-time credit when it rejoins the ready queue.
     /// Otherwise many tasks waking together can each replay the whole time
     /// they slept before an already-runnable peer receives another slice.
     pub(crate) fn place_waking_task(&self, task: &CFSTask<T>) {
         let lag = axhal::time::NANOS_PER_SEC / axconfig::TICKS_PER_SEC as u64;
-        task.vruntime
-            .fetch_max(self.min_vruntime.saturating_sub(lag), Ordering::AcqRel);
+        task.vruntime.fetch_max(
+            self.floor_of(task.fair_branch.get()).saturating_sub(lag),
+            Ordering::AcqRel,
+        );
+        let mut group = task.fair_branch.get();
+        while let Some(node) = group {
+            let floor = self.floor_of(node.parent.as_ref()).saturating_sub(lag);
+            node.runtime.fetch_max(floor, Ordering::Relaxed);
+            group = node.parent.as_ref();
+        }
     }
 
     pub(crate) fn change_policy(&mut self, task: &Arc<CFSTask<T>>, policy: TaskPolicy) -> bool {
         if task.policy() == policy {
             return false;
         }
-        let queued = self.ready_queue.remove(&task.ready_key());
+        let queued = self.dequeue(task);
         if task.running_since.load(Ordering::Acquire) != 0 {
             task.account_runtime(axhal::time::monotonic_time_nanos(), true);
         }
@@ -229,22 +417,32 @@ impl<T> BaseScheduler for CFScheduler<T> {
     fn init(&mut self) {}
 
     fn add_task(&mut self, task: Self::SchedItem) {
+        if let Some(node) = task.fair_branch.get() {
+            let floor = self.floor_of(node.parent.as_ref());
+            let _ = node.runtime.compare_exchange(
+                u64::MAX,
+                floor,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
         let taskid = self.id_pool.fetch_add(1, Ordering::Release);
-        task.set_vruntime(self.min_vruntime);
+        task.set_vruntime(self.floor_of(task.fair_branch.get()));
         task.set_id(taskid);
-        self.ready_queue.insert(task.ready_key(), task);
+        self.enqueue(task);
     }
 
     fn remove_task(&mut self, task: &Self::SchedItem) -> Option<Self::SchedItem> {
-        self.ready_queue.remove(&task.ready_key())
+        self.dequeue(task)
     }
 
     fn pick_next_task(&mut self) -> Option<Self::SchedItem> {
-        let (key, task) = self.ready_queue.pop_first()?;
-        if let ReadyKey::Fair(runtime, _) = key {
-            self.min_vruntime = self.min_vruntime.max(runtime);
+        if let Some((_, task)) = self.ready_queue.pop_first() {
+            return Some(task);
         }
-        Some(task)
+        let task = self.next_fair()?;
+        self.update_floors(&task);
+        self.dequeue(&task)
     }
 
     fn put_prev_task(&mut self, prev: Self::SchedItem, preempt: bool) {
@@ -265,31 +463,29 @@ impl<T> BaseScheduler for CFScheduler<T> {
                 prev.rr_runtime.store(0, Ordering::Release);
             }
         }
-        self.ready_queue.insert(prev.ready_key(), prev);
+        self.enqueue(prev);
     }
 
     fn task_tick(&mut self, current: &Self::SchedItem) -> bool {
         current.account_runtime(axhal::time::monotonic_time_nanos(), true);
-        let next = self.ready_queue.first_key_value().map(|(key, _)| *key);
-        if let ReadyKey::Fair(runtime, _) = current.ready_key() {
-            match next {
-                Some(ReadyKey::Fair(next, _)) => {
-                    self.min_vruntime = self.min_vruntime.max(runtime.min(next))
+        if let Some((&ReadyKey::Realtime(next_prio, _), _)) = self.ready_queue.first_key_value() {
+            return match current.ready_key() {
+                ReadyKey::Realtime(prio, _) => {
+                    next_prio < prio
+                        || (next_prio == prio
+                            && matches!(current.policy(), TaskPolicy::RoundRobin(_))
+                            && current.rr_runtime.load(Ordering::Acquire) >= RR_INTERVAL_NS)
                 }
-                None => self.min_vruntime = self.min_vruntime.max(runtime),
-                _ => {}
-            }
+                ReadyKey::Fair(..) => true,
+            };
         }
-        match (current.ready_key(), next) {
-            (_, None) => false,
-            (ReadyKey::Realtime(current_prio, _), Some(ReadyKey::Realtime(next_prio, _))) => {
-                next_prio < current_prio
-                    || (next_prio == current_prio
-                        && matches!(current.policy(), TaskPolicy::RoundRobin(_))
-                        && current.rr_runtime.load(Ordering::Acquire) >= RR_INTERVAL_NS)
-            }
-            (key, Some(next)) => next < key,
+        if current.class_rank() > 0 {
+            return false;
         }
+        self.refresh(current.fair_branch.get());
+        self.update_floors(current);
+        self.next_fair()
+            .is_some_and(|next| next.fair_path() < current.fair_path())
     }
 
     fn set_priority(&mut self, task: &Self::SchedItem, prio: isize) -> bool {

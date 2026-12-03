@@ -557,6 +557,8 @@ impl AxRunQueue {
     /// Core reschedule subroutine.
     /// Pick the next task to run and switch to it.
     fn resched(&mut self) {
+        #[cfg(feature = "sched-cfs")]
+        self.scheduler.lock().account_departing(crate::current().as_task_ref());
         let next = self
             .scheduler
             .lock()
