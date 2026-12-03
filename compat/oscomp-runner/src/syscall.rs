@@ -74,6 +74,7 @@ pub const SYS_PREAD64:    usize = 67;
 pub const SYS_PWRITE64:   usize = 68;
 pub const SYS_PREADV:     usize = 69;
 pub const SYS_PWRITEV:    usize = 70;
+pub const SYS_SENDFILE:   usize = 71;
 pub const SYS_PREADV2:    usize = 286;
 pub const SYS_PWRITEV2:   usize = 287;
 pub const SYS_OPENAT:     usize = 56;
@@ -393,6 +394,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_PWRITEV    => sys_pwritev(args[0], args[1], args[2], args[3] as i64),
         // Native LP64 supplies the complete offset in a3. The raw Linux ABI
         // reserves a4 for the high word and passes RWF flags in a5.
+        SYS_SENDFILE    => sys_sendfile(args[0], args[1], args[2], args[3]),
         SYS_PREADV2    => sys_preadv2(args[0], args[1], args[2], args[3] as i64, args[5] as u32),
         SYS_PWRITEV2   => sys_pwritev2(args[0], args[1], args[2], args[3] as i64, args[5] as u32),
         SYS_OPENAT     => sys_openat(args[0], args[1], args[2], args[3]),
@@ -2596,6 +2598,35 @@ fn wait_on_pipe(queue: &axtask::WaitQueue, generation: &AtomicUsize, observed: u
     Ok(())
 }
 
+/// Wait for enough capacity and pin the queue while the caller commits.
+fn writable_pipe_buffer(pipe: &process::MemPipe, flags: u32, minimum: usize)
+    -> AxResult<axstd::sync::MutexGuard<'_, alloc::collections::VecDeque<u8>>>
+{
+    loop {
+        let generation = pipe.write_generation.load(Ordering::Acquire);
+        let queue = pipe.buffer.lock();
+        if pipe.readers.load(Ordering::Acquire) == 0 {
+            drop(queue);
+            current_pcb().lock().pending_signals.lock().add(crate::task::SIGPIPE as i32);
+            return Err(AxError::BrokenPipe);
+        }
+        if pipe.capacity().saturating_sub(queue.len()) >= minimum { return Ok(queue); }
+        drop(queue);
+        if flags & process::O_NONBLOCK != 0 { return Err(AxError::WouldBlock); }
+        wait_on_pipe(&pipe.write_wait, &pipe.write_generation, generation)?;
+    }
+}
+
+fn write_stream_part(pipe: &process::MemPipe, flags: u32, data: &[u8], minimum: usize) -> AxResult<usize> {
+    let mut queue = writable_pipe_buffer(pipe, flags, minimum)?;
+    let n = data.len().min(pipe.capacity().saturating_sub(queue.len()));
+    queue.try_reserve(n).map_err(|_| AxError::NoMemory)?;
+    queue.extend(&data[..n]);
+    drop(queue);
+    pipe.notify_readers();
+    Ok(n)
+}
+
 /// Writes up to the pipe's atomic limit must fit together. Stream sockets
 /// use a zero limit and may fill the remaining buffer with a partial write.
 fn write_buffered_stream(
@@ -2604,37 +2635,117 @@ fn write_buffered_stream(
     data: &[u8],
     atomic_limit: usize,
 ) -> AxResult<isize> {
-    let mut written = 0;
-    while written < data.len() {
-        let generation = pipe.write_generation.load(Ordering::Acquire);
-        let mut queue = pipe.buffer.lock();
-        if pipe.readers.load(Ordering::Acquire) == 0 {
-            drop(queue);
-            current_pcb().lock().pending_signals.lock().add(crate::task::SIGPIPE as i32);
-            return if written == 0 { Err(AxError::BrokenPipe) } else { Ok(written as isize) };
-        }
-        let available = pipe.capacity().saturating_sub(queue.len());
-        let remaining = data.len() - written;
-        if available > 0 && (data.len() > atomic_limit || remaining <= available) {
-            let n = available.min(remaining);
-            if queue.try_reserve(n).is_err() {
-                return if written == 0 { Err(AxError::NoMemory) } else { Ok(written as isize) };
-            }
-            queue.extend(&data[written..written + n]);
-            written += n;
-            drop(queue);
-            pipe.notify_readers();
-            continue;
-        }
-        drop(queue);
-        if flags & process::O_NONBLOCK != 0 {
-            return if written == 0 { Err(AxError::WouldBlock) } else { Ok(written as isize) };
-        }
-        if let Err(err) = wait_on_pipe(&pipe.write_wait, &pipe.write_generation, generation) {
-            return if written == 0 { Err(err) } else { Ok(written as isize) };
+    let minimum = if data.len() <= atomic_limit { data.len() } else { 1 };
+    let mut done = 0;
+    while done < data.len() {
+        match write_stream_part(pipe, flags, &data[done..], minimum) {
+            Ok(n) => done += n,
+            Err(error) if done == 0 => return Err(error),
+            Err(_) => break,
         }
     }
-    Ok(written as isize)
+    Ok(done as isize)
+}
+
+/// Read regular-file data in bounded batches. After a short write or an
+/// error, report only the bytes accepted by the destination.
+fn sendfile_chunks(input: &process::FdEntry, position: u64, count: usize,
+                   mut write: impl FnMut(&[u8], usize) -> AxResult<usize>) -> AxResult<usize> {
+    const BATCH: usize = 64 * 1024;
+    if position > (i64::MAX as u64).saturating_sub(count as u64) { return Err(AxError::InvalidInput); }
+    let mut done = 0;
+    while done < count {
+        let n = (count - done).min(BATCH);
+        let transfer = input.read_file_at(position + done as u64, n).and_then(|data| {
+            if data.is_empty() { return Ok(0); }
+            write(&data, done)
+        });
+        match transfer {
+            Ok(written) => {
+                done += written;
+                if written < n { break; }
+            }
+            Err(error) if done == 0 => return Err(error),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
+}
+
+fn sendfile_to_file(input: &process::FdEntry, output: &process::FdEntry,
+                    explicit: Option<u64>, count: usize) -> AxResult<usize> {
+    output.file_system.require_writable()?;
+    let transfer = |start, dest: &mut u64| {
+        if *dest > (i64::MAX as u64).saturating_sub(count as u64) { return Err(AxError::InvalidInput); }
+        sendfile_chunks(input, start, count, |data, _| {
+            let (n, end) = output.write_file_at(Some(*dest), data)?;
+            *dest = end;
+            Ok(n)
+        })
+    };
+    if let Some(start) = explicit { return transfer(start, &mut output.offset.lock()); }
+    if Arc::ptr_eq(&input.offset, &output.offset) {
+        let mut pos = output.offset.lock();
+        return transfer(*pos, &mut pos);
+    }
+    // Two threads can transfer in opposite directions between the same two
+    // open descriptions. Always take the cursors in the same order.
+    let (mut src, mut dest) = if Arc::as_ptr(&input.offset) < Arc::as_ptr(&output.offset) {
+        (input.offset.lock(), output.offset.lock())
+    } else {
+        let dest = output.offset.lock();
+        (input.offset.lock(), dest)
+    };
+    let n = transfer(*src, &mut dest)?;
+    *src += n as u64;
+    Ok(n)
+}
+
+fn transfer_file(out_fd: usize, in_fd: usize, explicit: Option<i64>, count: usize) -> AxResult<usize> {
+    let input = fd_entry_of(in_fd)?;
+    let output = fd_entry_of(out_fd)?;
+    if input.flags & (O_WRONLY | process::O_PATH) != 0 || output.flags & process::O_PATH != 0
+        || output.flags & (O_WRONLY | O_RDWR) == 0 {
+        return Err(AxError::BadFileDescriptor);
+    }
+    if !matches!(input.kind, FdKind::File) {
+        return Err(if explicit.is_some() { linux_err(LinuxError::ESPIPE) } else { AxError::InvalidInput });
+    }
+    if output.flags & O_APPEND != 0 || explicit.is_some_and(|pos| pos < 0) || count > isize::MAX as usize {
+        return Err(AxError::InvalidInput);
+    }
+    let explicit = explicit.map(|pos| pos as u64);
+    let count = count.min(0x7fff_f000);
+    match &output.kind {
+        FdKind::File => sendfile_to_file(&input, &output, explicit, count),
+        FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe) => {
+            // A broken or full pipe is detected even if the input is at EOF.
+            drop(writable_pipe_buffer(pipe, output.flags, 1)?);
+            let send = |pos| sendfile_chunks(&input, pos, count, |bytes, done| {
+                // Once any data is queued, return progress instead of waiting
+                // for the reader to create more room.
+                let flags = output.flags | if done == 0 { 0 } else { process::O_NONBLOCK };
+                write_stream_part(pipe, flags, bytes, 1)
+            });
+            if let Some(pos) = explicit { return send(pos); }
+            let mut cursor = input.offset.lock();
+            let n = send(*cursor)?;
+            *cursor += n as u64;
+            Ok(n)
+        }
+        _ => Err(AxError::InvalidInput),
+    }
+}
+
+fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) -> AxResult<isize> {
+    if offset_ptr == 0 { return Ok(transfer_file(out_fd, in_fd, None, count)? as isize); }
+    let pcb = current_pcb();
+    let bytes = read_user_vec(&pcb.lock(), offset_ptr, size_of::<i64>())?;
+    let pos = i64::from_le_bytes(bytes[..].try_into().unwrap());
+    let result = transfer_file(out_fd, in_fd, Some(pos), count);
+    let next = pos + result.as_ref().copied().unwrap_or(0) as i64;
+    write_user_bytes(&pcb.lock(), offset_ptr, &next.to_le_bytes())?;
+    Ok(result? as isize)
 }
 
 /// sys_read: Read from a file descriptor.
