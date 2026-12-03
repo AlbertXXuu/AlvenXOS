@@ -619,7 +619,7 @@ fn current_tgid() -> Pid {
 /// file descriptor table, and other resources.
 /// Returns 0 to the child, child's PID to the parent.
 fn sys_fork() -> AxResult<isize> {
-    sys_fork_with_stack(0)
+    sys_fork_with_stack(0, crate::task::SIGCHLD)
 }
 
 fn copy_user_pages(
@@ -647,7 +647,7 @@ fn copy_user_pages(
     Ok(())
 }
 
-fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
+fn sys_fork_with_stack(stack: usize, parent_signal: usize) -> AxResult<isize> {
     // 阶段 5：孩子属于"进程"，所以子进程的 `ppid` 是父进程的 TGID（从 worker
     // 线程 fork 出来的孩子，父进程仍然是整个线程组）。资源仍然从调用者自己的
     // PCB 上读：同一线程组的 PCB 共享同一批 `Arc`。
@@ -743,12 +743,13 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
         argv: Arc::new(axstd::sync::Mutex::new(parent.argv.lock().clone())),
         children: Arc::new(axstd::sync::Mutex::new(Vec::new())),
         thread_group: Arc::new(axstd::sync::Mutex::new(process::ThreadGroup::new_child(
-            child_pid, parent_pgid, parent_sid,
+            child_pid, parent_pgid, parent_sid, parent_signal,
         ))),
         page_table_root: Arc::new(axstd::sync::Mutex::new(page_table_root)),
         signal_actions: Arc::new(axstd::sync::Mutex::new(*parent.signal_actions.lock())),
         signal_mask: Arc::new(axstd::sync::Mutex::new(parent.signal_mask.lock().clone())),
         pending_signals: Arc::new(axstd::sync::Mutex::new(axtask::SigSet::new())),
+        suspend_saved_mask: None,
         sig_stack: Arc::new(axstd::sync::Mutex::new(*parent.sig_stack.lock())),
         wait_queue: Arc::new(axtask::WaitQueue::new()),
         capture_output: false,
@@ -866,9 +867,12 @@ fn sys_clone(
 
     // `CLONE_THREAD` only makes sense with a shared address space (Linux
     // requires `CLONE_VM` as well), so treat it as implying `CLONE_VM`.
+    if flags & 0xff > 64 {
+        return Err(AxError::InvalidInput);
+    }
     let is_thread = flags & CLONE_THREAD as usize != 0;
     if !is_thread && flags & CLONE_VM as usize == 0 {
-        return sys_fork_with_stack(stack);
+        return sys_fork_with_stack(stack, flags & 0xff);
     }
 
     // Thread-like clone: share the address space, fd table and cwd.
@@ -891,7 +895,7 @@ fn sys_clone(
         (
             child_pid,
             Arc::new(axstd::sync::Mutex::new(process::ThreadGroup::new_child(
-                child_pid, pgid, sid,
+                child_pid, pgid, sid, flags & 0xff,
             ))),
         )
     };
@@ -981,6 +985,7 @@ fn sys_clone(
         signal_actions: parent.signal_actions.clone(),
         signal_mask: Arc::new(axstd::sync::Mutex::new(parent.signal_mask.lock().clone())),
         pending_signals: Arc::new(axstd::sync::Mutex::new(axtask::SigSet::new())),
+        suspend_saved_mask: None,
         sig_stack: Arc::new(axstd::sync::Mutex::new(process::SigStackInfo::default())),
         // 线程共享 leader 的等待队列：`mark_exited` 唤醒的是父进程（TGID）挂在
         // leader PCB 上的那个队列，组里任何一个线程在 `wait4()` 里睡觉都要能被
@@ -6239,22 +6244,17 @@ fn sys_sigsuspend(mask_ptr: usize, sigsetsize: usize) -> AxResult<isize> {
     };
 
     loop {
-        let ready = {
-            let g = pcb.lock();
-            let mask = g.signal_mask.lock().bits();
-            let pending = g.pending_signals.lock().bits();
-            let rt = g.model.rt_pending.lock();
-            (pending & !mask) != 0 || rt.peek_signo(mask).is_some()
-        };
-        if ready || crate::task::pending_group_exit_code().is_some() {
+        if crate::task::has_interrupting_signal() {
+            // The temporary mask remains active while the trap path selects
+            // the handler. rt_sigreturn restores the caller's original mask.
+            pcb.lock().suspend_saved_mask = Some(old);
+            break;
+        }
+        if crate::task::pending_group_exit_code().is_some() {
+            pcb.lock().signal_mask.lock().set_bits(old);
             break;
         }
         axtask::sleep(core::time::Duration::from_millis(10));
-    }
-
-    {
-        let g = pcb.lock();
-        g.signal_mask.lock().set_bits(old);
     }
     Err(linux_err(LinuxError::EINTR))
 }

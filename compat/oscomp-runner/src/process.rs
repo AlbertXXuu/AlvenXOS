@@ -378,6 +378,8 @@ pub struct ThreadGroup {
     /// Exit code recorded by `exit_group()` (reported to the parent once the
     /// last thread is gone).
     pub group_exit_code: i32,
+    /// Signal requested in the low byte of clone flags, or SIGCHLD for fork.
+    pub parent_signal: usize,
 }
 
 impl ThreadGroup {
@@ -387,11 +389,11 @@ impl ThreadGroup {
     /// which is right for `init` (pgid = sid = 1) but *not* for a forked child --
     /// use [`Self::new_child`] there.
     pub fn new(tgid: Pid) -> Self {
-        Self::new_child(tgid, tgid, tgid)
+        Self::new_child(tgid, tgid, tgid, 0)
     }
 
     /// Create the group of a process that inherits `pgid`/`sid` from its parent.
-    pub fn new_child(tgid: Pid, pgid: Pid, sid: Pid) -> Self {
+    pub fn new_child(tgid: Pid, pgid: Pid, sid: Pid, parent_signal: usize) -> Self {
         Self {
             tgid,
             pgid,
@@ -399,6 +401,7 @@ impl ThreadGroup {
             threads: alloc::vec![tgid],
             exit_group: false,
             group_exit_code: 0,
+            parent_signal,
         }
     }
 
@@ -526,6 +529,8 @@ pub struct ProcessControlBlock {
     /// Signal mask (blocked signals).
     pub signal_mask: Arc<Mutex<axtask::SigSet>>,
     /// Pending signals for this process.
+    /// Mask restored by rt_sigreturn after rt_sigsuspend delivers a handler.
+    pub suspend_saved_mask: Option<u64>,
     pub pending_signals: Arc<Mutex<axtask::SigSet>>,
     /// Signal stack info.
     pub sig_stack: Arc<Mutex<SigStackInfo>>,
@@ -1576,7 +1581,12 @@ pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exi
     );
 
     // Step 2: record the status, adopt orphans, wake the parent.
+    let parent_signal = group.lock().parent_signal;
+    let parent = pcb.lock().ppid;
     mark_exited(&pcb, exit_code, exit_signal);
+    if was_member && remaining == 0 && parent_signal != 0 {
+        crate::task::notify_parent_exit(parent, parent_signal);
+    }
 
     if pid == INIT_PID {
         // Init never exits; if it ever did there would be nobody to adopt its
@@ -1945,6 +1955,7 @@ pub fn create_init_process(
         signal_actions: Arc::new(Mutex::new([SigAction::default(); MAX_SIGNUM])),
         signal_mask: Arc::new(Mutex::new(axtask::SigSet::new())),
         pending_signals: Arc::new(Mutex::new(axtask::SigSet::new())),
+        suspend_saved_mask: None,
         sig_stack: Arc::new(Mutex::new(SigStackInfo::default())),
         wait_queue: Arc::new(axtask::WaitQueue::new()),
         capture_output: false,

@@ -375,6 +375,25 @@ pub fn send_signal_to_group(tgid: Pid, signum: usize) -> bool {
     true
 }
 
+/// Deliver one process-directed child exit notification. If all live
+/// threads block it, keep it pending on a member until its mask changes.
+pub fn notify_parent_exit(parent: Pid, signum: usize) {
+    let members = process::process_manager().lock().threads_of(parent);
+    let mut blocked = None;
+    for (_, member) in members {
+        let pcb = member.lock();
+        if pcb.state == process::ProcessState::Exited { continue; }
+        if !pcb.signal_mask.lock().contains(signum as i32) {
+            pcb.pending_signals.lock().add(signum as i32);
+            return;
+        }
+        blocked.get_or_insert_with(|| member.clone());
+    }
+    if let Some(member) = blocked {
+        member.lock().pending_signals.lock().add(signum as i32);
+    }
+}
+
 /// `Some(exit_code)` when `exit_group()` doomed the current thread group.
 ///
 /// Checked by the trap handler before returning to user mode: once the group is
@@ -534,7 +553,7 @@ pub fn deliver_signal(trap_cx: &mut TrapContext, restart_wait: Option<(usize, us
     };
 
     // Now we have a signal with a user handler
-    let pcb_guard = pcb.lock();
+    let mut pcb_guard = pcb.lock();
 
     // Clear the pending bit
     {
@@ -549,7 +568,8 @@ pub fn deliver_signal(trap_cx: &mut TrapContext, restart_wait: Option<(usize, us
     };
 
     // Save the original signal mask BEFORE modifying it
-    let orig_mask = pcb_guard.signal_mask.lock().clone();
+    let orig_mask = pcb_guard.suspend_saved_mask.take()
+        .unwrap_or_else(|| pcb_guard.signal_mask.lock().bits());
 
     // Block the signal during handler execution (and the action's mask)
     {
@@ -637,7 +657,7 @@ pub fn deliver_signal(trap_cx: &mut TrapContext, restart_wait: Option<(usize, us
     }
 
     // Write ORIGINAL signal mask (before blocking)
-    let mask_bytes = orig_mask.bits().to_le_bytes();
+    let mask_bytes = orig_mask.to_le_bytes();
     let mask_offset = signum_offset + 8;
     if aspace.write(VirtAddr::from_usize(sigframe_top + mask_offset), &mask_bytes).is_err() {
         return false;

@@ -225,6 +225,7 @@ fn run_elf_test_inner(
         signal_actions: Arc::new(Mutex::new([process::SigAction::default(); process::MAX_SIGNUM])),
         signal_mask: Arc::new(Mutex::new(axtask::SigSet::new())),
         pending_signals: Arc::new(Mutex::new(axtask::SigSet::new())),
+        suspend_saved_mask: None,
         sig_stack: Arc::new(Mutex::new(process::SigStackInfo::default())),
         wait_queue: Arc::new(axtask::WaitQueue::new()),
         capture_output: false,
