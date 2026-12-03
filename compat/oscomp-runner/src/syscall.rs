@@ -42,7 +42,7 @@
 
 extern crate alloc;
 
-use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, sync::{Arc, Weak}, vec::Vec};
 use axerrno::{AxError, AxResult, LinuxError};
 use axmm::AddrSpace;
 use memory_addr::{PAGE_SIZE_4K, PageIter4K, VirtAddr, VirtAddrRange};
@@ -1992,6 +1992,11 @@ fn sys_mmap(
         if !matches!(entry.kind, FdKind::File) {
             return Err(AxError::InvalidInput);
         }
+        if entry.flags & O_WRONLY != 0
+            || flags & MAP_SHARED != 0 && map_flags.contains(MappingFlags::WRITE) && entry.flags & O_RDWR == 0
+        {
+            return Err(AxError::PermissionDenied);
+        }
         Some(entry.file_system.read_all(&entry.path).ok_or(AxError::NotFound)?)
     };
 
@@ -2045,7 +2050,7 @@ fn sys_mmap(
     // because the whole range does not fit into RAM at once. File-backed
     // mappings are populated eagerly because the file contents are copied in
     // below.
-    if is_anonymous && (flags & MAP_SHARED) != 0 {
+    if flags & MAP_SHARED != 0 {
         aspace.map_shared(start, aligned_length, map_flags)?;
     } else {
         aspace.map_alloc(start, aligned_length, map_flags, file.is_some())?;
@@ -2561,6 +2566,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         FdKind::Dir => Err(AxError::IsADirectory),
         FdKind::PipeRead(pipe) => {
             let data = loop {
+                let generation = pipe.read_generation.load(Ordering::Acquire);
                 let mut q = pipe.buffer.lock();
                 if !q.is_empty() {
                     let mut out = Vec::with_capacity(count.min(q.len()));
@@ -2576,10 +2582,28 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
                     break Vec::new();
                 }
                 drop(q);
-                if crate::task::pending_group_exit_code().is_some() {
+                if entry.flags & process::O_NONBLOCK != 0 {
+                    return Err(AxError::WouldBlock);
+                }
+                if crate::task::pending_group_exit_code().is_some() || crate::task::has_interrupting_signal() {
                     return Err(linux_err(LinuxError::EINTR));
                 }
-                axtask::yield_now();
+                let pcb = current_pcb();
+                {
+                    let mut task = pcb.lock();
+                    if matches!(task.state, ProcessState::Ready | ProcessState::Running) {
+                        task.state = ProcessState::Blocked;
+                    }
+                }
+                // Recheck under the queue lock so data or EOF arriving before
+                // enqueue is visible. Periodic wakeups also pick up signals.
+                pipe.read_wait.wait_timeout_if(core::time::Duration::from_millis(20), || {
+                    pipe.read_generation.load(Ordering::Acquire) == generation
+                });
+                let mut task = pcb.lock();
+                if task.state == ProcessState::Blocked {
+                    task.state = ProcessState::Running;
+                }
             };
             let pcb = current_pcb();
             let guard = pcb.lock();
@@ -2642,10 +2666,11 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             Ok(n as isize)
         }
         FdKind::File => {
+            let content = crate::procfs::read_content(&entry.path)?;
             let pcb = current_pcb();
             let guard = pcb.lock();
             let mut offset = entry.offset.lock();
-            let n = read_file_into_user(&entry, &guard, buf_ptr, count, *offset)?;
+            let n = read_file_into_user(&entry, &guard, content, buf_ptr, count, *offset)?;
             *offset += n as u64;
             Ok(n as isize)
         }
@@ -2732,6 +2757,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
 fn read_file_into_user(
     entry: &process::FdEntry,
     pcb: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
+    content: Option<Vec<u8>>,
     buf_ptr: usize,
     count: usize,
     offset: u64,
@@ -2741,7 +2767,7 @@ fn read_file_into_user(
     }
     let generated;
     let stored;
-    let data = if let Some(content) = crate::procfs::content(pcb, &entry.path) {
+    let data = if let Some(content) = content {
         generated = content;
         memfs::read_range(&generated, offset, count)
     } else {
@@ -2763,9 +2789,10 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
     let entry = fd_entry_of(fd)?;
     match entry.kind {
         FdKind::File => {
+            let content = crate::procfs::read_content(&entry.path)?;
             let pcb = current_pcb();
             let guard = pcb.lock();
-            let n = read_file_into_user(&entry, &guard, buf_ptr, count, offset as u64)?;
+            let n = read_file_into_user(&entry, &guard, content, buf_ptr, count, offset as u64)?;
             Ok(n as isize)
         }
         // 阶段 8：块设备上的 `pread` 用参数里的偏移，而不是 fd 的游标
@@ -2880,7 +2907,6 @@ fn sys_preadv(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64) -> AxResult
         return Ok(0);
     }
     let pcb = current_pcb();
-    let guard = pcb.lock();
     let data = match entry.kind {
         FdKind::Block(node) => {
             let mut data = Vec::new();
@@ -2891,13 +2917,14 @@ fn sys_preadv(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64) -> AxResult
             data.truncate(n);
             data
         }
-        _ => match crate::procfs::content(&guard, &entry.path) {
+        _ => match crate::procfs::read_content(&entry.path)? {
             Some(contents) => memfs::read_range(&contents, offset as u64, count).to_vec(),
             None => entry
                 .file_system
                 .read_at(&entry.path, offset as u64, count)?,
         },
     };
+    let guard = pcb.lock();
     let mut aspace = guard.aspace.lock();
     let read = copy_positioned_iovecs(&iovecs, data.len(), |address, bytes| {
         crate::uaccess::check_user_range(address, bytes.len())?;
@@ -3065,9 +3092,11 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         }
         FdKind::PipeWrite(pipe) => {
             if pipe.readers.load(Ordering::Acquire) == 0 {
+                pcb_guard.pending_signals.lock().add(crate::task::SIGPIPE as i32);
                 return Err(AxError::BrokenPipe);
             }
             pipe.buffer.lock().extend(buf.iter().copied());
+            pipe.notify_readers();
             Ok(buf.len() as isize)
         }
         FdKind::SocketPair { tx, .. } => {
@@ -4961,36 +4990,50 @@ fn sys_get_robust_list(tid: i32, head_ptr: usize, len_ptr: usize) -> AxResult<is
     Ok(0)
 }
 
-/// Futex wait queues, one per `(address space, futex word address)`.
-///
-/// 阶段 6：the key is the *identity* of the address space `Arc` (i.e. per `mm`,
-/// like Linux) plus the word address. Threads sharing a memory map -- and
-/// `CLONE_VM` children that are not threads -- therefore meet on the same queue,
-/// while two processes that happen to map the same virtual address do not wake
-/// each other by accident.
-///
-/// Waiters retain the address space while queued, so a recycled address-space
-/// identity starts with an empty queue. The sequence detects a wake racing
-/// with validation before a new waiter can enqueue.
+/// Private futexes belong to a memory map. A process-shared futex in a
+/// shared mapping belongs to the backing object, regardless of virtual address.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FutexKey {
+    Private(usize, usize),
+    Shared(usize, usize),
+}
+
 struct FutexQueue {
     queue: axtask::WaitQueue,
     wake_sequence: AtomicUsize,
+    // A mapping may be unmapped while a task is asleep. Keep its object
+    // identity live until the last user of this queue releases it.
+    _backing: Option<Arc<axmm::SharedPages>>,
 }
 
-static FUTEX_QUEUES: Mutex<BTreeMap<(usize, usize), Arc<FutexQueue>>> =
-    Mutex::new(BTreeMap::new());
+static FUTEX_QUEUES: Mutex<BTreeMap<FutexKey, Weak<FutexQueue>>> = Mutex::new(BTreeMap::new());
 
-fn futex_queue(aspace: &Arc<Mutex<AddrSpace>>, addr: usize) -> Arc<FutexQueue> {
-    // `Arc::as_ptr` identifies the memory map: every clone of the same `aspace`
-    // (one per thread, one per `CLONE_VM` child) yields the very same pointer.
-    let key = (Arc::as_ptr(aspace) as usize, addr);
+fn futex_queue(
+    aspace: &Arc<Mutex<AddrSpace>>,
+    addr: usize,
+    private: bool,
+    create: bool,
+) -> Option<Arc<FutexQueue>> {
+    let shared = if private { None } else { aspace.lock().shared_location(addr.into()) };
+    let key = match &shared {
+        Some((object, offset)) => FutexKey::Shared(Arc::as_ptr(object) as usize, *offset),
+        None => FutexKey::Private(Arc::as_ptr(aspace) as usize, addr),
+    };
     let mut map = FUTEX_QUEUES.lock();
-    map.entry(key)
-        .or_insert_with(|| Arc::new(FutexQueue {
-            queue: axtask::WaitQueue::new(),
-            wake_sequence: AtomicUsize::new(0),
-        }))
-        .clone()
+    if let Some(queue) = map.get(&key).and_then(Weak::upgrade) {
+        return Some(queue);
+    }
+    if !create {
+        return None;
+    }
+    map.retain(|_, queue| queue.strong_count() != 0);
+    let queue = Arc::new(FutexQueue {
+        queue: axtask::WaitQueue::new(),
+        wake_sequence: AtomicUsize::new(0),
+        _backing: shared.map(|(object, _)| object),
+    });
+    map.insert(key, Arc::downgrade(&queue));
+    Some(queue)
 }
 
 /// Read the 32-bit futex word that sits at `addr` in `aspace`.
@@ -5009,10 +5052,14 @@ fn read_futex_word(aspace: &Arc<Mutex<AddrSpace>>, addr: usize) -> AxResult<u32>
 /// thread exit hook ([`crate::task::clear_child_tid`]) calls it as well as
 /// `FUTEX_WAKE` itself. It never blocks and holds no lock on return.
 pub(crate) fn futex_wake(aspace: &Arc<Mutex<AddrSpace>>, addr: usize, count: usize) -> usize {
+    wake_futex_queue(aspace, addr, count, false)
+}
+
+fn wake_futex_queue(aspace: &Arc<Mutex<AddrSpace>>, addr: usize, count: usize, private: bool) -> usize {
     if count == 0 {
         return 0;
     }
-    let slot = futex_queue(aspace, addr);
+    let Some(slot) = futex_queue(aspace, addr, private, false) else { return 0 };
     slot.wake_sequence.fetch_add(1, Ordering::Release);
     let mut woken = 0;
     while woken < count {
@@ -5034,6 +5081,7 @@ fn sys_futex(uaddr: usize, op: usize, val: usize) -> AxResult<isize> {
     const FUTEX_WAKE: usize = 1;
     const FUTEX_WAIT_BITSET: usize = 9;
     const FUTEX_WAKE_BITSET: usize = 10;
+    const FUTEX_PRIVATE_FLAG: usize = 128;
     let cmd = op & 0x7f;
 
     if !matches!(cmd, FUTEX_WAIT | FUTEX_WAIT_BITSET | FUTEX_WAKE | FUTEX_WAKE_BITSET) {
@@ -5044,14 +5092,18 @@ fn sys_futex(uaddr: usize, op: usize, val: usize) -> AxResult<isize> {
     }
     crate::uaccess::check_user_range(uaddr, core::mem::size_of::<u32>())?;
     let aspace = current_pcb().lock().aspace.clone();
+    if !aspace.lock().can_access_range(uaddr.into(), 4, MappingFlags::USER | MappingFlags::READ) {
+        return Err(AxError::BadAddress);
+    }
+    let private = op & FUTEX_PRIVATE_FLAG != 0;
     if matches!(cmd, FUTEX_WAKE | FUTEX_WAKE_BITSET) {
-        return Ok(futex_wake(&aspace, uaddr, val) as isize);
+        return Ok(wake_futex_queue(&aspace, uaddr, val, private) as isize);
     }
 
-    let slot = futex_queue(&aspace, uaddr);
+    let slot = futex_queue(&aspace, uaddr, private, true).ok_or(AxError::BadState)?;
     let interval = core::time::Duration::from_millis(50);
     loop {
-        if crate::task::pending_group_exit_code().is_some() {
+        if crate::task::pending_group_exit_code().is_some() || crate::task::has_interrupting_signal() {
             return Err(linux_err(LinuxError::EINTR));
         }
         let sequence = slot.wake_sequence.load(Ordering::Acquire);

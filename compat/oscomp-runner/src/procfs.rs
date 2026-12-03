@@ -18,9 +18,8 @@
 //! | `/proc/interrupts` | 阶段 8：中断源与触发次数（[`crate::drivers::irqstat`]） |
 //! | `/proc`, `/proc/self`, `/proc/thread-self`, `/proc/<tgid>` | directories |
 //!
-//! Only the **calling** process is visible (`self`, `thread-self` and its own
-//! `tgid`); a path naming another PID is reported as "not found" instead of
-//! exposing another process' bookkeeping. Everything is read-only.
+//! A parent may also inspect its direct children through `/proc/<pid>/stat`.
+//! Other per-process files are limited to the caller. Everything is read-only.
 //!
 //! The helpers take the already-locked [`ProcessControlBlock`] on purpose: the
 //! syscall layer holds that lock anyway, and taking it again here would
@@ -68,6 +67,19 @@ fn split<'a>(
         return None;
     }
     Some((name, is_thread))
+}
+
+/// Numeric child directories expose the process statistics that a parent can
+/// inspect while waiting for a state change.
+fn child_entry<'a>(guard: &ProcessControlBlock, path: &'a str) -> Option<(usize, &'a str)> {
+    let rest = path.strip_prefix("/proc/")?;
+    let (pid, name) = rest.split_once('/').unwrap_or((rest, ""));
+    let pid = pid.parse::<usize>().ok()?;
+    if (name.is_empty() || name == "stat") && guard.children.lock().contains(&pid) {
+        Some((pid, name))
+    } else {
+        None
+    }
 }
 
 /// The program name as `/proc/<pid>/comm` reports it: the basename of the
@@ -151,6 +163,9 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         }
         return None;
     }
+    if let Some((_, name)) = child_entry(guard, path) {
+        return Some(ProcEntry { is_dir: name.is_empty(), size: if name.is_empty() { 512 } else { 0 } });
+    }
     let (name, _) = split(guard, path)?;
     if name.is_empty() {
         // "/proc/self", "/proc/thread-self", "/proc/<tgid>".
@@ -197,8 +212,8 @@ pub fn entries(
             (String::from("self"), true),
             (String::from("thread-self"), true),
         ];
-        // Linux lists every PID; only our own exists here.
         names.push((guard.tgid.to_string(), true));
+        names.extend(guard.children.lock().iter().map(|pid| (pid.to_string(), true)));
         // System-wide files live next to the PID entries.
         names.push((String::from("meminfo"), false));
         names.push((String::from("mounts"), false));
@@ -230,6 +245,9 @@ pub fn entries(
             (String::from("threads-max"), false),
         ]);
     }
+    if let Some((_, "")) = child_entry(guard, path) {
+        return Some(alloc::vec![(String::from("stat"), false)]);
+    }
     let (name, _) = split(guard, path)?;
     if !name.is_empty() {
         return None;
@@ -243,6 +261,32 @@ pub fn entries(
         (String::from("stat"), false),
         (String::from("status"), false),
     ])
+}
+
+/// Sample a child without holding the caller's PCB lock or the process table
+/// lock. The child can exit or change credentials after its directory is opened.
+pub fn read_content(path: &str) -> axerrno::AxResult<Option<Vec<u8>>> {
+    if !path.starts_with("/proc/") {
+        return Ok(None);
+    }
+    let caller = crate::task::current_pcb();
+    let (child, parent_tgid, cred) = {
+        let guard = caller.lock();
+        match child_entry(&guard, path) {
+            Some((pid, "stat")) => (pid, guard.tgid, guard.model.cred),
+            _ => return Ok(content(&guard, path)),
+        }
+    };
+    let target = crate::process::process_manager().lock().get(child)
+        .ok_or(axerrno::AxError::NotFound)?;
+    let target = target.lock();
+    if target.ppid != parent_tgid {
+        return Err(axerrno::AxError::NotFound);
+    }
+    if !cred.is_root() && cred != target.model.cred {
+        return Err(axerrno::AxError::PermissionDenied);
+    }
+    Ok(content(&target, path))
 }
 
 /// Contents of a synthetic `/proc` file.

@@ -66,6 +66,16 @@ impl AddrSpace {
         self.pt.query(vaddr).map_err(|_| AxError::BadAddress)
     }
 
+    /// Identifies a word inside an object shared by multiple address spaces.
+    pub fn shared_location(&self, addr: VirtAddr) -> Option<(Arc<SharedPages>, usize)> {
+        match self.areas.find(addr)?.backend() {
+            Backend::Lazy { backing: LazyBacking::Shared { frames, base }, .. } => {
+                Some((frames.clone(), addr - *base))
+            }
+            _ => None,
+        }
+    }
+
     /// Checks if the address space contains the given address range.
     pub fn contains_range(&self, start: VirtAddr, size: usize) -> bool {
         start
@@ -745,7 +755,7 @@ impl AddrSpace {
             }
             let Ok((frame, _, _)) = self.pt.query(page) else {
                 let area = self.areas.find(page).ok_or(AxError::BadAddress)?;
-                if area.backend().page_source().is_none() {
+                if area.backend().page_source().is_none() && !area.backend().is_shared() {
                     return Err(AxError::BadAddress);
                 }
                 if !area.backend().handle_page_fault(

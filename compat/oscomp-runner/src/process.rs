@@ -77,6 +77,8 @@ pub struct MemPipe {
     pub buffer: Mutex<VecDeque<u8>>,
     pub readers: AtomicUsize,
     pub writers: AtomicUsize,
+    pub read_wait: axtask::WaitQueue,
+    pub read_generation: AtomicUsize,
 }
 
 impl MemPipe {
@@ -85,7 +87,14 @@ impl MemPipe {
             buffer: Mutex::new(VecDeque::new()),
             readers: AtomicUsize::new(1),
             writers: AtomicUsize::new(1),
+            read_wait: axtask::WaitQueue::new(),
+            read_generation: AtomicUsize::new(0),
         }
+    }
+
+    pub fn notify_readers(&self) {
+        self.read_generation.fetch_add(1, Ordering::Release);
+        self.read_wait.notify_all(false);
     }
 }
 
@@ -238,7 +247,9 @@ impl FdEntry {
                 p.readers.fetch_sub(1, Ordering::Relaxed);
             }
             FdKind::PipeWrite(p) => {
-                p.writers.fetch_sub(1, Ordering::Relaxed);
+                if p.writers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    p.notify_readers();
+                }
             }
             FdKind::SocketPair { rx, tx } => {
                 rx.readers.fetch_sub(1, Ordering::Relaxed);
