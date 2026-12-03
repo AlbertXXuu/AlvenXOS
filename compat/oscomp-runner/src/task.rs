@@ -64,7 +64,7 @@ pub fn signal_default_terminates(signum: usize) -> bool {
         SIGHUP | SIGINT | SIGQUIT | SIGILL | SIGTRAP | SIGABRT |
         SIGBUS | SIGFPE | SIGKILL | SIGUSR1 | SIGSEGV | SIGUSR2 |
         SIGPIPE | SIGALRM | SIGTERM | SIGSTKFLT | SIGXCPU | SIGXFSZ |
-        SIGVTALRM | SIGPROF | SIGIO | SIGPWR | SIGSYS
+        SIGVTALRM | SIGPROF | SIGIO | SIGPWR | SIGSYS | 32..=64
     )
 }
 
@@ -314,6 +314,10 @@ pub fn current_add_signal(signum: usize) {
 /// * `SIGCONT` → [`continue_group`]：清掉停机状态、记一次 `WCONTINUED` 事件，
 ///   然后**继续**走位图投递，这样用户装了 `SIGCONT` handler 也能收到。
 pub fn send_signal_to(pid: Pid, signum: usize) -> bool {
+    send_signal_info_to(pid, signum, None)
+}
+
+pub fn send_signal_info_to(pid: Pid, signum: usize, info: Option<crate::cred::SigInfo>) -> bool {
     if signum == 0 || signum > 64 { return false; }
     let pm = process::process_manager().lock();
     let Some(pcb) = pm.get(pid) else { return false };
@@ -333,6 +337,11 @@ pub fn send_signal_to(pid: Pid, signum: usize) -> bool {
     let Some(pcb) = pcb else { return false };
     let pcb_guard = pcb.lock();
     let mut pending = pcb_guard.pending_signals.lock();
+    if let Some(info) = info {
+        if signum >= 32 || !pending.contains(signum as i32) {
+            pcb_guard.model.rt_pending.lock().push(info);
+        }
+    }
     pending.add(signum as i32);
     axlog::debug!("Signal {} sent to pid {}, pending={:#x}", signum, pid, pending.bits());
     true
@@ -446,7 +455,7 @@ pub fn check_fatal_signals() -> Option<(usize, i32)> {
 
     let deliverable = pending.difference(&mask);
 
-    for signum in 1..=31 {
+    for signum in 1..=process::MAX_SIGNUM {
         if deliverable.contains(signum as i32) {
             let action = &actions[signum - 1];
             if action.handler == SIG_DFL {
@@ -555,11 +564,20 @@ pub fn deliver_signal(trap_cx: &mut TrapContext, restart_wait: Option<(usize, us
     // Now we have a signal with a user handler
     let mut pcb_guard = pcb.lock();
 
-    // Clear the pending bit
-    {
+    let info = {
         let mut pending = pcb_guard.pending_signals.lock();
-        pending.remove(signum as i32);
-    }
+        let mut queue = pcb_guard.model.rt_pending.lock();
+        let signum_bit = signal_to_bit(signum);
+        let info = queue.take(Some(signum as i32), 0)
+            .unwrap_or_else(|| crate::cred::SigInfo::user(signum as i32, 0, 0));
+        if signum < 32 {
+            queue.clear(signum as i32);
+        }
+        if queue.peek_signo(!signum_bit).is_none() {
+            pending.remove(signum as i32);
+        }
+        info
+    };
 
     // Get the signal action
     let action = {
@@ -574,17 +592,34 @@ pub fn deliver_signal(trap_cx: &mut TrapContext, restart_wait: Option<(usize, us
     // Block the signal during handler execution (and the action's mask)
     {
         let mut mask = pcb_guard.signal_mask.lock();
-        mask.add(signum as i32);
-        // Also add the action's mask
-        let action_mask_bits = action.mask.bits();
-        let combined = mask.bits() | action_mask_bits;
-        mask.set_bits(combined);
-        // Unless SA_NODEFER is set, block the signal
-        if action.flags & 0x40000000 != 0 { // SA_NODEFER
-            mask.remove(signum as i32);
+        let mut combined = mask.bits() | action.mask.bits();
+        if action.flags & 0x40000000 == 0 { // SA_NODEFER
+            combined |= signal_to_bit(signum);
         }
+        mask.set_bits(combined & !(signal_to_bit(SIGKILL) | signal_to_bit(SIGSTOP)));
     }
 
+    #[cfg(target_arch = "riscv64")]
+    {
+        let restart = restart_wait.filter(|_| action.flags & SA_RESTART != 0);
+        if crate::rv64_signal::install(&pcb_guard, trap_cx, signum, info, orig_mask, restart, action).is_err() {
+            drop(pcb_guard);
+            exit_current_and_run_next_by_signal(SIGSEGV);
+        }
+        true
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    install_legacy_signal_frame(pcb_guard, trap_cx, signum, orig_mask, action, restart_wait)
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+fn install_legacy_signal_frame(
+    pcb_guard: axstd::sync::MutexGuard<'_, ProcessControlBlock>,
+    trap_cx: &mut TrapContext, signum: usize, orig_mask: u64, action: process::SigAction,
+    restart_wait: Option<(usize, usize)>,
+) -> bool {
+    const SA_RESTART: u32 = 0x10000000;
     // Set up the signal frame on the user stack
     // We push a sigframe structure onto the user stack that contains:
     // - The original trap context (so we can restore it on sigreturn)
@@ -705,6 +740,7 @@ pub fn deliver_signal(trap_cx: &mut TrapContext, restart_wait: Option<(usize, us
 /// This is called from the trap handler after the sigreturn syscall modifies
 /// the trap context. It reads the signal frame from the user stack and restores
 /// the original context.
+#[cfg(not(target_arch = "riscv64"))]
 pub fn do_sigreturn(trap_cx: &mut TrapContext) {
     // The signal frame is at the current user sp
     let sigframe_top = trap_cx.x[2];
@@ -757,6 +793,18 @@ pub fn do_sigreturn(trap_cx: &mut TrapContext) {
 /// This reads the current trap context, finds the signal frame on the user stack,
 /// and restores the original context. The trap context is also written back to
 /// the trap context page so that trap_return picks it up.
+#[cfg(target_arch = "riscv64")]
+pub fn do_sigreturn_syscall() {
+    let pcb = current_pcb();
+    let cx = current_trap_cx();
+    let restored = crate::rv64_signal::restore(&pcb.lock(), cx);
+    if restored.is_err() {
+        exit_current_and_run_next_by_signal(SIGSEGV);
+    }
+    write_current_trap_cx();
+}
+
+#[cfg(not(target_arch = "riscv64"))]
 pub fn do_sigreturn_syscall() {
     // Each task has its own trap-context page; grab the address before taking
     // any lock so the value cannot change underneath us.

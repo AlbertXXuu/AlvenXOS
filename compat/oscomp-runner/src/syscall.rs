@@ -5725,7 +5725,7 @@ use axhal::paging::MappingFlags;
 ///   `< -1` = the process group `-pid`
 /// * `signum` - Signal number to send (0 = only check that the target exists)
 fn sys_kill(pid: usize, signum: usize) -> AxResult<isize> {
-    if signum > 31 {
+    if signum > process::MAX_SIGNUM {
         return Err(AxError::InvalidInput);
     }
 
@@ -5807,7 +5807,7 @@ fn sys_kill(pid: usize, signum: usize) -> AxResult<isize> {
 /// exactly `tid`; `tgid` must be the thread group the thread belongs to, which
 /// Linux checks the same way (it protects against a recycled TID).
 fn sys_tgkill(tgid: usize, tid: usize, signum: usize) -> AxResult<isize> {
-    if signum > 31 {
+    if signum > process::MAX_SIGNUM {
         return Err(AxError::InvalidInput);
     }
 
@@ -5827,7 +5827,13 @@ fn sys_tgkill(tgid: usize, tid: usize, signum: usize) -> AxResult<isize> {
     }
     // 维度一：线程定向投递同样要过凭证检查。
     check_signal_permission(tid, signum)?;
-    if crate::task::send_signal_to(tid, signum) {
+    let (sender, uid) = {
+        let pcb = current_pcb();
+        let g = pcb.lock();
+        (g.tgid as i32, g.model.cred.uid)
+    };
+    let info = crate::cred::SigInfo::new(signum as i32, crate::cred::SigInfo::SI_TKILL, 0, sender, uid);
+    if crate::task::send_signal_info_to(tid, signum, Some(info)) {
         Ok(0)
     } else {
         Err(AxError::NoSuchProcess)
@@ -5865,7 +5871,7 @@ fn sys_sigaction(
     if cfg!(target_arch = "riscv64") && sigset_size != size_of::<u64>() {
         return Err(AxError::InvalidInput);
     }
-    if signum == 0 || signum > 31 {
+    if signum == 0 || signum > process::MAX_SIGNUM {
         return Err(AxError::InvalidInput);
     }
 
@@ -6235,7 +6241,7 @@ fn read_siginfo(
     let raw = read_user_vec(guard, ptr, 128)?;
     let signo = i32::from_le_bytes(raw[0..4].try_into().unwrap());
     let code = i32::from_le_bytes(raw[8..12].try_into().unwrap());
-    let value = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
+    let value = u64::from_le_bytes(raw[24..32].try_into().unwrap()) as usize;
     Ok(crate::cred::SigInfo::new(signo, code, value, 0, 0))
 }
 
@@ -6248,9 +6254,9 @@ fn write_siginfo(
     let mut raw = [0u8; 128];
     raw[0..4].copy_from_slice(&info.signo.to_le_bytes());
     raw[8..12].copy_from_slice(&info.code.to_le_bytes());
-    raw[16..24].copy_from_slice(&(info.value as u64).to_le_bytes());
-    raw[24..28].copy_from_slice(&info.pid.to_le_bytes());
-    raw[28..32].copy_from_slice(&info.uid.to_le_bytes());
+    raw[16..20].copy_from_slice(&info.pid.to_le_bytes());
+    raw[20..24].copy_from_slice(&info.uid.to_le_bytes());
+    raw[24..32].copy_from_slice(&(info.value as u64).to_le_bytes());
     write_user_bytes(guard, ptr, &raw)
 }
 
@@ -6263,10 +6269,7 @@ fn queue_signal_info(tgid: Pid, info: crate::cred::SigInfo) -> bool {
     for (_, pcb) in &threads {
         let g = pcb.lock();
         g.model.rt_pending.lock().push(info);
-        // 标准信号同时置位图：trap 返回路径靠位图快速判断"有没有信号"。
-        if (1..=31).contains(&info.signo) {
-            g.pending_signals.lock().add(info.signo);
-        }
+        g.pending_signals.lock().add(info.signo);
     }
     if let Some(wq) = process::process_manager().lock().group_wait_queue(tgid) {
         wq.notify_all(true);
@@ -6357,9 +6360,7 @@ fn sys_rt_tgsigqueueinfo(tgid: usize, tid: usize, signo: usize, uinfo: usize) ->
     };
     let g = target.lock();
     g.model.rt_pending.lock().push(info);
-    if (1..=31).contains(&info.signo) {
-        g.pending_signals.lock().add(info.signo);
-    }
+    g.pending_signals.lock().add(info.signo);
     let wq = g.wait_queue.clone();
     drop(g);
     wq.notify_all(true);
@@ -6406,6 +6407,8 @@ fn sys_rt_sigtimedwait(
                     // describe one coalesced event. RT payloads remain queued.
                     if signo < 32 {
                         rt.clear(signo);
+                    }
+                    if rt.peek_signo(!crate::task::signal_to_bit(signo as usize)).is_none() {
                         pending.remove(signo);
                     }
                     found = Some(info);

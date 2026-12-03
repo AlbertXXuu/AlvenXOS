@@ -53,6 +53,8 @@ mod epoll;
 mod memfs;
 mod net;
 mod task;
+#[cfg(target_arch = "riscv64")]
+mod rv64_signal;
 
 // User-pointer validation + bounded copies (`EFAULT`/`EINVAL` instead of a
 // kernel panic on a bogus `ptr + len`).
@@ -248,6 +250,8 @@ fn main() {
 
     #[cfg(target_arch = "riscv64")]
     crate::memfs::install_musl_loaders();
+    #[cfg(rv64_glibc_unwinder)]
+    crate::memfs::install_glibc_unwinder();
 
     // Run all test suites
     crate::test_runner::run_all_tests();

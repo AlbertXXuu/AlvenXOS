@@ -237,6 +237,25 @@ pub fn install_musl_loaders() {
     }
 }
 
+#[cfg(rv64_glibc_unwinder)]
+pub fn install_glibc_unwinder() {
+    const DIR: &str = "/usr/lib/riscv64-linux-gnu";
+    const PATH: &str = "/usr/lib/riscv64-linux-gnu/libgcc_s.so.1";
+    if ["/glibc/lib/libgcc_s.so.1", "/lib/riscv64-linux-gnu/libgcc_s.so.1",
+        PATH, "/lib/libgcc_s.so.1", "/usr/lib/libgcc_s.so.1"].iter()
+        .any(|path| axstd::fs::metadata(path).is_ok()) {
+        return;
+    }
+    if axstd::fs::metadata(DIR).is_ok_and(|meta| !meta.is_dir()) {
+        return;
+    }
+    let mut root = root_fs().lock();
+    root.dirs.insert(DIR.into());
+    let unwind = include_bytes!(concat!(env!("OUT_DIR"), "/libgcc_s.so.1"));
+    root.files.insert(PATH.into(), unwind.to_vec());
+    root.modes.insert(PATH.into(), 0o755);
+}
+
 fn root_fs() -> &'static Mutex<MemFs> {
     if !MEMFS.is_inited() {
         let mut dirs = BTreeSet::new();
