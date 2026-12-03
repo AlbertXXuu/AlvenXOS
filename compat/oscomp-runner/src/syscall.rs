@@ -719,9 +719,11 @@ fn sys_fork_with_stack(
     )?;
     crate::trap::map_trampoline_to_user(&mut child_aspace);
     let trap_ctx_vaddr = layout::trap_context_base();
+    let child_space = Arc::new(axstd::sync::Mutex::new(child_aspace));
     let child_attachments = {
         let attachments = parent.shm_attachments.lock();
         let mut parent_aspace = parent.aspace.lock();
+        let mut child_aspace = child_space.lock();
         crate::trace_log!(
             "fork: pid={} brk={:#x} mmap_top={:#x}",
             parent_pid, parent.brk.as_usize(), parent.mmap_top.as_usize(),
@@ -742,6 +744,7 @@ fn sys_fork_with_stack(
             layout::sigtrampoline().as_usize(),
             layout::trap_context_base().as_usize() + 4096,
         )?;
+        crate::shared_file_maps::inherit(&parent.aspace, &child_space);
         attachments.fork(child_pid as i32)
     };
 
@@ -759,9 +762,9 @@ fn sys_fork_with_stack(
     if stack != 0 {
         trap_ctx.x[2] = stack;
     }
-    child_aspace.write(trap_ctx_vaddr, &trap_ctx_bytes)?;
+    child_space.lock().write(trap_ctx_vaddr, &trap_ctx_bytes)?;
 
-    let page_table_root = child_aspace.page_table_root().as_usize() as u64;
+    let page_table_root = child_space.lock().page_table_root().as_usize() as u64;
 
     // Fork the fd table
     let child_fd_table = parent.fd_table.lock().fork();
@@ -775,7 +778,7 @@ fn sys_fork_with_stack(
         state: ProcessState::Ready,
         exit_code: 0,
         exit_signal: 0,
-        aspace: Arc::new(axstd::sync::Mutex::new(child_aspace)),
+        aspace: child_space,
         shm_attachments: Arc::new(axstd::sync::Mutex::new(child_attachments)),
         user_stack_base: parent.user_stack_base,
         user_stack_size: parent.user_stack_size,
@@ -2113,6 +2116,9 @@ fn sys_mmap(
             None => axmm::Backend::new_alloc(true),
         };
         aspace.map_file(start, aligned_length, map_flags, backend, origin)?;
+        if shared {
+            crate::shared_file_maps::register(&pcb_guard.aspace);
+        }
         if shared && flags & MAP_POPULATE != 0 && map_flags != MappingFlags::USER {
             aspace.prefault_shared(start, aligned_length);
         }

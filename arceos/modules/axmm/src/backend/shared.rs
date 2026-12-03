@@ -60,6 +60,8 @@ impl Drop for Page {
 }
 
 struct PageData {
+    // Detached frames remain charged until all outstanding TLB fences finish.
+    invalidations: usize,
     quota: Option<Arc<PageQuota>>,
     frames: BTreeMap<usize, Page>,
     // The original file image is dense. Extensions only change the logical
@@ -108,8 +110,9 @@ impl PageData {
             if self.initial.len() <= self.initial.capacity() / 2 {
                 self.initial.shrink_to_fit();
             }
-            self.frames
-                .retain(|&offset, page| offset < size || page.mappings != 0);
+            if self.invalidations == 0 {
+                self.frames.retain(|&offset, page| offset < size || page.mappings != 0);
+            }
         }
         // Include bytes beyond the previous EOF in its final page. A shared
         // mapping can write there, but extending a file exposes zero bytes.
@@ -149,6 +152,7 @@ impl SharedPages {
     pub fn new() -> Self {
         Self {
             data: SpinNoIrq::new(PageData {
+                invalidations: 0,
                 quota: None,
                 frames: BTreeMap::new(),
                 initial: Vec::new(),
@@ -161,6 +165,7 @@ impl SharedPages {
     pub fn from_bytes(initial: Vec<u8>) -> Self {
         Self {
             data: SpinNoIrq::new(PageData {
+                invalidations: 0,
                 quota: None,
                 frames: BTreeMap::new(),
                 file_size: Some(initial.len()),
@@ -171,6 +176,7 @@ impl SharedPages {
 
     pub fn with_quota(quota: Arc<PageQuota>) -> Self {
         Self { data: SpinNoIrq::new(PageData {
+            invalidations: 0,
             quota: Some(quota), frames: BTreeMap::new(), initial: Vec::new(), file_size: Some(0),
         }) }
     }
@@ -256,14 +262,38 @@ impl SharedPages {
     }
 
     /// Changes the logical file length and discards storage beyond the new end.
-    pub fn resize_file(&self, size: usize) {
-        self.data.lock().resize(size);
+    /// Returns true if the caller must revoke stale PTEs before releasing their frames.
+    pub fn resize_file(&self, size: usize, fence_available: impl FnOnce() -> bool) -> AxResult<bool> {
+        let mut data = self.data.lock();
+        let shrank = data.file_size.is_some_and(|old| size < old);
+        let pending = shrank && data.frames.range(size..).any(|(_, page)| page.mappings != 0);
+        if pending && !fence_available() {
+            return Err(AxError::Unsupported);
+        }
+        data.resize(size);
+        if pending {
+            data.invalidations += 1;
+        }
+        Ok(pending)
     }
 
-    pub(super) fn read(&self, offset: usize, output: &mut [u8]) {
+    /// The caller has invalidated PTEs and fenced stale hardware translations.
+    pub fn finish_invalidation(&self) {
+        let mut data = self.data.lock();
+        data.invalidations -= 1;
+        if data.invalidations == 0 {
+            let size = data.file_size.unwrap();
+            data.frames.retain(|&offset, p| offset < size || p.mappings != 0);
+        }
+    }
+
+    pub(super) fn read(&self, offset: usize, output: &mut [u8]) -> bool {
         let base = offset / PAGE_SIZE_4K * PAGE_SIZE_4K;
         debug_assert!(output.len() <= PAGE_SIZE_4K - (offset - base));
         let data = self.data.lock();
+        if data.file_size.is_some_and(|len| base >= len) {
+            return false;
+        }
         if let Some(page) = data.frames.get(&base) {
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -275,6 +305,7 @@ impl SharedPages {
         } else {
             data.copy_initial(offset, output);
         }
+        true
     }
 
     pub(super) fn map_page(
@@ -283,32 +314,37 @@ impl SharedPages {
         offset: usize,
         flags: MappingFlags,
         pt: &mut PageTable,
-    ) -> bool {
+    ) -> Result<bool, super::FileBusError> {
         let mut data = self.data.lock();
+        if data.file_size.is_some_and(|size| offset >= size) {
+            return Err(super::FileBusError);
+        }
         if let Some(stored) = data.frames.get_mut(&offset) {
             if pt
                 .cursor()
                 .map(page, stored.frame, PageSize::Size4K, flags)
                 .is_err()
             {
-                return false;
+                return Ok(false);
             }
             stored.mappings += 1;
-            return true;
+            return Ok(true);
         }
-        let Ok(mut stored) = data.allocate_page(offset) else {
-            return false;
+        let mut stored = match data.allocate_page(offset) {
+            Ok(stored) => stored,
+            Err(AxError::StorageFull) => return Err(super::FileBusError),
+            Err(_) => return Ok(false),
         };
         if pt
             .cursor()
             .map(page, stored.frame, PageSize::Size4K, flags)
             .is_err()
         {
-            return false;
+            return Ok(false);
         }
         stored.mappings = 1;
         data.frames.insert(offset, stored);
-        true
+        Ok(true)
     }
 
     pub(super) fn inherit_page(&self, offset: usize) {
@@ -320,9 +356,9 @@ impl SharedPages {
             .mappings += 1;
     }
 
-    pub(super) fn unmap_page(&self, offset: usize) {
+    pub(crate) fn unmap_page(&self, offset: usize) {
         let mut data = self.data.lock();
-        let beyond_eof = data.file_size.is_some_and(|size| offset >= size);
+        let beyond_eof = data.invalidations == 0 && data.file_size.is_some_and(|size| offset >= size);
         let page = data.frames.get_mut(&offset).expect("shared PTE backing");
         page.mappings -= 1;
         if beyond_eof && page.mappings == 0 {

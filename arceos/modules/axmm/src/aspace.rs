@@ -297,7 +297,7 @@ impl AddrSpace {
     pub fn prefault_shared(&mut self, start: VirtAddr, size: usize) {
         let Some(area) = self.areas.find(start) else { return };
         for page in PageIter4K::new(start, start + size).into_iter().flatten() {
-            if !area.backend().handle_page_fault(page, area.flags(), MappingFlags::empty(), &mut self.pt) {
+            if !area.backend().handle_page_fault(page, area.flags(), MappingFlags::empty(), &mut self.pt).unwrap_or(false) {
                 break;
             }
         }
@@ -884,7 +884,7 @@ impl AddrSpace {
                 }
                 if !area.backend().handle_page_fault(
                     page, area.flags(), MappingFlags::WRITE, &mut self.pt,
-                ) {
+                ).map_err(|_| AxError::BadAddress)? {
                     return Err(AxError::NoMemory);
                 }
                 continue;
@@ -1007,8 +1007,42 @@ impl AddrSpace {
     /// Returns `true` if the page fault is handled successfully (not a real
     /// fault).
     pub fn handle_page_fault(&mut self, vaddr: VirtAddr, access_flags: PageFaultFlags) -> bool {
+        self.resolve_page_fault(vaddr, access_flags).unwrap_or(false)
+    }
+
+    /// Evict affected resident PTEs while keeping the VMAs and their protections.
+    pub fn invalidate_shared_file(&mut self, file: &Arc<SharedPages>, size: usize) -> AxResult {
+        for area in self.areas.iter() {
+            let Backend::Lazy {
+                backing: LazyBacking::Shared { frames, base, offset, .. },
+                resident,
+                ..
+            } = area.backend() else {
+                continue;
+            };
+            if !Arc::ptr_eq(frames, file) {
+                continue;
+            }
+            let area_file_offset = offset + (area.start() - *base);
+            let skip = size.saturating_sub(area_file_offset).div_ceil(PAGE_SIZE_4K);
+            if skip >= area.size() / PAGE_SIZE_4K {
+                continue;
+            }
+            let start = area.start() + skip * PAGE_SIZE_4K;
+            let mut pages = resident.lock();
+            while let Some(page) = pages.range(start..area.end()).next().copied() {
+                self.pt.cursor().unmap(page).map_err(|_| AxError::BadState)?;
+                pages.remove(&page);
+                frames.unmap_page(offset + (page - *base));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a fault, distinguishing inaccessible memory from file mapping SIGBUS.
+    pub fn resolve_page_fault(&mut self, vaddr: VirtAddr, access_flags: PageFaultFlags) -> Result<bool, crate::FileBusError> {
         if !self.va_range.contains(vaddr) {
-            return false;
+            return Ok(false);
         }
         // 阶段 8: a store into a page that fork() shared copy-on-write is not a
         // real fault -- give this address space its own copy and let the
@@ -1016,7 +1050,7 @@ impl AddrSpace {
         if access_flags.contains(MappingFlags::WRITE)
             && self.cow_pages.contains(&vaddr.align_down_4k().as_usize())
         {
-            return self.handle_cow_fault(vaddr);
+            return Ok(self.handle_cow_fault(vaddr));
         }
         if let Some(area) = self.areas.find(vaddr) {
             let orig_flags = area.flags();
@@ -1024,14 +1058,14 @@ impl AddrSpace {
             if orig_flags.contains(access_flags) {
                 let page = vaddr.align_down_4k();
                 if self.compressed_pages.get(page).is_some() {
-                    return self.restore_compressed_fault(page, access_flags);
+                    return Ok(self.restore_compressed_fault(page, access_flags));
                 }
                 return area
                     .backend()
                     .handle_page_fault(vaddr, orig_flags, access_flags, &mut self.pt);
             }
         }
-        false
+        Ok(false)
     }
 }
 

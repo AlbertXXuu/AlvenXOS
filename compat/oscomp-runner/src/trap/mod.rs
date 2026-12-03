@@ -18,15 +18,20 @@ use riscv::register::{scause, sie, sscratch, sstatus, stval, stvec};
 global_asm!(include_str!("trap.S"));
 
 /// A user handler can deliberately resume a protection fault many times.
-fn queue_page_fault(code: usize, address: usize) {
-    if crate::trace::verbose() || !crate::task::current_catches_signal(SIGSEGV) {
+fn handle_memory_fault(code: usize, address: usize, access: axhal::paging::MappingFlags) {
+    let signal = match crate::task::resolve_user_page_fault(address, access) {
+        Ok(true) => return,
+        Ok(false) => SIGSEGV,
+        Err(_) => SIGBUS,
+    };
+    if crate::trace::verbose() || !crate::task::current_catches_signal(signal) {
         let cx = current_trap_cx();
         axlog::warn!(
             "Page fault: code={}, addr={:#x}, pc={:#x}, sp={:#x} ra={:#x} a0={:#x}",
             code, address, cx.sepc, cx.x[2], cx.x[1], cx.x[10],
         );
     }
-    current_add_signal(SIGSEGV);
+    current_add_signal(signal);
 }
 
 /// Map trampoline code into the kernel page table at the TRAMPOLINE address.
@@ -243,20 +248,8 @@ pub fn trap_handler() -> ! {
                         crate::task::current_pid(),
                         stval_val
                     );
-                } else if crate::task::handle_user_page_fault(
-                    stval_val,
-                    axhal::paging::MappingFlags::WRITE,
-                ) {
-                    // Lazily populated page (anonymous mmap / brk heap) or a
-                    // page that only needs its mapping installed: retry the
-                    // store.
-                    crate::trace_log!(
-                        "fault: pid{} write {:#x} resolved on demand",
-                        crate::task::current_pid(),
-                        stval_val
-                    );
                 } else {
-                    queue_page_fault(code, stval_val);
+                    handle_memory_fault(code, stval_val, axhal::paging::MappingFlags::WRITE);
                 }
             }
             EXC_INST_FETCH_FAULT | EXC_INST_PAGE_FAULT
@@ -266,17 +259,7 @@ pub fn trap_handler() -> ! {
                 } else {
                     axhal::paging::MappingFlags::READ
                 };
-                if crate::task::handle_user_page_fault(stval_val, access) {
-                    // Same as above: the mapping is installed now, so returning
-                    // to user mode retries the faulting access.
-                    crate::trace_log!(
-                        "fault: pid{} access {:#x} resolved on demand",
-                        crate::task::current_pid(),
-                        stval_val
-                    );
-                } else {
-                    queue_page_fault(code, stval_val);
-                }
+                handle_memory_fault(code, stval_val, access);
             }
             EXC_ILLEGAL_INST => {
                 axlog::warn!("Illegal instruction at pc={:#x}", current_trap_cx().sepc);

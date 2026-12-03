@@ -56,6 +56,7 @@ mod syscall;
 // Filesystem, network and task support modules.
 mod epoll;
 mod memfs;
+mod shared_file_maps;
 mod net;
 mod unix_dgram;
 mod task;

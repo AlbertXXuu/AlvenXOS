@@ -1036,11 +1036,16 @@ pub fn handle_cow_write_fault(addr: usize) -> bool {
 /// also resolves copy-on-write pages), after which the faulting access can be
 /// retried. Returns `false` when the address is not backed by a writable /
 /// readable area, i.e. when the signal is real.
+#[cfg(not(target_arch = "riscv64"))]
 pub fn handle_user_page_fault(addr: usize, access: axhal::paging::MappingFlags) -> bool {
+    resolve_user_page_fault(addr, access).unwrap_or(false)
+}
+
+pub fn resolve_user_page_fault(addr: usize, access: axhal::paging::MappingFlags) -> Result<bool, axmm::FileBusError> {
     let pcb = current_pcb();
     let guard = pcb.lock();
     let mut aspace = guard.aspace.lock();
-    aspace.handle_page_fault(VirtAddr::from_usize(addr), access)
+    aspace.resolve_page_fault(VirtAddr::from_usize(addr), access)
 }
 
 

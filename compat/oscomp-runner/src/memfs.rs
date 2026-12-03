@@ -477,6 +477,7 @@ impl FileHandle {
         if file.meta.size == len as u64 {
             return Ok(());
         }
+        let mut invalidate = None;
         match &mut file.data {
             FileData::Ram(data) if len <= data.len() => {
                 data.truncate(len);
@@ -485,9 +486,18 @@ impl FileHandle {
             FileData::Ext4(_, cache) if len == 0 && cache.upgrade().is_none() => {
                 file.data = FileData::Ram(Vec::new());
             }
-            _ => file.shared_pages(true)?.resize_file(len),
+            _ => {
+                let pages = file.shared_pages(true)?;
+                if pages.resize_file(len, crate::shared_file_maps::fence_available)? {
+                    invalidate = Some(pages);
+                }
+            }
         }
         file.modified(len);
+        drop(file);
+        if let Some(pages) = invalidate {
+            crate::shared_file_maps::invalidate(&pages, len)?;
+        }
         Ok(())
     }
 

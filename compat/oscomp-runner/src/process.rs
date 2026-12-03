@@ -1525,6 +1525,10 @@ pub fn proc_pids() -> Vec<Pid> {
     PROC_PIDS.lock().iter().copied().collect()
 }
 
+// A zombie has no userspace. Reserve its empty placeholder during startup so
+// relinquishing the last live mapping never needs to allocate on the exit path.
+static EXIT_SPACE: LazyInit<Arc<Mutex<AddrSpace>>> = LazyInit::new();
+
 static PROCESS_MANAGER: LazyInit<Mutex<ProcessManager>> = LazyInit::new();
 
 pub fn process_manager() -> &'static Mutex<ProcessManager> {
@@ -2286,7 +2290,7 @@ fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signa
 /// (nothing can be waiting on those).
 /// Consume the exiting task's PCB reference while its kernel stack is active.
 pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signal: usize) {
-    let (pid, tgid, group, fd_table, attachments) = {
+    let (pid, tgid, group, fd_table, attachments, aspace) = {
         let mut guard = pcb.lock();
         crate::task::release_current_thread_trap_page(&guard);
         let limit = guard.fd_table.lock().limit;
@@ -2295,11 +2299,13 @@ pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exi
             Arc::new(Mutex::new(FdTable::detached(limit))),
         );
         let attachments = core::mem::take(&mut guard.shm_attachments);
-        (guard.pid, guard.tgid, guard.thread_group.clone(), fd_table, attachments)
+        let aspace = core::mem::replace(&mut guard.aspace, Arc::clone(&EXIT_SPACE));
+        (guard.pid, guard.tgid, guard.thread_group.clone(), fd_table, attachments, aspace)
     };
     // Release this task's ownership before reporting exit. CLONE_FILES peers
     // retain the table until the last owning task releases its reference.
     drop(fd_table);
+    drop(aspace);
     attachments.lock().record_owner(tgid as i32);
     drop(attachments);
 
@@ -2581,6 +2587,11 @@ pub fn create_init_process(
         layout::user_space_base(),
         layout::user_space_size(),
     )?;
+
+    if !EXIT_SPACE.is_inited() {
+        let empty = axmm::new_user_aspace(layout::user_space_base(), layout::user_space_size())?;
+        EXIT_SPACE.init_once(Arc::new(Mutex::new(empty)));
+    }
 
     // Only a user-mode init needs a loaded program plus the trap-context and
     // sigreturn pages; the kernel-resident init has no task and never traps.

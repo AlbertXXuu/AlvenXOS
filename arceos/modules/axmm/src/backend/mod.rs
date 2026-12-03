@@ -18,6 +18,10 @@ pub(crate) use alloc::{alloc_frame, dealloc_frame};
 pub use shared::{PageQuota, SharedPages};
 pub(crate) use zero::{materialize_zero_page, zero_frame};
 
+/// A regular file could not back a permitted fault (EOF or filesystem quota).
+#[derive(Debug)]
+pub struct FileBusError;
+
 /// Supplies the initial contents of a private demand-paged mapping.
 pub trait PageSource: Send + Sync {
     /// Copy initial bytes into a zeroed portion of one page without I/O or allocation.
@@ -189,7 +193,7 @@ impl Backend {
     pub(crate) fn read_unmapped(&self, start: VirtAddr, output: &mut [u8]) -> bool {
         match self {
             Self::Lazy { backing: LazyBacking::Shared { frames, base, offset, .. }, .. } => {
-                frames.read(offset + (start - *base), output);
+                return frames.read(offset + (start - *base), output);
             }
             Self::Lazy { backing: LazyBacking::Image(source), .. } => {
                 output.fill(0);
@@ -248,17 +252,17 @@ impl Backend {
         orig_flags: MappingFlags,
         access: MappingFlags,
         page_table: &mut PageTable,
-    ) -> bool {
+    ) -> Result<bool, FileBusError> {
         let Self::Lazy { backing, .. } = self else {
-            return false;
+            return Ok(false);
         };
         let page = vaddr.align_down_4k();
         let flags = pte_flags(orig_flags);
         let mapped = match backing {
-            LazyBacking::Shared { frames, base, offset, .. } => frames.map_page(page, offset + (page - *base), flags, page_table),
+            LazyBacking::Shared { frames, base, offset, .. } => frames.map_page(page, offset + (page - *base), flags, page_table)?,
             LazyBacking::Image(source) => {
                 let Some(frame) = alloc_frame(true) else {
-                    return false;
+                    return Ok(false);
                 };
                 // SAFETY: the freshly allocated frame is privately owned until mapped.
                 let data = unsafe {
@@ -267,14 +271,14 @@ impl Backend {
                 source.copy_to(page, data);
                 if page_table.cursor().map(page, frame, PageSize::Size4K, flags).is_err() {
                     dealloc_frame(frame);
-                    return false;
+                    return Ok(false);
                 }
                 true
             }
             LazyBacking::Anonymous if access.contains(MappingFlags::WRITE) => {
                 if page_table.query(page).is_ok_and(|(frame, _, _)| frame == zero_frame()) {
                     // The virtual page is already in the resident index.
-                    return materialize_zero_page(page, flags, page_table);
+                    return Ok(materialize_zero_page(page, flags, page_table));
                 }
                 alloc::map_zeroed_page(page, flags, page_table).is_some()
             }
@@ -293,6 +297,6 @@ impl Backend {
         if mapped {
             self.record_resident(page);
         }
-        mapped
+        Ok(mapped)
     }
 }
