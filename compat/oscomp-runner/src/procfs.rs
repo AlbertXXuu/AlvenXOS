@@ -248,9 +248,11 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
 ///
 /// 维度二：`Stopped`/`Traced` 现在真的会出现（以前这两个状态根本不存在），
 /// 所以映射必须覆盖六态，否则 `ps` 看到的永远是 `R`。
-fn state_char(s: crate::process::ProcessState) -> char {
+fn state_char(pcb: &ProcessControlBlock) -> char {
     use crate::process::ProcessState;
-    match s {
+    match pcb.state {
+        ProcessState::Ready | ProcessState::Running
+            if pcb.model.task_ref.upgrade().is_some_and(|t| t.is_blocked()) => 'S',
         ProcessState::Ready | ProcessState::Running => 'R',
         ProcessState::Blocked => 'S',
         ProcessState::Stopped => 'T',
@@ -425,7 +427,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                 .saturating_sub(0x1_0000)
                 .max(4096);
             let rss = vsize / 4096;
-            let state_ch = state_char(guard.state);
+            let state_ch = state_char(guard);
             let utime = guard.model.utime_ticks;
             let stime = guard.model.stime_ticks;
             let nice = guard.model.nice;
@@ -505,7 +507,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                 }
                 (ig, cg)
             };
-            let st = state_char(guard.state);
+            let st = state_char(guard);
             out.push_str(&alloc::format!(
                 "Name:\t{comm}\n\
                  State:\t{st}\n\

@@ -891,12 +891,12 @@ fn sys_clone(
         return Err(linux_err(LinuxError::EINVAL));
     }
 
-    // `CLONE_THREAD` only makes sense with a shared address space (Linux
-    // requires `CLONE_VM` as well), so treat it as implying `CLONE_VM`.
-    if flags & 0xff > 64 {
+    let is_thread = flags & CLONE_THREAD as usize != 0;
+    let share_signals = flags & CLONE_SIGHAND as usize != 0;
+    if flags & 0xff > 64 || (is_thread && !share_signals)
+        || (share_signals && flags & CLONE_VM as usize == 0) {
         return Err(AxError::InvalidInput);
     }
-    let is_thread = flags & CLONE_THREAD as usize != 0;
     let vfork = (flags & CLONE_VFORK as usize != 0).then(|| Arc::new(process::VforkCompletion::new()));
     if !is_thread && flags & CLONE_VM as usize == 0 {
         return sys_fork_with_stack(stack, flags & 0xff, flags & CLONE_FS as usize != 0, vfork);
@@ -1022,7 +1022,11 @@ fn sys_clone(
         // 阶段 5：信号处理表（`signal_actions`）在线程组内是共享的（Linux 的
         // `CLONE_SIGHAND` 语义），信号屏蔽字、待处理信号和信号栈仍然是每个线程
         // 自己的。
-        signal_actions: parent.signal_actions.clone(),
+        signal_actions: if share_signals {
+            Arc::clone(&parent.signal_actions)
+        } else {
+            Arc::new(Mutex::new(*parent.signal_actions.lock()))
+        },
         signal_mask: Arc::new(axstd::sync::Mutex::new(parent.signal_mask.lock().clone())),
         pending_signals: Arc::new(axstd::sync::Mutex::new(axtask::SigSet::new())),
         suspend_saved_mask: None,
@@ -1525,35 +1529,25 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         guard.thread_group.lock().parent_signal = crate::task::SIGCHLD;
         guard.argv = Arc::new(Mutex::new(argv));
 
-        // 阶段 7 (1/2)：CLOEXEC。`close_on_exec()` 覆盖文件、pipe 端、socketpair
-        // 端和 socket —— 它们都在同一张 fd 表里。
-        let closed = guard.fd_table.lock().close_on_exec();
-        if closed != 0 {
-            crate::trace_log!("execve: closed {} close-on-exec descriptor(s)", closed);
+        // An exec unshares a CLONE_FILES table before applying close-on-exec.
+        if Arc::strong_count(&guard.fd_table) > 1 {
+            let private = guard.fd_table.lock().fork();
+            guard.fd_table = Arc::new(Mutex::new(private));
         }
+        guard.fd_table.lock().close_on_exec();
 
-        // 阶段 7 (2/2)：复位信号状态（POSIX `execve()` / Linux
-        // `begin_new_exec()`）：
-        //   * 被捕获的信号回到 `SIG_DFL`，`SIG_IGN` 保持忽略（Linux 如此）；
-        //   * `sa_flags` / `sa_mask` / `sa_restorer` 一并清零，否则新程序会继承
-        //     旧映像的 `SA_SIGINFO` 语义和 restorer 地址（那个地址已经不在新的
-        //     地址空间里了）；
-        //   * 信号栈复位为 `SS_DISABLE`：旧程序的栈随旧地址空间一起消失了；
-        //   * 待处理信号丢弃：它们的处理函数属于旧映像，留着只会在新程序里以默认
-        //     动作杀掉它（POSIX 同样要求丢弃）。
-        // 信号屏蔽字（`signal_mask`）跨 exec 保留，这是 POSIX 的规定。
-        {
-            let mut actions = guard.signal_actions.lock();
-            for action in actions.iter_mut() {
-                let ignored = action.handler == 1; // SIG_IGN
-                *action = process::SigAction::default();
-                if ignored {
-                    action.handler = 1;
-                }
-            }
+        // Install this image's dispositions without changing a CLONE_SIGHAND
+        // peer. Ignored signals remain ignored, caught signals become default.
+        let mut actions = *guard.signal_actions.lock();
+        for action in &mut actions {
+            let ignored = action.handler == 1;
+            *action = process::SigAction::default();
+            if ignored { action.handler = 1; }
         }
+        guard.signal_actions = Arc::new(Mutex::new(actions));
         *guard.sig_stack.lock() = process::SigStackInfo::default();
-        guard.pending_signals.lock().clear();
+        guard.suspend_saved_mask = None;
+        // exec retains the task's signal mask and pending signals.
         guard.vfork_completion.take()
     };
     if let Some(vfork) = vfork { vfork.release(); }

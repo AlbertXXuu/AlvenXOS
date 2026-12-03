@@ -335,6 +335,12 @@ impl TaskInner {
             .is_ok()
     }
 
+    /// Whether the scheduler has parked the task on a queue or a timer.
+    #[inline]
+    pub fn is_blocked(&self) -> bool {
+        self.state() == TaskState::Blocked
+    }
+
     #[inline]
     pub(crate) fn is_running(&self) -> bool {
         matches!(self.state(), TaskState::Running)
