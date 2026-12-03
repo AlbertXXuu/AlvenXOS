@@ -3581,6 +3581,11 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     if flags & (O_WRONLY | O_RDWR | O_TRUNC) != 0 || !existed && flags & O_CREAT != 0 {
         file_system.require_writable()?;
     }
+    let mount_writer = if flags & (O_WRONLY | O_RDWR) != 0 && flags & process::O_PATH == 0 {
+        file_system.open_writer()?
+    } else {
+        None
+    };
     if !existed {
         if flags & O_CREAT == 0 {
             return Err(AxError::NotFound);
@@ -3642,6 +3647,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         .alloc_fs_entry(flags, path, FdKind::File, file_system)
         .ok_or(AxError::TooManyOpenFiles)?;
     if let Some(entry) = fd_table.get_mut(fd) {
+        entry.mount_writer = mount_writer;
         if flags & O_APPEND != 0 {
             *entry.offset.lock() = meta.size;
         }
@@ -4599,38 +4605,38 @@ fn sys_mount(
     data_ptr: usize,
 ) -> AxResult<isize> {
     const MS_RDONLY: usize = 1;
-    if flags & !MS_RDONLY != 0 {
+    const MS_REMOUNT: usize = 32;
+    if flags & !(MS_RDONLY | MS_REMOUNT) != 0 {
         return Err(AxError::InvalidInput);
     }
-    let (source, target, fstype) = {
-        let pcb = current_pcb();
+    let pcb = current_pcb();
+    let (target, source, fstype) = {
         let guard = pcb.lock();
-        let source = if source_ptr != 0 {
-            read_user_string(&guard, source_ptr, 4096)?
-        } else {
-            String::new()
-        };
+        if !guard.model.cred.is_root() { return Err(linux_err(LinuxError::EPERM)); }
+        let target = read_user_string(&guard, target_ptr, 4096)?;
         if data_ptr != 0 && !read_user_string(&guard, data_ptr, 4096)?.is_empty() {
             return Err(AxError::InvalidInput);
         }
-        (
-            source,
-            read_user_string(&guard, target_ptr, 4096)?,
-            read_user_string(&guard, fstype_ptr, 32)?,
-        )
-    };
-    match fstype.as_str() {
-        "tmpfs" | "ramfs" if flags == 0 => {
-            let target = resolve_at(AT_FDCWD as usize, &target)?;
-            memfs::mount_memory(&target)?;
+        if flags & MS_REMOUNT != 0 {
+            (target, String::new(), String::new())
+        } else {
+            let src = if source_ptr == 0 { String::new() } else { read_user_string(&guard, source_ptr, 4096)? };
+            (target, src, read_user_string(&guard, fstype_ptr, 32)?)
         }
-        "tmpfs" | "ramfs" => return Err(AxError::InvalidInput),
+    };
+    let target = resolve_at(AT_FDCWD as usize, &target)?.name;
+    if flags & MS_REMOUNT != 0 {
+        memfs::remount_memory(&target, flags & MS_RDONLY != 0)?;
+        return Ok(0);
+    }
+    match fstype.as_str() {
+        "tmpfs" => memfs::mount_memory(&target, "tmpfs", flags & MS_RDONLY != 0)?,
+        "ramfs" => memfs::mount_memory(&target, "ramfs", flags & MS_RDONLY != 0)?,
         "vfat" => {
             let source = resolve_at(AT_FDCWD as usize, &source)?;
             let disk = crate::drivers::blockdev::lookup(&source)
                 .and_then(|node| node.device())
                 .ok_or_else(|| linux_err(LinuxError::ENODEV))?;
-            let target = resolve_at(AT_FDCWD as usize, &target)?;
             let volume = crate::vfat::Volume::mount(disk, flags & MS_RDONLY == 0)?;
             memfs::mount_vfat(&target, volume)?;
         }
@@ -4647,6 +4653,7 @@ fn sys_umount2(target_ptr: usize, flags: usize) -> AxResult<isize> {
     let target = {
         let pcb = current_pcb();
         let guard = pcb.lock();
+        if !guard.model.cred.is_root() { return Err(linux_err(LinuxError::EPERM)); }
         read_user_string(&guard, target_ptr, 4096)?
     };
     // The busy check counts filesystem references, so keep only the resolved name.

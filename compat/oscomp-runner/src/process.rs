@@ -308,6 +308,7 @@ pub struct FdEntry {
     pub kind: FdKind,
     pub file_system: crate::memfs::FileSystem,
     pub special: Option<Arc<crate::memfs::SpecialNode>>,
+    pub mount_writer: Option<Arc<crate::memfs::MountWriter>>,
     pipe_status: Option<Arc<AtomicU32>>,
 }
 
@@ -324,6 +325,7 @@ impl FdEntry {
             kind,
             file_system: crate::memfs::FileSystem::default(),
             special: None,
+            mount_writer: None,
             pipe_status,
         }
     }
@@ -363,6 +365,7 @@ impl FdEntry {
             kind: self.kind.clone(),
             file_system: self.file_system.clone(),
             special: self.special.clone(),
+            mount_writer: self.mount_writer.clone(),
             pipe_status: self.pipe_status.clone(),
         }
     }

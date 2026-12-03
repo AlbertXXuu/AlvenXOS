@@ -9,7 +9,7 @@ extern crate alloc;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use axerrno::{AxError, AxResult, LinuxError};
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -139,7 +139,19 @@ static MOUNTS: Mutex<BTreeMap<String, Arc<Mount>>> = Mutex::new(BTreeMap::new())
 struct Mount {
     path: String,
     fs: Mutex<MemFs>,
+    kind: &'static str,
+    // A negative value makes the mount read-only; other values count writable opens.
+    writers: Arc<AtomicIsize>,
     vfat: Option<crate::vfat::Volume>,
+}
+
+#[derive(Debug)]
+pub struct MountWriter(Arc<AtomicIsize>);
+
+impl Drop for MountWriter {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// The filesystem selected at open time. A mounted filesystem stays busy
@@ -170,15 +182,15 @@ pub fn filesystem(path: &str) -> FileSystem {
     )
 }
 
-pub fn mount_memory(target: &str) -> AxResult {
-    insert_mount(target, None)
+pub fn mount_memory(target: &str, kind: &'static str, readonly: bool) -> AxResult {
+    insert_mount(target, kind, readonly, None)
 }
 
 pub fn mount_vfat(target: &str, volume: crate::vfat::Volume) -> AxResult {
-    insert_mount(target, Some(volume))
+    insert_mount(target, "vfat", !volume.writable(), Some(volume))
 }
 
-fn insert_mount(target: &str, vfat: Option<crate::vfat::Volume>) -> AxResult {
+fn insert_mount(target: &str, kind: &'static str, readonly: bool, vfat: Option<crate::vfat::Volume>) -> AxResult {
     if target == "/" || ["/proc", "/dev", "/sys"].iter().any(|path| under(target, path)) {
         return Err(AxError::from(LinuxError::EBUSY));
     }
@@ -191,14 +203,32 @@ fn insert_mount(target: &str, vfat: Option<crate::vfat::Volume>) -> AxResult {
         return Err(AxError::NotADirectory);
     }
     let dirs = BTreeSet::from([target.to_string()]);
+    let mut fs = MemFs::new(dirs);
+    if kind == "tmpfs" { fs.modes.insert(target.into(), 0o1777); }
     mounts.insert(
         target.to_string(),
         Arc::new(Mount {
             path: target.to_string(),
-            fs: Mutex::new(MemFs::new(dirs)),
+            fs: Mutex::new(fs),
+            kind,
+            writers: Arc::new(AtomicIsize::new(if readonly { -1 } else { 0 })),
             vfat,
         }),
     );
+    Ok(())
+}
+
+pub fn remount_memory(target: &str, readonly: bool) -> AxResult {
+    let mounts = MOUNTS.lock();
+    let mount = mounts.get(target).ok_or(AxError::InvalidInput)?;
+    if mount.vfat.is_some() { return Err(LinuxError::EOPNOTSUPP.into()); }
+    if readonly {
+        if matches!(mount.writers.compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire), Err(n) if n > 0) {
+            return Err(LinuxError::EBUSY.into());
+        }
+    } else {
+        let _ = mount.writers.compare_exchange(-1, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
     Ok(())
 }
 
@@ -256,7 +286,7 @@ pub fn mount_table() -> String {
         let (source, kind, options) = match &mount.vfat {
             Some(volume) => (volume.source(), "vfat", if volume.writable() { "rw" } else { "ro" }),
             // Both memory mount names use the same in-RAM filesystem backend.
-            None => ("none", "ramfs", "rw"),
+            None => ("none", mount.kind, if mount.writers.load(Ordering::Acquire) < 0 { "ro" } else { "rw" }),
         };
         append_mount(&mut out, source, &mount.path, kind, options);
     }
@@ -551,7 +581,8 @@ impl FileSystem {
         let alloc = axalloc::global_allocator();
         let free = alloc.available_bytes() as u64;
         Ok(FsStats {
-            magic: 0x858458f6, // RAMFS_MAGIC
+            magic: if self.0.as_ref().is_some_and(|m| m.kind == "tmpfs") { 0x01021994 } else { 0x858458f6 },
+            readonly: self.0.as_ref().is_some_and(|m| m.writers.load(Ordering::Acquire) < 0),
             block_size: 4096,
             blocks: (free + alloc.used_bytes() as u64) / 4096,
             free: free / 4096,
@@ -564,13 +595,16 @@ impl FileSystem {
         self.0.as_ref().is_some_and(|mount| mount.vfat.is_some())
     }
 
+    pub fn open_writer(&self) -> AxResult<Option<Arc<MountWriter>>> {
+        let Some(mount) = &self.0 else { return Ok(None) };
+        mount.writers.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            if n < 0 { None } else { n.checked_add(1) }
+        }).map_err(|_| AxError::ReadOnlyFilesystem)?;
+        Ok(Some(Arc::new(MountWriter(mount.writers.clone()))))
+    }
+
     pub fn require_writable(&self) -> AxResult {
-        if self
-            .0
-            .as_ref()
-            .and_then(|mount| mount.vfat.as_ref())
-            .is_some_and(|volume| !volume.writable())
-        {
+        if self.0.as_ref().is_some_and(|mount| mount.writers.load(Ordering::Acquire) < 0) {
             return Err(AxError::ReadOnlyFilesystem);
         }
         Ok(())
