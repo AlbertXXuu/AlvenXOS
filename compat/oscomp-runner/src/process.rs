@@ -290,6 +290,8 @@ pub struct FdEntry {
     pub flags: u32,
     pub path: String,
     pub offset: Arc<Mutex<u64>>,
+    /// Directory cookies index a stable name list shared by dup and fork.
+    pub directory_entries: Option<Arc<Mutex<Vec<(String, u8)>>>>,
     pub kind: FdKind,
     pub file_system: crate::memfs::FileSystem,
 }
@@ -301,6 +303,7 @@ impl FdEntry {
             flags,
             path,
             offset: Arc::new(Mutex::new(0)),
+            directory_entries: matches!(kind, FdKind::Dir).then(|| Arc::new(Mutex::new(Vec::new()))),
             kind,
             file_system: crate::memfs::FileSystem::default(),
         }
@@ -326,6 +329,7 @@ impl FdEntry {
             flags: self.flags,
             path: self.path.clone(),
             offset: self.offset.clone(),
+            directory_entries: self.directory_entries.clone(),
             kind: self.kind.clone(),
             file_system: self.file_system.clone(),
         }

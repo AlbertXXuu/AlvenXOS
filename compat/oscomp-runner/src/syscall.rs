@@ -4161,24 +4161,15 @@ fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize) -> AxResult<isize> 
     }
 }
 
-/// sys_getdents64: Fill the user buffer with Linux `linux_dirent64` records.
-fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
-    let count = crate::uaccess::clamp_rw_count(count);
-    let entry = fd_entry_of(fd)?;
-    if !matches!(entry.kind, FdKind::Dir) {
-        return Err(AxError::NotADirectory);
-    }
-    // 阶段 8: synthetic `/proc` directories are listed from the PCB.
-    let proc_names = {
-        let pcb = current_pcb();
-        let guard = pcb.lock();
-        crate::procfs::entries(&guard, &entry.path)
-    };
-    let names = match proc_names {
+fn directory_entries(
+    guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
+    entry: &process::FdEntry,
+) -> AxResult<Vec<(String, u8)>> {
+    let names = match crate::procfs::entries(guard, &entry.path) {
         Some(names) => names,
         None => entry.file_system.list_dir(&entry.path).ok_or(AxError::NotADirectory)?,
     };
-    let start = *entry.offset.lock() as usize;
+
 
     let mut entries: Vec<(String, u8)> = Vec::with_capacity(names.len() + 2);
     entries.push((String::from("."), 4));
@@ -4194,6 +4185,22 @@ fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
                 entries.push((String::from(node.name), 6));
             }
         }
+    }
+    Ok(entries)
+}
+
+/// sys_getdents64: Fill the user buffer with Linux `linux_dirent64` records.
+fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
+    let count = crate::uaccess::clamp_rw_count(count);
+    let entry = fd_entry_of(fd)?;
+    let snapshot = entry.directory_entries.as_ref().ok_or(AxError::NotADirectory)?;
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let mut offset = entry.offset.lock();
+    let start = *offset as usize;
+    let mut entries = snapshot.lock();
+    if start == 0 || entries.is_empty() {
+        *entries = directory_entries(&guard, &entry)?;
     }
     if start >= entries.len() {
         return Ok(0);
@@ -4240,11 +4247,8 @@ fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
         out[base + 19..base + 19 + name_len].copy_from_slice(name.as_bytes());
         idx += 1;
     }
-    *entry.offset.lock() = idx as u64;
-
-    let pcb = current_pcb();
-    let guard = pcb.lock();
     write_user_bytes(&guard, dirp, &out)?;
+    *offset = idx as u64;
     Ok(out.len() as isize)
 }
 
