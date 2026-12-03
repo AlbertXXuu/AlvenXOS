@@ -12,6 +12,9 @@ use crate::inode::InodeMode;
 /// Metadata information about a file.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Metadata {
+    pub(crate) inode_number: u32,
+    pub(crate) links: u16,
+
     /// Size in bytes of the file data.
     pub(crate) size_in_bytes: u64,
 
@@ -29,6 +32,14 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    /// Inode number within this filesystem.
+    #[must_use]
+    pub fn inode_number(&self) -> u32 { self.inode_number }
+
+    /// Number of directory entries naming the inode.
+    #[must_use]
+    pub fn links(&self) -> u16 { self.links }
+
     /// Get the file type.
     #[must_use]
     pub fn file_type(&self) -> FileType {

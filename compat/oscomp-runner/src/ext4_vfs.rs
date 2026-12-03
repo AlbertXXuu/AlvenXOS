@@ -71,6 +71,11 @@ pub struct Ext4FileSystem {
 }
 
 impl Ext4FileSystem {
+    pub fn read_link(&self, path: &str) -> Option<String> {
+        let target = self.root_dir.volume.lock().fs.read_link(path).ok()?;
+        Some(core::str::from_utf8(target.as_ref()).ok()?.into())
+    }
+
     pub fn metadata(&self, path: &str) -> Option<ext4_view::Metadata> {
         self.root_dir.volume.lock().fs.metadata(path).ok()
     }

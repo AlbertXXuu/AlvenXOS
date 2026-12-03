@@ -196,6 +196,8 @@ impl Inode {
                 // OK to unwap, we know `i_block` is 60 bytes.
                 inline_data: i_block.try_into().unwrap(),
                 metadata: Metadata {
+                    inode_number: index.get(),
+                    links: read_u16le(data, 0x1a),
                     size_in_bytes,
                     mode,
                     uid,

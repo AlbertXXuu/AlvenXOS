@@ -100,6 +100,11 @@ impl ext4_view::Ext4Read for DiskReader {
 
 static EXT4_ROOT: Mutex<Option<(&'static str, Arc<Ext4FileSystem>)>> = Mutex::new(None);
 
+pub fn root_read_link(path: &str) -> Option<alloc::string::String> {
+    let root = EXT4_ROOT.lock().as_ref()?.1.clone();
+    root.read_link(path)
+}
+
 pub fn root_metadata(path: &str) -> Option<ext4_view::Metadata> {
     let root = EXT4_ROOT.lock().as_ref()?.1.clone();
     root.metadata(path)
