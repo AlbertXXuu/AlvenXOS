@@ -2568,6 +2568,65 @@ fn read_console_input(flags: u32, buffer: &mut [u8]) -> AxResult<usize> {
     }
 }
 
+/// Sleep until a pipe endpoint changes state. The sequence closes the race
+/// between testing the buffer and enqueuing, and the timed wake checks signals.
+fn wait_on_pipe(queue: &axtask::WaitQueue, generation: &AtomicUsize, observed: usize) -> AxResult<()> {
+    if crate::task::pending_group_exit_code().is_some() || crate::task::has_interrupting_signal() {
+        return Err(linux_err(LinuxError::EINTR));
+    }
+    let pcb = current_pcb();
+    {
+        let mut task = pcb.lock();
+        if matches!(task.state, ProcessState::Ready | ProcessState::Running) {
+            task.state = ProcessState::Blocked;
+        }
+    }
+    queue.wait_timeout_if(core::time::Duration::from_millis(20), || {
+        generation.load(Ordering::Acquire) == observed
+    });
+    let mut task = pcb.lock();
+    if task.state == ProcessState::Blocked {
+        task.state = ProcessState::Running;
+    }
+    Ok(())
+}
+
+/// Small writes up to PIPE_BUF enter a pipe together. A nonblocking larger
+/// write may transfer the available portion, or return EAGAIN when full.
+fn write_pipe(pipe: &process::MemPipe, flags: u32, data: &[u8]) -> AxResult<isize> {
+    let mut written = 0;
+    while written < data.len() {
+        let generation = pipe.write_generation.load(Ordering::Acquire);
+        let mut queue = pipe.buffer.lock();
+        if pipe.readers.load(Ordering::Acquire) == 0 {
+            drop(queue);
+            current_pcb().lock().pending_signals.lock().add(crate::task::SIGPIPE as i32);
+            return if written == 0 { Err(AxError::BrokenPipe) } else { Ok(written as isize) };
+        }
+        let available = pipe.capacity().saturating_sub(queue.len());
+        let remaining = data.len() - written;
+        if available > 0 && (data.len() > PAGE_SIZE_4K || remaining <= available) {
+            let n = available.min(remaining);
+            if queue.try_reserve(n).is_err() {
+                return if written == 0 { Err(AxError::NoMemory) } else { Ok(written as isize) };
+            }
+            queue.extend(&data[written..written + n]);
+            written += n;
+            drop(queue);
+            pipe.notify_readers();
+            continue;
+        }
+        drop(queue);
+        if flags & process::O_NONBLOCK != 0 {
+            return if written == 0 { Err(AxError::WouldBlock) } else { Ok(written as isize) };
+        }
+        if let Err(err) = wait_on_pipe(&pipe.write_wait, &pipe.write_generation, generation) {
+            return if written == 0 { Err(err) } else { Ok(written as isize) };
+        }
+    }
+    Ok(written as isize)
+}
+
 /// sys_read: Read from a file descriptor.
 fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
     let count = crate::uaccess::clamp_rw_count(count);
@@ -2607,6 +2666,8 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
                             None => break,
                         }
                     }
+                    drop(q);
+                    pipe.notify_writers();
                     break out;
                 }
                 if pipe.writers.load(Ordering::Acquire) == 0 {
@@ -2616,25 +2677,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
                 if entry.flags & process::O_NONBLOCK != 0 {
                     return Err(AxError::WouldBlock);
                 }
-                if crate::task::pending_group_exit_code().is_some() || crate::task::has_interrupting_signal() {
-                    return Err(linux_err(LinuxError::EINTR));
-                }
-                let pcb = current_pcb();
-                {
-                    let mut task = pcb.lock();
-                    if matches!(task.state, ProcessState::Ready | ProcessState::Running) {
-                        task.state = ProcessState::Blocked;
-                    }
-                }
-                // Recheck under the queue lock so data or EOF arriving before
-                // enqueue is visible. Periodic wakeups also pick up signals.
-                pipe.read_wait.wait_timeout_if(core::time::Duration::from_millis(20), || {
-                    pipe.read_generation.load(Ordering::Acquire) == generation
-                });
-                let mut task = pcb.lock();
-                if task.state == ProcessState::Blocked {
-                    task.state = ProcessState::Running;
-                }
+                wait_on_pipe(&pipe.read_wait, &pipe.read_generation, generation)?;
             };
             let pcb = current_pcb();
             let guard = pcb.lock();
@@ -3041,23 +3084,8 @@ fn write_file_vectors(
     if count == 0 {
         return Ok(0);
     }
-    let mut data = Vec::new();
-    data.try_reserve_exact(count)
-        .map_err(|_| AxError::NoMemory)?;
-    data.resize(count, 0);
-    let copied = {
-        let pcb = current_pcb();
-        let guard = pcb.lock();
-        let mut aspace = guard.aspace.lock();
-        copy_positioned_iovecs(&iovecs, count, |address, bytes| {
-            crate::uaccess::check_user_range(address, bytes.len())?;
-            let start = VirtAddr::from_usize(address);
-            prepare_user_buffer(&mut aspace, start, bytes.len(), MappingFlags::READ)?;
-            aspace
-                .read(start, &mut data[bytes])
-                .map_err(|_| AxError::BadAddress)
-        })?
-    };
+    let data = gather_vector_data(&iovecs, count)?;
+    let copied = data.len();
     let mut cursor = (offset == -1).then(|| entry.offset.lock());
     let position = if append || entry.flags & O_APPEND != 0 {
         None
@@ -3075,6 +3103,28 @@ fn write_file_vectors(
         **cursor = end;
     }
     Ok(written as isize)
+}
+
+fn gather_vector_data(iovecs: &[(usize, usize)], count: usize) -> AxResult<Vec<u8>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(count)
+        .map_err(|_| AxError::NoMemory)?;
+    data.resize(count, 0);
+    let copied = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let mut aspace = guard.aspace.lock();
+        copy_positioned_iovecs(iovecs, count, |address, bytes| {
+            crate::uaccess::check_user_range(address, bytes.len())?;
+            let start = VirtAddr::from_usize(address);
+            prepare_user_buffer(&mut aspace, start, bytes.len(), MappingFlags::READ)?;
+            aspace
+                .read(start, &mut data[bytes])
+                .map_err(|_| AxError::BadAddress)
+        })?
+    };
+    data.truncate(copied);
+    Ok(data)
 }
 
 fn scatter_iovecs(iovecs: &[(usize, usize)], data: &[u8]) -> AxResult<usize> {
@@ -3190,13 +3240,8 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             Ok(buf.len() as isize)
         }
         FdKind::PipeWrite(pipe) => {
-            if pipe.readers.load(Ordering::Acquire) == 0 {
-                pcb_guard.pending_signals.lock().add(crate::task::SIGPIPE as i32);
-                return Err(AxError::BrokenPipe);
-            }
-            pipe.buffer.lock().extend(buf.iter().copied());
-            pipe.notify_readers();
-            Ok(buf.len() as isize)
+            drop(pcb_guard);
+            write_pipe(&pipe, entry.flags, &buf)
         }
         FdKind::SocketPair { tx, .. } => {
             if tx.readers.load(Ordering::Acquire) == 0 {
@@ -3272,6 +3317,11 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
     let socket = match fd_entry_of(fd) {
         Ok(entry) if matches!(entry.kind, FdKind::File | FdKind::Block(_)) => {
             return write_file_vectors(entry, iov_ptr, iovcnt, -1, false);
+        }
+        Ok(entry) if matches!(entry.kind, FdKind::PipeWrite(_)) => {
+            let FdKind::PipeWrite(pipe) = entry.kind else { unreachable!() };
+            let (iovecs, count) = positioned_iovecs(iov_ptr, iovcnt, 0)?;
+            return write_pipe(&pipe, entry.flags, &gather_vector_data(&iovecs, count)?);
         }
         Ok(_) => None,
         Err(_) => Some(crate::net::Socket::from_fd(fd)?),
@@ -3561,12 +3611,28 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
     const F_GETFL: usize = 3;
     const F_SETFL: usize = 4;
     const F_DUPFD_CLOEXEC: usize = 1030;
+    const F_SETPIPE_SZ: usize = 1031;
+    const F_GETPIPE_SZ: usize = 1032;
     const FD_CLOEXEC: u32 = 1;
 
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
     let mut fd_table = pcb_guard.fd_table.lock();
     match cmd {
+        F_SETPIPE_SZ | F_GETPIPE_SZ => {
+            let entry = fd_table.get(fd).ok_or(AxError::BadFileDescriptor)?;
+            let pipe = match &entry.kind {
+                FdKind::PipeRead(pipe) | FdKind::PipeWrite(pipe) => pipe.clone(),
+                _ => return Err(AxError::BadFileDescriptor),
+            };
+            let privileged = pcb_guard.model.cred.is_root();
+            drop(fd_table);
+            drop(pcb_guard);
+            if cmd == F_GETPIPE_SZ {
+                return Ok(pipe.capacity() as isize);
+            }
+            Ok(pipe.resize(arg as u32, privileged)? as isize)
+        }
         F_DUPFD | F_DUPFD_CLOEXEC => {
             // Linux reports `EINVAL` (not `ENOMEM`) when `arg` is beyond the open
             // file limit.
@@ -3667,6 +3733,7 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
     const TIOCSCTTY: usize = 0x540E;
     const TIOCGPGRP: usize = 0x540F;
     const TIOCSPGRP: usize = 0x5410;
+    const FIONREAD: usize = 0x541b;
     const FIONBIO: usize = 0x5421;
     /// 阶段 8：块设备容量（`u64`，`_IOR(0x12,114,size_t)`）。
     const BLKGETSIZE64: usize = 0x8008_1272;
@@ -3701,6 +3768,14 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
         }
         // 阶段 8：两个块设备 ioctl。非块设备 fd 上调用返回 ENOTTY，
         // 与 Linux 一致（`ioctl(2)`: "inappropriate ioctl for device"）。
+        FIONREAD => {
+            let used = match &entry.kind {
+                FdKind::PipeRead(pipe) | FdKind::PipeWrite(pipe) => pipe.buffer.lock().len(),
+                _ => return Err(linux_err(LinuxError::ENOTTY)),
+            } as i32;
+            write_user_bytes(&current_pcb().lock(), arg, &used.to_ne_bytes())?;
+            Ok(0)
+        }
         BLKGETSIZE64 | BLKSSZGET => {
             let FdKind::Block(node) = entry.kind else {
                 return Err(linux_err(LinuxError::ENOTTY));
@@ -4216,7 +4291,8 @@ fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
     let mut fd_table = guard.fd_table.lock();
-    let (r, w) = fd_table.create_pipe().ok_or(AxError::TooManyOpenFiles)?;
+    let (r, w) = fd_table.create_pipe(guard.model.cred.uid, guard.model.cred.is_root())
+        .ok_or(AxError::TooManyOpenFiles)?;
     for fd in [r, w] {
         if let Some(e) = fd_table.get_mut(fd) {
             e.flags |= (flags as u32) & (O_CLOEXEC | crate::process::O_NONBLOCK);
@@ -6901,7 +6977,7 @@ fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
         FdKind::PipeWrite(p) => {
             if p.readers.load(Ordering::Acquire) == 0 {
                 rev |= POLLERR;
-            } else {
+            } else if p.buffer.lock().len() < p.capacity() {
                 rev |= POLLOUT;
             }
         }

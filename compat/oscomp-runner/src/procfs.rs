@@ -149,7 +149,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         });
     }
     // 维度五：`/proc/sys/kernel` 目录链。
-    if path == "/proc/sys" || path == "/proc/sys/kernel" {
+    if matches!(path, "/proc/sys" | "/proc/sys/kernel" | "/proc/sys/fs") {
         return Some(ProcEntry { is_dir: true, size: 512 });
     }
     // 维度五：`/proc/sys/kernel/pid_max`、`/proc/sys/kernel/threads-max`。
@@ -165,6 +165,9 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
     }
     if let Some((_, name)) = child_entry(guard, path) {
         return Some(ProcEntry { is_dir: name.is_empty(), size: if name.is_empty() { 512 } else { 0 } });
+    }
+    if matches!(path, "/proc/sys/fs/pipe-user-pages-soft" | "/proc/sys/fs/pipe-max-size") {
+        return Some(ProcEntry { is_dir: false, size: 0 });
     }
     let (name, _) = split(guard, path)?;
     if name.is_empty() {
@@ -237,7 +240,10 @@ pub fn entries(
         return None;
     }
     if path == "/proc/sys" {
-        return Some(alloc::vec![(String::from("kernel"), true)]);
+        return Some(alloc::vec![(String::from("kernel"), true), (String::from("fs"), true)]);
+    }
+    if path == "/proc/sys/fs" {
+        return Some(alloc::vec![(String::from("pipe-max-size"), false), (String::from("pipe-user-pages-soft"), false)]);
     }
     if path == "/proc/sys/kernel" {
         return Some(alloc::vec![
@@ -305,6 +311,12 @@ pub fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Optio
     }
     if path == "/proc/interrupts" {
         return Some(crate::drivers::irqstat::proc_interrupts().into_bytes());
+    }
+    if path == "/proc/sys/fs/pipe-user-pages-soft" {
+        return Some(alloc::format!("{}\n", crate::process::pipe_soft_pages()).into_bytes());
+    }
+    if path == "/proc/sys/fs/pipe-max-size" {
+        return Some(alloc::format!("{}\n", crate::process::PIPE_MAX_SIZE).into_bytes());
     }
     if path == "/proc/sys/kernel/pid_max" || path == "/proc/sys/kernel/threads-max" {
         return Some(b"32768\n".to_vec());

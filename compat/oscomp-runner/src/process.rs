@@ -17,7 +17,7 @@ use alloc::{
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use axmm::AddrSpace;
 use axstd::sync::Mutex;
-use memory_addr::VirtAddr;
+use memory_addr::{PAGE_SIZE_4K, VirtAddr};
 use axerrno::{AxError, AxResult};
 
 use crate::cred::{ProcModel, Session};
@@ -72,7 +72,20 @@ pub enum ProcessState {
 /// Maximum number of file descriptors per process.
 pub const MAX_FD: usize = 1024;
 
-/// Shared byte buffer used by a pipe end.
+/// Normal pipes start at 16 pages. Under per-user memory pressure new
+/// unprivileged pipes retain two pages so readers and writers can progress.
+const DEFAULT_PIPE_PAGES: usize = 16;
+pub const PIPE_MAX_SIZE: usize = 1024 * 1024;
+static PIPE_PAGES: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
+
+pub fn pipe_soft_pages() -> usize {
+    // Keep at most 1/64 of the configured guest heap in ordinary reservations
+    // for one unprivileged user before reducing the size of subsequent pipes.
+    let allocator = axalloc::global_allocator();
+    ((allocator.used_pages() + allocator.available_pages()) / 64)
+        .max(DEFAULT_PIPE_PAGES)
+}
+
 pub struct MemPipe {
     pub ino: u64,
     pub buffer: Mutex<VecDeque<u8>>,
@@ -80,6 +93,11 @@ pub struct MemPipe {
     pub writers: AtomicUsize,
     pub read_wait: axtask::WaitQueue,
     pub read_generation: AtomicUsize,
+    pub write_wait: axtask::WaitQueue,
+    pub write_generation: AtomicUsize,
+    capacity: AtomicUsize,
+    // Socket pairs use this buffer type but do not consume pipe quotas.
+    owner: Option<u32>,
 }
 
 impl MemPipe {
@@ -92,12 +110,81 @@ impl MemPipe {
             writers: AtomicUsize::new(1),
             read_wait: axtask::WaitQueue::new(),
             read_generation: AtomicUsize::new(0),
+            write_wait: axtask::WaitQueue::new(),
+            write_generation: AtomicUsize::new(0),
+            capacity: AtomicUsize::new(DEFAULT_PIPE_PAGES * PAGE_SIZE_4K),
+            owner: None,
         }
+    }
+
+    fn new_pipe(uid: u32, privileged: bool) -> Self {
+        let mut pipe = Self::new();
+        let mut charges = PIPE_PAGES.lock();
+        let charged = charges.entry(uid).or_default();
+        let pages = if !privileged && *charged + DEFAULT_PIPE_PAGES > pipe_soft_pages() {
+            2
+        } else {
+            DEFAULT_PIPE_PAGES
+        };
+        *charged += pages;
+        pipe.owner = Some(uid);
+        pipe.capacity.store(pages * PAGE_SIZE_4K, Ordering::Relaxed);
+        pipe
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity.load(Ordering::Acquire)
+    }
+
+    pub fn resize(&self, requested: u32, privileged: bool) -> AxResult<usize> {
+        let capacity = (requested as usize).max(PAGE_SIZE_4K)
+            .checked_next_power_of_two()
+            .filter(|size| *size <= i32::MAX as usize)
+            .ok_or(AxError::InvalidInput)?;
+        let owner = self.owner.ok_or(AxError::InvalidInput)?;
+        let bytes = self.buffer.lock();
+        if capacity < bytes.len() {
+            return Err(AxError::ResourceBusy);
+        }
+        let old = self.capacity();
+        let mut charges = PIPE_PAGES.lock();
+        let charged = charges.get_mut(&owner).ok_or(AxError::BadState)?;
+        let new_charge = *charged - old / PAGE_SIZE_4K + capacity / PAGE_SIZE_4K;
+        if capacity > old && !privileged && (capacity > PIPE_MAX_SIZE || new_charge > pipe_soft_pages()) {
+            return Err(axerrno::LinuxError::EPERM.into());
+        }
+        *charged = new_charge;
+        self.capacity.store(capacity, Ordering::Release);
+        drop(charges);
+        drop(bytes);
+        if capacity > old {
+            self.notify_writers();
+        }
+        Ok(capacity)
     }
 
     pub fn notify_readers(&self) {
         self.read_generation.fetch_add(1, Ordering::Release);
         self.read_wait.notify_all(false);
+    }
+
+    pub fn notify_writers(&self) {
+        self.write_generation.fetch_add(1, Ordering::Release);
+        self.write_wait.notify_all(false);
+    }
+}
+
+impl Drop for MemPipe {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner {
+            let mut charges = PIPE_PAGES.lock();
+            if let Some(pages) = charges.get_mut(&owner) {
+                *pages -= *self.capacity.get_mut() / PAGE_SIZE_4K;
+                if *pages == 0 {
+                    charges.remove(&owner);
+                }
+            }
+        }
     }
 }
 
@@ -247,7 +334,9 @@ impl FdEntry {
     pub fn release_handle(&self) {
         match &self.kind {
             FdKind::PipeRead(p) => {
-                p.readers.fetch_sub(1, Ordering::Relaxed);
+                if p.readers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    p.notify_writers();
+                }
             }
             FdKind::PipeWrite(p) => {
                 if p.writers.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -630,8 +719,8 @@ impl FdTable {
     }
 
     /// Create a pipe and return `(read_fd, write_fd)`.
-    pub fn create_pipe(&mut self) -> Option<(usize, usize)> {
-        let pipe = Arc::new(MemPipe::new());
+    pub fn create_pipe(&mut self, uid: u32, privileged: bool) -> Option<(usize, usize)> {
+        let pipe = Arc::new(MemPipe::new_pipe(uid, privileged));
         let r = self.alloc_entry(
             O_RDONLY, String::from("pipe:[read]"), FdKind::PipeRead(pipe.clone()),
         )?;
