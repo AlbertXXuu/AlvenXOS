@@ -53,7 +53,19 @@ const DEFAULT_LTP: &str = concat!(
     "setgroups03:60,setgroups04:60,getrlimit01:60,getrlimit02:60,getrlimit03:60,",
     "getpagesize01:60,getrusage01:60,clock_getres01:60,clock_gettime02:60,sched_getaffinity01:60,",
     "sched_getparam01:60,sched_getscheduler01:60,sched_getscheduler02:60,sched_get_priority_max02:60,sched_get_priority_min02:60,",
-    "sched_yield01:60",
+    "sched_yield01:60,",
+    // Readiness, wait events, descriptor I/O and resource handling on the original disk.
+    "epoll_create01:60,epoll_create02:60,epoll_ctl01:60,epoll_ctl02:60,epoll_ctl03:60,epoll_ctl04:60,",
+    "epoll_ctl05:60,epoll_pwait01:60,epoll_pwait02:60,epoll_pwait03:180,epoll_pwait04:60,epoll_pwait05:60,",
+    "epoll_wait01:60,epoll_wait02:180,epoll_wait03:60,epoll_wait04:60,epoll_wait05:60,epoll_wait07:60,",
+    "eventfd01:60,eventfd02:60,eventfd03:60,eventfd04:60,eventfd05:60,timerfd02:60,",
+    "timerfd_create01:60,pselect02:60,wait402:60,waitid01:60,waitid02:60,waitid03:60,",
+    "waitid04:60,waitid05:60,waitid06:60,waitid07:60,waitid08:60,waitid09:60,",
+    "waitid10:60,waitid11:60,waitpid01:60,waitpid03:60,waitpid04:60,exit_group01:60,",
+    "fchmodat01:60,fchmodat02:60,fcntl05:60,fcntl08:60,fcntl12:60,readlinkat01:60,",
+    "readlinkat02:60,sendfile02:60,sendfile03:60,sendfile04:60,sendfile05:60,sendfile06:60,",
+    "sendfile07:60,sigaltstack02:60,utime06:60,utime07:60,clone01:60,vfork01:60,",
+    "execve01:60",
 );
 #[cfg(not(target_arch = "riscv64"))]
 const DEFAULT_LTP: &str = "fork01:30,getpid01:30,getpid02:30,stat01:30,stat02:30,stat03:30";
