@@ -598,9 +598,9 @@ impl FdEntry {
     }
 
     pub fn write_file_at(&self, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
-        if crate::sysv_shm::is_sysctl(&self.path) {
+        if crate::procfs::is_writable_sysctl(&self.path) {
             if offset.unwrap_or(0) != 0 { return Err(AxError::InvalidInput); }
-            if !data.is_empty() { crate::sysv_shm::write_sysctl(&self.path, data)?; }
+            if !data.is_empty() { crate::procfs::write_sysctl(&self.path, data)?; }
             return Ok((data.len(), data.len() as u64));
         }
         if let Some(file) = &self.fat_file { return file.write_at(offset,data); }
@@ -994,6 +994,7 @@ pub struct ProcessControlBlock {
     /// Used by [`encode_wait_status`] to report `WIFSIGNALED` to the parent.
     pub exit_signal: usize,
     pub aspace: Arc<Mutex<AddrSpace>>,
+    pub sem_undo: Option<Arc<crate::sysv_sem::UndoOwner>>,
     pub shm_attachments: Arc<Mutex<crate::sysv_shm::AttachmentSet>>,
     pub user_stack_base: VirtAddr,
     pub user_stack_size: usize,
@@ -2290,7 +2291,7 @@ fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signa
 /// (nothing can be waiting on those).
 /// Consume the exiting task's PCB reference while its kernel stack is active.
 pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signal: usize) {
-    let (pid, tgid, group, fd_table, attachments, aspace) = {
+    let (pid, tgid, group, fd_table, attachments, aspace, undo) = {
         let mut guard = pcb.lock();
         crate::task::release_current_thread_trap_page(&guard);
         let limit = guard.fd_table.lock().limit;
@@ -2300,12 +2301,13 @@ pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exi
         );
         let attachments = core::mem::take(&mut guard.shm_attachments);
         let aspace = core::mem::replace(&mut guard.aspace, Arc::clone(&EXIT_SPACE));
-        (guard.pid, guard.tgid, guard.thread_group.clone(), fd_table, attachments, aspace)
+        (guard.pid, guard.tgid, guard.thread_group.clone(), fd_table, attachments, aspace, guard.sem_undo.take())
     };
     // Release this task's ownership before reporting exit. CLONE_FILES peers
     // retain the table until the last owning task releases its reference.
     drop(fd_table);
     drop(aspace);
+    if let Some(undo) = undo { undo.exiting(tgid); }
     attachments.lock().record_owner(tgid as i32);
     drop(attachments);
 
@@ -2685,6 +2687,7 @@ pub fn create_init_process(
         exit_code: 0,
         exit_signal: 0,
         aspace: Arc::new(Mutex::new(aspace)),
+        sem_undo: None,
         shm_attachments: Arc::default(),
         user_stack_base: VirtAddr::from_usize(
             layout::user_stack_top().as_usize() - layout::USER_STACK_SIZE

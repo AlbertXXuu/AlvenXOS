@@ -212,6 +212,10 @@ pub const SYS_MSGGET: usize = 186;
 pub const SYS_MSGCTL: usize = 187;
 pub const SYS_MSGRCV: usize = 188;
 pub const SYS_MSGSND: usize = 189;
+pub const SYS_SEMGET: usize = 190;
+pub const SYS_SEMCTL: usize = 191;
+pub const SYS_SEMTIMEDOP: usize = 192;
+pub const SYS_SEMOP: usize = 193;
 pub const SYS_SHMGET: usize = 194;
 pub const SYS_SHMCTL: usize = 195;
 pub const SYS_SHMAT:  usize = 196;
@@ -389,6 +393,9 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_MSGCTL     => crate::sysv_msg::msgctl(args[0] as i32, args[1] as u32, args[2]),
         SYS_MSGRCV     => crate::sysv_msg::msgrcv(args[0] as i32, args[1], args[2], args[3] as i64, args[4] as u32),
         SYS_MSGSND     => crate::sysv_msg::msgsnd(args[0] as i32, args[1], args[2], args[3] as u32),
+        SYS_SEMGET => crate::sysv_sem::semget(args[0] as i32,args[1] as i32,args[2]),
+        SYS_SEMCTL => crate::sysv_sem::semctl(args[0] as i32,args[1] as i32,args[2],args[3]),
+        SYS_SEMOP | SYS_SEMTIMEDOP => crate::sysv_sem::semop(args[0] as i32,args[1],args[2],if sys_num == SYS_SEMTIMEDOP { args[3] } else { 0 }),
         SYS_SHMGET     => crate::sysv_shm::shmget(args[0] as i32, args[1], args[2]),
         SYS_SHMCTL     => crate::sysv_shm::shmctl(args[0] as i32, args[1], args[2]),
         SYS_SHMAT      => crate::sysv_shm::shmat(args[0] as i32, args[1], args[2]),
@@ -704,7 +711,10 @@ fn sys_fork_with_stack(
     // wait4 takes the process table before inspecting child PCBs.
     let child_pid = process::process_manager().lock().alloc_pid();
     let parent_pcb = current_pcb();
-    let parent = parent_pcb.lock();
+    let mut parent = parent_pcb.lock();
+    let child_undo = if flags & CLONE_SYSVSEM as usize != 0 {
+        Some(parent.sem_undo.get_or_insert_with(Arc::default).clone())
+    } else { None };
 
     // 阶段 8: a forked child stays in the parent's process group and session.
     let (parent_pgid, parent_sid) = {
@@ -779,6 +789,7 @@ fn sys_fork_with_stack(
         exit_code: 0,
         exit_signal: 0,
         aspace: child_space,
+        sem_undo: child_undo,
         shm_attachments: Arc::new(axstd::sync::Mutex::new(child_attachments)),
         user_stack_base: parent.user_stack_base,
         user_stack_size: parent.user_stack_size,
@@ -936,7 +947,10 @@ fn sys_clone(
     // Reserve the PID before locking the PCB, as in fork.
     let child_pid = process::process_manager().lock().alloc_pid();
     let parent_pcb = current_pcb();
-    let parent = parent_pcb.lock();
+    let mut parent = parent_pcb.lock();
+    let child_undo = if flags & CLONE_SYSVSEM as usize != 0 {
+        Some(parent.sem_undo.get_or_insert_with(Arc::default).clone())
+    } else { None };
 
     // 阶段 5：线程加入调用者的线程组；`CLONE_VM` 但没带 `CLONE_THREAD` 的进程
     // 虽然共享地址空间，仍然自己当 leader。
@@ -1020,6 +1034,7 @@ fn sys_clone(
         exit_code: 0,
         exit_signal: 0,
         aspace: shared_aspace,
+        sem_undo: child_undo,
         shm_attachments: parent.shm_attachments.clone(),
         user_stack_base: parent.user_stack_base,
         user_stack_size: parent.user_stack_size,
@@ -3465,6 +3480,7 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
     let count = if matches!(entry.kind, FdKind::EventFd(_)) { 8 } else { count };
     let buf = read_user_vec(&pcb_guard, buf_ptr, count)?;
 
+
     match entry.kind {
         FdKind::Stdout | FdKind::StdErr => {
             if pcb_guard.capture_output {
@@ -3805,7 +3821,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     // "同一任务重复加锁" 断言。fd 表的锁在每个分支里单独取、单独释放。
     if let Some(proc_entry) = crate::procfs::lookup(&pcb_guard, &path) {
         if flags & (O_WRONLY | O_RDWR) != 0
-            && !(crate::sysv_shm::is_sysctl(&path) && pcb_guard.model.cred.is_root()) {
+            && !(crate::procfs::is_writable_sysctl(&path) && pcb_guard.model.cred.is_root()) {
             return Err(AxError::PermissionDenied);
         }
         if proc_entry.is_dir {
@@ -4367,7 +4383,7 @@ fn stat_for_path(
             ino: file_system.ino(path),
             mode: if entry.is_dir {
                 S_IFDIR | 0o555
-            } else if crate::sysv_shm::is_sysctl(path) {
+            } else if crate::procfs::is_writable_sysctl(path) {
                 S_IFREG | 0o644
             } else {
                 S_IFREG | 0o444
@@ -5656,7 +5672,7 @@ fn sys_clock_getres(clockid: usize, tp_ptr: usize) -> AxResult<isize> {
     Ok(0)
 }
 
-fn read_timespec(ptr: usize) -> AxResult<core::time::Duration> {
+pub(crate) fn read_timespec(ptr: usize) -> AxResult<core::time::Duration> {
     let pcb = current_pcb();
     let guard = pcb.lock();
     let raw = read_user_vec(&guard, ptr, 16)?;

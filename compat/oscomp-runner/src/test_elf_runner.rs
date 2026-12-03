@@ -212,6 +212,7 @@ fn run_elf_test_inner(
         exit_code: 0,
         exit_signal: 0,
         aspace: Arc::new(Mutex::new(aspace)),
+        sem_undo: None,
         shm_attachments: Arc::default(),
         user_stack_base: VirtAddr::from_usize(
             layout::user_stack_top().as_usize() - layout::USER_STACK_SIZE

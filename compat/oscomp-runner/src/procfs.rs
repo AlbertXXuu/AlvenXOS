@@ -180,6 +180,7 @@ fn task_rest<'a>(path: &'a str) -> Option<&'a str> {
 /// `None` means "not a file this module serves"; the caller then falls back to
 /// [`crate::memfs`].
 pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option<ProcEntry> {
+    if matches!(path,"/proc/sysvipc/sem" | "/proc/sys/kernel/sem") { return Some(ProcEntry { is_dir:false, size:0 }); }
     if path == "/proc" {
         return Some(ProcEntry { is_dir: true, size: 512 });
     }
@@ -338,7 +339,7 @@ pub fn entries(
         return None;
     }
     if path == "/proc/sysvipc" {
-        return Some(alloc::vec![(String::from("msg"), false), (String::from("shm"), false)]);
+        return Some(alloc::vec![(String::from("msg"), false), (String::from("sem"), false), (String::from("shm"), false)]);
     }
     if path == "/proc/sys" {
         return Some(alloc::vec![(String::from("kernel"), true), (String::from("fs"), true)]);
@@ -348,6 +349,7 @@ pub fn entries(
     }
     if path == "/proc/sys/kernel" {
         return Some(alloc::vec![
+            (String::from("sem"), false),
             #[cfg(target_arch = "riscv64")]
             (String::from("core_pattern"), false),
             (String::from("msgmax"), false),
@@ -413,6 +415,8 @@ pub fn read_content(path: &str) -> axerrno::AxResult<Option<Vec<u8>>> {
 /// Contents of a synthetic `/proc` file.
 fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_addresses: bool) -> Option<Vec<u8>> {
     if let Some(bytes) = crate::sysv_shm::proc_content(path) { return Some(bytes); }
+    if path == "/proc/sysvipc/sem" { return Some(crate::sysv_sem::proc_table().into_bytes()); }
+    if path == "/proc/sys/kernel/sem" { return Some(crate::sysv_sem::limits_text().into_bytes()); }
     // System-wide file, not tied to a process (see `lookup()`).
     if path == "/proc/meminfo" {
         return Some(meminfo());
@@ -685,3 +689,13 @@ fn meminfo() -> Vec<u8> {
     .into_bytes()
 }
 
+
+
+pub fn is_writable_sysctl(path: &str) -> bool {
+    crate::sysv_shm::is_sysctl(path) || path == "/proc/sys/kernel/sem"
+}
+
+pub fn write_sysctl(path: &str, data: &[u8]) -> axerrno::AxResult<()> {
+    if path == "/proc/sys/kernel/sem" { crate::sysv_sem::set_limits(data) }
+    else { crate::sysv_shm::write_sysctl(path, data) }
+}
