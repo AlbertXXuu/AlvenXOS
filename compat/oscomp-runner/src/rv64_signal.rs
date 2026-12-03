@@ -80,7 +80,9 @@ pub fn install(
     }
     uaccess::copy_to_user(&mut aspace, sp, &frame)?;
     drop(aspace);
-    if switch_stack {
+    if stack.flags & SigStackInfo::AUTODISARM != 0 {
+        *pcb.sig_stack.lock() = SigStackInfo::default();
+    } else if switch_stack {
         pcb.sig_stack.lock().flags |= 1;
     }
     cx.x[2] = sp;
@@ -122,7 +124,7 @@ pub fn restore(pcb: &ProcessControlBlock, cx: &mut TrapContext) -> AxResult<()> 
         .lock()
         .set_bits(word(&frame, MASK) as u64 & !unmaskable);
     let flags = u32::from_le_bytes(frame[STACK + 8..STACK + 12].try_into().unwrap());
-    if matches!(flags, 0 | 1 | 2) {
+    if matches!(flags & !SigStackInfo::AUTODISARM, 0 | 1 | 2) {
         *pcb.sig_stack.lock() = SigStackInfo {
             base: word(&frame, STACK),
             size: word(&frame, STACK + 16),

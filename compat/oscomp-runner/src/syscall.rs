@@ -6479,56 +6479,37 @@ fn sys_sigpending(set_ptr: usize) -> AxResult<isize> {
 ///       int ss_flags;      // offset 8, 4 bytes + 4 padding
 ///       size_t ss_size;    // offset 16, 8 bytes
 ///   };
-fn sys_sigaltstack(ss_ptr: usize, old_ss_ptr: usize) -> AxResult<isize> {
+fn sys_sigaltstack(new_ptr: usize, old_ptr: usize) -> AxResult<isize> {
+    use process::SigStackInfo;
     let pcb = current_pcb();
-    let pcb_guard = pcb.lock();
-
-    // glibc stack_t layout on RISC-V (total 24 bytes):
-    //   offset 0:  ss_sp    (8 bytes, void*)
-    //   offset 8:  ss_flags (8 bytes, int, but padded to 8 bytes on 64-bit)
-    //   offset 16: ss_size  (8 bytes, size_t)
-
-    // Save old sigaltstack if requested
-    if old_ss_ptr != 0 {
-        let sig_stack = pcb_guard.sig_stack.lock();
-        let mut buf = [0u8; 24];
-        buf[0..8].copy_from_slice(&(sig_stack.base as u64).to_le_bytes());
-        buf[8..16].copy_from_slice(&(sig_stack.flags as i64).to_le_bytes());
-        buf[16..24].copy_from_slice(&(sig_stack.size as u64).to_le_bytes());
-        crate::uaccess::copy_to_user(&mut pcb_guard.aspace.lock(), old_ss_ptr, &buf)?;
+    let guard = pcb.lock();
+    let old = *guard.sig_stack.lock();
+    let sp = crate::task::current_trap_cx_cached().x[2];
+    let on_stack = old.size != 0 && sp > old.base && sp - old.base <= old.size;
+    if new_ptr != 0 {
+        let raw = read_user_vec(&guard, new_ptr, 24)?;
+        if on_stack { return Err(linux_err(LinuxError::EPERM)); }
+        let flags = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let mode = flags & !SigStackInfo::AUTODISARM;
+        if !matches!(mode, 0 | 1 | 2) { return Err(AxError::InvalidInput); }
+        let new = if mode == 2 { SigStackInfo::default() } else {
+            let base = usize::from_le_bytes(raw[..8].try_into().unwrap());
+            let size = usize::from_le_bytes(raw[16..24].try_into().unwrap());
+            if size < 2048 { return Err(AxError::NoMemory); }
+            SigStackInfo { base, size, flags: flags & SigStackInfo::AUTODISARM }
+        };
+        *guard.sig_stack.lock() = new;
     }
-
-    // Set new sigaltstack if requested
-    if ss_ptr != 0 {
-        let mut buf = [0u8; 24];
-        buf.copy_from_slice(&crate::uaccess::copy_from_user(&pcb_guard.aspace.lock(), ss_ptr, 24)?);
-        let base = u64::from_le_bytes(buf[0..8].try_into().unwrap()) as usize;
-        let flags = u64::from_le_bytes(buf[8..16].try_into().unwrap()) as i32 as u32;
-        let size = u64::from_le_bytes(buf[16..24].try_into().unwrap()) as usize;
-
-        // SS_DISABLE = 2
-        if flags & 2 != 0 {
-            // Disable the signal stack
-            let mut sig_stack = pcb_guard.sig_stack.lock();
-            sig_stack.base = 0;
-            sig_stack.size = 0;
-            sig_stack.flags = 2; // SS_DISABLE
-        } else {
-            // Check if currently on sigaltstack (SS_ONSTACK = 1)
-            // If so, we can't change it (EPERM)
-            let sig_stack = pcb_guard.sig_stack.lock();
-            if sig_stack.flags & 1 != 0 {
-                return Err(AxError::PermissionDenied);
-            }
-            drop(sig_stack);
-
-            let mut sig_stack = pcb_guard.sig_stack.lock();
-            sig_stack.base = base;
-            sig_stack.size = size;
-            sig_stack.flags = 0;
-        }
+    if old_ptr != 0 {
+        let flags = if old.size == 0 { 2 } else {
+            (old.flags & SigStackInfo::AUTODISARM) | u32::from(on_stack)
+        };
+        let mut raw = [0u8; 24];
+        raw[..8].copy_from_slice(&old.base.to_le_bytes());
+        raw[8..12].copy_from_slice(&flags.to_le_bytes());
+        raw[16..24].copy_from_slice(&old.size.to_le_bytes());
+        write_user_bytes(&guard, old_ptr, &raw)?;
     }
-
     Ok(0)
 }
 

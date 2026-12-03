@@ -588,6 +588,10 @@ pub struct SigStackInfo {
     pub flags: u32,
 }
 
+impl SigStackInfo {
+    pub const AUTODISARM: u32 = 1 << 31;
+}
+
 impl Default for SigStackInfo {
     fn default() -> Self {
         Self {
