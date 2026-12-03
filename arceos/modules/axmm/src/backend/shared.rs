@@ -1,6 +1,6 @@
 //! Physical pages shared across address spaces.
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use axerrno::{AxError, AxResult};
 use axhal::mem::phys_to_virt;
 use axhal::paging::{MappingFlags, PageSize, PageTable};
@@ -9,6 +9,37 @@ use memory_addr::{PAGE_SIZE_4K, PhysAddr, VirtAddr};
 
 use super::alloc::{alloc_frame, dealloc_frame};
 
+/// A tmpfs mount charges data pages, including pages instantiated by mmap.
+pub struct PageQuota {
+    state: SpinNoIrq<(usize, usize)>, // maximum pages and allocated pages
+}
+
+impl PageQuota {
+    pub fn new(limit: usize) -> Self { Self { state: SpinNoIrq::new((limit, 0)) } }
+
+    pub fn capacity(&self) -> (usize, usize) {
+        let (limit, used) = *self.state.lock();
+        if limit == usize::MAX { (0, 0) } else { (limit, limit - used) }
+    }
+
+    pub fn resize<E: From<AxError>>(&self, limit: usize, update_mount: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        let mut state = self.state.lock();
+        if limit < state.1 { return Err(AxError::InvalidInput.into()); }
+        update_mount()?;
+        state.0 = limit;
+        Ok(())
+    }
+
+    fn reserve(&self) -> AxResult {
+        let mut state = self.state.lock();
+        if state.1 == state.0 { return Err(AxError::StorageFull); }
+        state.1 += 1;
+        Ok(())
+    }
+
+    fn release(&self) { self.state.lock().1 -= 1; }
+}
+
 /// Owns frames independently of the address spaces that map them.
 pub struct SharedPages {
     data: SpinNoIrq<PageData>,
@@ -16,6 +47,7 @@ pub struct SharedPages {
 
 struct Page {
     frame: PhysAddr,
+    quota: Option<Arc<PageQuota>>,
     // Truncating a file must not free a frame still installed in a page table.
     mappings: usize,
 }
@@ -23,10 +55,12 @@ struct Page {
 impl Drop for Page {
     fn drop(&mut self) {
         dealloc_frame(self.frame);
+        if let Some(quota) = &self.quota { quota.release(); }
     }
 }
 
 struct PageData {
+    quota: Option<Arc<PageQuota>>,
     frames: BTreeMap<usize, Page>,
     // The original file image is dense. Extensions only change the logical
     // size; file writes and mapping faults materialize individual 4 KiB pages.
@@ -43,12 +77,16 @@ impl PageData {
     }
 
     fn allocate_page(&self, offset: usize) -> AxResult<Page> {
-        let frame = alloc_frame(false).ok_or(AxError::NoMemory)?;
+        if let Some(quota) = &self.quota { quota.reserve()?; }
+        let Some(frame) = alloc_frame(false) else {
+            if let Some(quota) = &self.quota { quota.release(); }
+            return Err(AxError::NoMemory);
+        };
         let target = unsafe {
             core::slice::from_raw_parts_mut(phys_to_virt(frame).as_mut_ptr(), PAGE_SIZE_4K)
         };
         self.copy_initial(offset, target);
-        Ok(Page { frame, mappings: 0 })
+        Ok(Page { frame, mappings: 0, quota: self.quota.clone() })
     }
 
     fn resident(&self, start: usize, end: usize, mut visit: impl FnMut(usize, PhysAddr, usize)) {
@@ -81,22 +119,28 @@ impl PageData {
         self.file_size = Some(size);
     }
 
-    fn prepare_write(&mut self, start: usize, end: usize) -> AxResult {
+    fn prepare_write(&mut self, start: usize, end: usize) -> AxResult<usize> {
         let first = start.max(self.initial.len());
         if first >= end {
-            return Ok(());
+            return Ok(end);
         }
-        // Acquire every missing page before changing any visible byte. A
-        // failed allocation leaves the existing file and its mappings intact.
+        // Publish only the prefix for which backing storage was available.
         let mut new_pages = Vec::new();
         for offset in (first / PAGE_SIZE_4K * PAGE_SIZE_4K..end).step_by(PAGE_SIZE_4K) {
             if !self.frames.contains_key(&offset) {
                 new_pages.try_reserve(1).map_err(|_| AxError::NoMemory)?;
-                new_pages.push((offset, self.allocate_page(offset)?));
+                match self.allocate_page(offset) {
+                    Ok(page) => new_pages.push((offset, page)),
+                    Err(_) if offset > start => {
+                        self.frames.extend(new_pages);
+                        return Ok(offset);
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
         self.frames.extend(new_pages);
-        Ok(())
+        Ok(end)
     }
 }
 
@@ -105,6 +149,7 @@ impl SharedPages {
     pub fn new() -> Self {
         Self {
             data: SpinNoIrq::new(PageData {
+                quota: None,
                 frames: BTreeMap::new(),
                 initial: Vec::new(),
                 file_size: None,
@@ -116,11 +161,18 @@ impl SharedPages {
     pub fn from_bytes(initial: Vec<u8>) -> Self {
         Self {
             data: SpinNoIrq::new(PageData {
+                quota: None,
                 frames: BTreeMap::new(),
                 file_size: Some(initial.len()),
                 initial,
             }),
         }
+    }
+
+    pub fn with_quota(quota: Arc<PageQuota>) -> Self {
+        Self { data: SpinNoIrq::new(PageData {
+            quota: Some(quota), frames: BTreeMap::new(), initial: Vec::new(), file_size: Some(0),
+        }) }
     }
 
     /// Counts allocated file blocks in 512-byte units for stat(2).
@@ -171,16 +223,16 @@ impl SharedPages {
     }
 
     /// Writes file bytes and keeps installed user pages immediately coherent.
-    pub fn write_file(&self, start: usize, bytes: &[u8]) -> AxResult<usize> {
+    pub fn write_file(&self, start: usize, bytes: &[u8]) -> AxResult<(usize, usize)> {
         let mut data = self.data.lock();
         let size = data.file_size.expect("regular file backing");
         if bytes.is_empty() {
-            return Ok(size);
+            return Ok((0, size));
         }
         let end = start
             .checked_add(bytes.len())
             .ok_or(AxError::InvalidInput)?;
-        data.prepare_write(start, end)?;
+        let end = data.prepare_write(start, end)?;
         if end > size {
             data.resize(end);
         }
@@ -195,7 +247,7 @@ impl SharedPages {
                 n,
             );
         });
-        Ok(end.max(size))
+        Ok((end - start, end.max(size)))
     }
 
     /// Changes the logical file length and discards storage beyond the new end.

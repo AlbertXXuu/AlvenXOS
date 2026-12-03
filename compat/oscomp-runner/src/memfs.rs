@@ -405,19 +405,19 @@ impl FileHandle {
             .ok_or(AxError::InvalidInput)?;
         // Keep tiny overlay files in-line. A large or sparse write promotes the
         // inode to the same page store that backs its shared mappings.
-        let size = match &mut file.data {
+        let (written, size) = match &mut file.data {
             FileData::Ram(data) if end <= PAGE_SIZE_4K => {
                 if end > data.len() {
                     data.try_reserve(end - data.len()).map_err(|_| AxError::NoMemory)?;
                     data.resize(end, 0);
                 }
                 data[start..end].copy_from_slice(bytes);
-                data.len()
+                (bytes.len(), data.len())
             }
             _ => file.shared_pages(true)?.write_file(start, bytes)?,
         };
         file.modified(size);
-        Ok((bytes.len(), end as u64))
+        Ok((written, offset + written as u64))
     }
 
     pub fn truncate_checked(&self, len: usize, check_growth: impl FnOnce(u64) -> AxResult) -> AxResult {
@@ -453,6 +453,7 @@ impl FileHandle {
 static NEXT_RAM_INO: AtomicU64 = AtomicU64::new(1 << 63);
 
 struct MemFs {
+    quota: Option<Arc<axmm::PageQuota>>,
     // A modified original inode can have other on-disk names that the guest
     // has never opened. Keep it reachable until its final link is removed.
     disk_hardlinks: BTreeMap<u64, FileHandle>,
@@ -484,18 +485,29 @@ impl MemFs {
         if let Some(file) = self.files.get(path) { return file.flags(); }
         self.dir_flags.get(path).map(|value| value.lock().flags).unwrap_or_default()
     }
-    fn install_regular(&mut self, path: &str, data: Vec<u8>, mode: u32, uid: u32, gid: u32) {
+    fn new_file_data(&self, data: Vec<u8>) -> AxResult<FileData> {
+        let Some(quota) = &self.quota else { return Ok(FileData::Ram(data)); };
+        let pages = SharedPages::with_quota(quota.clone());
+        if !data.is_empty() && pages.write_file(0, &data)?.0 != data.len() {
+            return Err(AxError::StorageFull);
+        }
+        Ok(FileData::Mapped(Arc::new(pages)))
+    }
+
+    fn install_regular(&mut self, path: &str, data: Vec<u8>, mode: u32, uid: u32, gid: u32) -> AxResult {
         let size = data.len() as u64;
         let meta = Meta { times: FileTimes::created(), size, blocks: size.div_ceil(512), is_dir: false,
             mode: 0o100000 | (mode & 0o7777), ino: NEXT_RAM_INO.fetch_add(1, Ordering::Relaxed),
             uid, gid, nlink: 1 };
-        let file = FileHandle::new(meta, FileData::Ram(data));
+        let file = FileHandle::new(meta, self.new_file_data(data)?);
         file.0.lock().flags = self.flags(parent_of(path)).inherited();
         self.files.insert(path.into(), file);
+        Ok(())
     }
 
     fn new(dirs: BTreeSet<String>) -> Self {
         Self {
+            quota: None,
             disk_hardlinks: BTreeMap::new(),
             path_times: BTreeMap::new(),
             files: BTreeMap::new(),
@@ -563,15 +575,15 @@ pub fn filesystem(path: &str) -> FileSystem {
     )
 }
 
-pub fn mount_memory(target: &str, kind: &'static str, readonly: bool) -> AxResult {
-    insert_mount(target, kind, readonly, None)
+pub fn mount_memory(target: &str, kind: &'static str, readonly: bool, limit: Option<usize>) -> AxResult {
+    insert_mount(target, kind, readonly, None, limit)
 }
 
 pub fn mount_vfat(target: &str, volume: crate::vfat::Volume) -> AxResult {
-    insert_mount(target, "vfat", !volume.writable(), Some(volume))
+    insert_mount(target, "vfat", !volume.writable(), Some(volume), None)
 }
 
-fn insert_mount(target: &str, kind: &'static str, readonly: bool, vfat: Option<crate::vfat::Volume>) -> AxResult {
+fn insert_mount(target: &str, kind: &'static str, readonly: bool, vfat: Option<crate::vfat::Volume>, limit: Option<usize>) -> AxResult {
     if target == "/" || ["/proc", "/dev", "/sys"].iter().any(|path| under(target, path)) {
         return Err(AxError::from(LinuxError::EBUSY));
     }
@@ -585,7 +597,11 @@ fn insert_mount(target: &str, kind: &'static str, readonly: bool, vfat: Option<c
     }
     let dirs = BTreeSet::from([target.to_string()]);
     let mut fs = MemFs::new(dirs);
-    if kind == "tmpfs" { fs.modes.insert(target.into(), 0o1777); }
+    if kind == "tmpfs" {
+        fs.modes.insert(target.into(), 0o1777);
+        let pages = limit.unwrap_or_else(|| axalloc::global_allocator().managed_memory().0 / (2 * PAGE_SIZE_4K));
+        fs.quota = Some(Arc::new(axmm::PageQuota::new(pages)));
+    }
     static NEXT_ANON_MINOR: AtomicU32 = AtomicU32::new(3);
     mounts.insert(
         target.to_string(),
@@ -602,18 +618,24 @@ fn insert_mount(target: &str, kind: &'static str, readonly: bool, vfat: Option<c
     Ok(())
 }
 
-pub fn remount_memory(target: &str, readonly: bool) -> AxResult {
+pub fn remount_memory(target: &str, readonly: bool, limit: Option<usize>) -> AxResult {
     let mounts = MOUNTS.lock();
     let mount = mounts.get(target).ok_or(AxError::InvalidInput)?;
     if mount.vfat.is_some() { return Err(LinuxError::EOPNOTSUPP.into()); }
-    if readonly {
-        if matches!(mount.writers.compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire), Err(n) if n > 0) {
-            return Err(LinuxError::EBUSY.into());
+    let change_mode = || -> AxResult {
+        if readonly {
+            if matches!(mount.writers.compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire), Err(n) if n > 0) {
+                return Err(LinuxError::EBUSY.into());
+            }
+        } else {
+            let _ = mount.writers.compare_exchange(-1, 0, Ordering::AcqRel, Ordering::Acquire);
         }
-    } else {
-        let _ = mount.writers.compare_exchange(-1, 0, Ordering::AcqRel, Ordering::Acquire);
-    }
-    Ok(())
+        Ok(())
+    };
+    if let Some(limit) = limit {
+        let quota = mount.fs.lock().quota.clone().ok_or(AxError::InvalidInput)?;
+        quota.resize(limit, change_mode)
+    } else { change_mode() }
 }
 
 pub fn unmount(target: &str) -> AxResult {
@@ -715,7 +737,7 @@ pub fn install_musl_loaders() {
             root.symlinks.insert(path.into(), DISK_LIBC.into());
         } else if path == HARD {
             let loader = include_bytes!(concat!(env!("OUT_DIR"), "/ld-musl-riscv64.so.1"));
-            root.install_regular(path, loader.to_vec(), 0o755, 0, 0);
+            root.install_regular(path, loader.to_vec(), 0o755, 0, 0).expect("initial ramfs is unbounded");
         }
     }
 }
@@ -756,7 +778,7 @@ pub fn install_glibc_unwinder() {
     let mut root = root_fs().lock();
     root.dirs.insert(DIR.into());
     let unwind = include_bytes!(concat!(env!("OUT_DIR"), "/libgcc_s.so.1"));
-    root.install_regular(PATH, unwind.to_vec(), 0o755, 0, 0);
+    root.install_regular(PATH, unwind.to_vec(), 0o755, 0, 0).expect("initial ramfs is unbounded");
 }
 
 /// Install glibc's standard UTF-8 locale on a minimal guest root image.
@@ -793,7 +815,7 @@ pub fn install_glibc_locale() {
         "LC_MESSAGES/SYS_LC_MESSAGES", "LC_PAPER", "LC_NAME", "LC_ADDRESS",
         "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION",
     ) {
-        root.install_regular(path, data.to_vec(), 0o644, 0, 0);
+        root.install_regular(path, data.to_vec(), 0o644, 0, 0).expect("initial ramfs is unbounded");
     }
 }
 
@@ -811,7 +833,7 @@ fn root_fs() -> &'static Mutex<MemFs> {
         }
         let mut fs = MemFs::new(dirs);
         let config = alloc::format!("/boot/config-{}", crate::config::KERNEL_RELEASE);
-        fs.install_regular(&config, crate::config::abi_config().into_bytes(), 0o444, 0, 0);
+        fs.install_regular(&config, crate::config::abi_config().into_bytes(), 0o444, 0, 0).expect("initial ramfs is unbounded");
         // POSIX shared-memory objects live in a writable, shared directory.
         if matches!(axstd::fs::metadata("/dev/shm"), Err(axstd::io::Error::NotFound)) {
             fs.dirs.insert("/dev/shm".into());
@@ -1076,14 +1098,15 @@ impl FileSystem {
         }
         // RAM mounts share the kernel allocator.
         let (total, free) = axalloc::global_allocator().managed_memory();
-        let (total, free) = (total as u64, free as u64);
+        let quota = self.0.as_ref().and_then(|mount| mount.fs.lock().quota.clone());
+        let (blocks, available) = quota.map_or((total / PAGE_SIZE_4K, free / PAGE_SIZE_4K), |q| q.capacity());
         Ok(FsStats {
             magic: if self.0.as_ref().is_some_and(|m| m.kind == "tmpfs") { 0x01021994 } else { 0x858458f6 },
             readonly: self.0.as_ref().is_some_and(|m| m.writers.load(Ordering::Acquire) < 0),
             block_size: 4096,
-            blocks: total / 4096,
-            free: free / 4096,
-            available: free / 4096,
+            blocks: blocks as u64,
+            free: available as u64,
+            available: available as u64,
             ..FsStats::default()
         })
     }
@@ -1477,20 +1500,21 @@ impl FileSystem {
             parent.flags.check_write(false)?;
             if parent.meta.mode & 0o2000 != 0 { parent.meta.gid } else { cred.fsgid }
         };
-        if let Some(file) = fs.files.get(path).cloned() {
+        let previous = fs.files.get(path).cloned();
+        if let Some(file) = &previous {
             let inode = file.0.lock();
             let meta = &inode.meta;
             if meta.mode & 0o170000 != 0o100000 || meta.nlink != 1 || meta.uid != cred.fsuid
                 || !meta.allows(cred, 2) { return Err(AxError::PermissionDenied); }
             inode.flags.check_write(false)?;
             drop(inode);
-            fs.drop_link(&file);
         } else if base.is_some() && !fs.removed.contains(path) {
             return Err(AxError::PermissionDenied);
         }
         // Install a fresh owner-only inode. Open descriptors or shared mappings
         // of an earlier core cannot observe this process's private memory.
-        fs.install_regular(path, data, 0o600, cred.fsuid, gid);
+        fs.install_regular(path, data, 0o600, cred.fsuid, gid)?;
+        if let Some(file) = previous { fs.drop_link(&file); }
         fs.removed.remove(path);
         Ok(())
     }
@@ -1545,7 +1569,7 @@ impl FileSystem {
                 fs.dir_flags.insert(path.into(), Arc::new(Mutex::new(DirectoryFlags { flags, meta })));
             }
         } else {
-            fs.install_regular(path, Vec::new(), mode, cred.fsuid, gid);
+            fs.install_regular(path, Vec::new(), mode, cred.fsuid, gid)?;
         }
         fs.removed.remove(path);
         Ok(())
@@ -1582,7 +1606,7 @@ impl FileSystem {
         }
         let mut meta = self.path_meta(&overlay, path, false, 0);
         meta.ino = NEXT_RAM_INO.fetch_add(1, Ordering::Relaxed);
-        let file = FileHandle::new(meta, FileData::Ram(Vec::new()));
+        let file = FileHandle::new(meta, overlay.new_file_data(Vec::new())?);
         overlay.files.insert(path.to_string(), file);
         overlay.removed.remove(path);
         Ok(())

@@ -15,7 +15,7 @@ mod shared;
 mod zero;
 
 pub(crate) use alloc::{alloc_frame, dealloc_frame};
-pub use shared::SharedPages;
+pub use shared::{PageQuota, SharedPages};
 pub(crate) use zero::{materialize_zero_page, zero_frame};
 
 /// Supplies the initial contents of a private demand-paged mapping.

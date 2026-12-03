@@ -5079,6 +5079,26 @@ fn sys_renameat(
 }
 
 /// Mount a RAM filesystem or FAT volume over an existing directory.
+/// Parse tmpfs size in bytes, binary units or a percentage of physical RAM.
+fn tmpfs_size(options: &str) -> AxResult<Option<usize>> {
+    if options.is_empty() { return Ok(None); }
+    let value = options.strip_prefix("size=").ok_or(AxError::InvalidInput)?;
+    let digits = value.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+    let count = digits.parse::<usize>().map_err(|_| AxError::InvalidInput)?;
+    let suffix = &value[digits.len()..];
+    let bytes = if suffix == "%" {
+        axalloc::global_allocator().managed_memory().0.checked_mul(count).map(|n| n / 100)
+    } else {
+        let unit = match suffix.as_bytes() {
+            b"" => 1, b"K" | b"k" => 1 << 10, b"M" | b"m" => 1 << 20,
+            b"G" | b"g" => 1 << 30, b"T" | b"t" => 1usize << 40,
+            _ => return Err(AxError::InvalidInput),
+        };
+        count.checked_mul(unit)
+    }.ok_or(AxError::InvalidInput)?;
+    Ok(Some(if bytes == 0 { usize::MAX } else { bytes.div_ceil(PAGE_SIZE_4K) }))
+}
+
 fn sys_mount(
     source_ptr: usize,
     target_ptr: usize,
@@ -5092,28 +5112,27 @@ fn sys_mount(
         return Err(AxError::InvalidInput);
     }
     let pcb = current_pcb();
-    let (target, source, fstype) = {
+    let (target, source, fstype, options) = {
         let guard = pcb.lock();
         if !guard.model.cred.is_root() { return Err(linux_err(LinuxError::EPERM)); }
         let target = read_user_string(&guard, target_ptr, 4096)?;
-        if data_ptr != 0 && !read_user_string(&guard, data_ptr, 4096)?.is_empty() {
-            return Err(AxError::InvalidInput);
-        }
+        let options = if data_ptr != 0 { read_user_string(&guard, data_ptr, 4096)? } else { String::new() };
         if flags & MS_REMOUNT != 0 {
-            (target, String::new(), String::new())
+            (target, String::new(), String::new(), options)
         } else {
             let src = if source_ptr == 0 { String::new() } else { read_user_string(&guard, source_ptr, 4096)? };
-            (target, src, read_user_string(&guard, fstype_ptr, 32)?)
+            (target, src, read_user_string(&guard, fstype_ptr, 32)?, options)
         }
     };
     let target = resolve_at(AT_FDCWD as usize, &target)?.name;
     if flags & MS_REMOUNT != 0 {
-        memfs::remount_memory(&target, flags & MS_RDONLY != 0)?;
+        memfs::remount_memory(&target, flags & MS_RDONLY != 0, tmpfs_size(&options)?)?;
         return Ok(0);
     }
+    if fstype != "tmpfs" && !options.is_empty() { return Err(AxError::InvalidInput); }
     match fstype.as_str() {
-        "tmpfs" => memfs::mount_memory(&target, "tmpfs", flags & MS_RDONLY != 0)?,
-        "ramfs" => memfs::mount_memory(&target, "ramfs", flags & MS_RDONLY != 0)?,
+        "tmpfs" => memfs::mount_memory(&target, "tmpfs", flags & MS_RDONLY != 0, tmpfs_size(&options)?)?,
+        "ramfs" => memfs::mount_memory(&target, "ramfs", flags & MS_RDONLY != 0, None)?,
         "vfat" => {
             let source = resolve_at(AT_FDCWD as usize, &source)?;
             let disk = crate::drivers::blockdev::lookup(&source)
