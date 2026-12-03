@@ -37,7 +37,7 @@ use axstd::sync::Mutex;
 /// `fsuid`/`fsgid` 单独存是因为文件访问检查用的是它们而不是 `euid`/`egid`
 /// （`setfsuid(2)` 的存在意义），本项目在 `open`/`faccessat` 的权限检查里
 /// 也按这个规则走。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cred {
     pub uid: u32,
     pub euid: u32,
@@ -47,19 +47,24 @@ pub struct Cred {
     pub sgid: u32,
     pub fsuid: u32,
     pub fsgid: u32,
+    pub groups: Arc<alloc::vec::Vec<u32>>,
 }
 
 impl Cred {
+    pub fn in_group(&self, gid: u32) -> bool {
+        self.fsgid == gid || self.groups.binary_search(&gid).is_ok()
+    }
+
     pub fn allows_mode(&self, mode: u32, owner: u32, group: u32, mask: u32) -> bool {
         if self.fsuid == 0 {
             return mask & 1 == 0 || mode & 0o170000 != 0o100000 || mode & 0o111 != 0;
         }
-        let shift = if self.fsuid == owner { 6 } else if self.fsgid == group { 3 } else { 0 };
+        let shift = if self.fsuid == owner { 6 } else if self.in_group(group) { 3 } else { 0 };
         (mode >> shift) & mask == mask
     }
 
     /// 全 0：内核线程、init 和"没有 `setuid` 过的普通进程"都是这个。
-    pub const fn root() -> Self {
+    pub fn root() -> Self {
         Self {
             uid: 0,
             euid: 0,
@@ -69,6 +74,7 @@ impl Cred {
             sgid: 0,
             fsuid: 0,
             fsgid: 0,
+            groups: Arc::new(alloc::vec![0]),
         }
     }
 
@@ -704,7 +710,7 @@ impl ProcModel {
     /// * 停机/ptrace 状态清空（子进程不是被追踪者，除非显式 `PTRACE_TRACEME`）。
     pub fn fork_copy(&self) -> Self {
         Self {
-            cred: self.cred,
+            cred: self.cred.clone(),
             stop_reported: false,
             rlimits: self.rlimits,
             session: self.session.clone(),
@@ -728,7 +734,7 @@ impl ProcModel {
     /// 这正是"追踪器能看到 exec 后的 SIGTRAP"的基础）。
     pub fn exec_keep(&self) -> Self {
         Self {
-            cred: self.cred,
+            cred: self.cred.clone(),
             stop_reported: false,
             rlimits: self.rlimits,
             session: self.session.clone(),

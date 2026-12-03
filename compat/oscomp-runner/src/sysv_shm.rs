@@ -81,7 +81,9 @@ impl Segment {
     fn check_access(&self, cred: Cred, access: u32) -> AxResult {
         let shift = if cred.euid == self.uid || cred.euid == self.cuid {
             6
-        } else if cred.egid == self.gid || cred.egid == self.cgid {
+        } else if cred.egid == self.gid || cred.egid == self.cgid
+            || cred.groups.binary_search(&self.gid).is_ok()
+            || cred.groups.binary_search(&self.cgid).is_ok() {
             3
         } else {
             0
@@ -270,7 +272,7 @@ pub fn shmget(key: i32, bytes: usize, flags: usize) -> AxResult<isize> {
     let (cred, pid) = {
         let pcb = current_pcb();
         let guard = pcb.lock();
-        (guard.model.cred, guard.tgid as i32)
+        (guard.model.cred.clone(), guard.tgid as i32)
     };
     let mut table = SEGMENTS.lock();
     if key != IPC_PRIVATE {
@@ -321,7 +323,7 @@ pub fn shmat(id: i32, addr: usize, flags: usize) -> AxResult<isize> {
     let writable = flags & SHM_RDONLY == 0;
     let executable = flags & SHM_EXEC != 0;
     segment.check_access(
-        guard.model.cred,
+        guard.model.cred.clone(),
         4 | if writable { 2 } else { 0 } | u32::from(executable),
     )?;
 
@@ -437,7 +439,7 @@ pub fn shmdt(addr: usize) -> AxResult<isize> {
 pub fn shmctl(id: i32, command: usize, buffer: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let cred = guard.model.cred;
+    let cred = guard.model.cred.clone();
     match command & !IPC_64 {
         IPC_STAT => {
             let data = {

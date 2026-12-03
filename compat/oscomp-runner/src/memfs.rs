@@ -117,7 +117,7 @@ impl SpecialNode {
             return Err(LinuxError::EPERM.into());
         }
         let mut permissions = mode & 0o7777;
-        if cred.fsuid != 0 && cred.fsgid != attrs.gid {
+        if cred.fsuid != 0 && !cred.in_group(attrs.gid) {
             permissions &= !0o2000;
         }
         attrs.mode = (attrs.mode & !0o7777) | permissions;
@@ -129,7 +129,7 @@ impl SpecialNode {
         let uid = if uid == u32::MAX { attrs.uid } else { uid };
         let gid = if gid == u32::MAX { attrs.gid } else { gid };
         if cred.fsuid != 0 && (cred.fsuid != attrs.uid || uid != attrs.uid
-            || (gid != attrs.gid && gid != cred.fsgid)) {
+            || (gid != attrs.gid && !cred.in_group(gid))) {
             return Err(LinuxError::EPERM.into());
         }
         if (uid, gid) != (attrs.uid, attrs.gid) { attrs.mode &= !0o6000; }
@@ -1165,7 +1165,7 @@ impl FileSystem {
         Ok(())
     }
 
-    pub fn check_special_parent(&self, path: &str, cred: crate::cred::Cred, remove: bool) -> AxResult {
+    pub fn check_special_parent(&self, path: &str, cred: &crate::cred::Cred, remove: bool) -> AxResult {
         let parent = self.metadata(parent_of(path)).ok_or(AxError::NotFound)?;
         if !parent.is_dir { return Err(AxError::NotADirectory); }
         if !parent.allows(&cred, 3) { return Err(AxError::PermissionDenied); }
@@ -1234,7 +1234,7 @@ impl FileSystem {
         } else {
             cred.fsgid
         };
-        if !directory && cred.fsuid != 0 && cred.fsgid != gid && mode & 0o010 != 0 {
+        if !directory && cred.fsuid != 0 && !cred.in_group(gid) && mode & 0o010 != 0 {
             mode &= !0o2000;
         }
         let _attributes = self.attribute_lock().lock();

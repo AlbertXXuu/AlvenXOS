@@ -299,14 +299,14 @@ pub fn read_content(path: &str) -> axerrno::AxResult<Option<Vec<u8>>> {
     let (pid, reader) = {
         let guard = caller.lock();
         match other_entry(&guard, path) {
-            Some((pid, "stat")) => (pid, guard.model.cred),
+            Some((pid, "stat")) => (pid, guard.model.cred.clone()),
             _ => return Ok(content(&guard, path, true)),
         }
     };
     let target = crate::process::process_manager().lock().get(pid)
         .ok_or(axerrno::AxError::NotFound)?;
     let target = target.lock();
-    let owner = target.model.cred;
+    let owner = target.model.cred.clone();
     let may_read_addresses = reader.fsuid == 0 || (target.model.dumpable
         && [owner.uid, owner.euid, owner.suid].iter().all(|&id| id == reader.fsuid)
         && [owner.gid, owner.egid, owner.sgid].iter().all(|&id| id == reader.fsgid));
@@ -441,7 +441,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                 .max(4096)
                 / 1024;
             // 维度一：身份不再是一排 0，而是 `cred` 的真实内容。
-            let c = guard.model.cred;
+            let c = guard.model.cred.clone();
             let tracer = guard.model.ptrace.tracer.unwrap_or(0);
             let pending = guard.pending_signals.lock().bits();
             let blocked = guard.signal_mask.lock().bits();

@@ -3401,7 +3401,7 @@ fn resolve_at_as(dirfd: usize, path: &str, follow_final: bool, as_cred: Option<c
         if !matches!(entry.kind, FdKind::Dir) { return Err(AxError::NotADirectory); }
         memfs::ResolvedPath { name: entry.path.clone(), file_system: entry.file_system.clone() }
     };
-    let cred = as_cred.unwrap_or(guard.model.cred);
+    let cred = as_cred.unwrap_or_else(|| guard.model.cred.clone());
     drop(guard);
     memfs::resolve_from(&base.name, &base.file_system, path, follow_final, |fs, name| {
         if name.starts_with("/proc/") {
@@ -3602,7 +3602,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
             return Err(AxError::NotFound);
         }
         let mode = mode & !pcb_guard.umask.load(Ordering::Relaxed);
-        file_system.create_user_node(&path, memfs::CreateKind::Regular, flags & O_EXCL != 0, mode as u32, pcb_guard.model.cred)?;
+        file_system.create_user_node(&path, memfs::CreateKind::Regular, flags & O_EXCL != 0, mode as u32, pcb_guard.model.cred.clone())?;
     } else if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
         return Err(AxError::AlreadyExists);
     }
@@ -3630,7 +3630,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         return Err(AxError::NotADirectory);
     }
     if let Some(node) = file_system.special_node(&path) {
-        let cred = pcb_guard.model.cred;
+        let cred = pcb_guard.model.cred.clone();
         drop(fd_table);
         drop(pcb_guard);
         let kind = open_special_node(&node, flags, cred)?;
@@ -3891,7 +3891,7 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
             if entry.file.is_none() && entry.directory_flags.is_none() { return Err(linux_err(LinuxError::ENOTTY)); }
             entry.file_system.require_overlay_mutation()?;
             let flags = u32::from_ne_bytes(read_user_vec(&guard, arg, 4)?.try_into().unwrap());
-            let cred = guard.model.cred;
+            let cred = guard.model.cred.clone();
             drop(guard);
             let _attributes = entry.file_system.attribute_lock().lock();
             if let Some(file) = &entry.file { file.set_flags(flags, cred)?; }
@@ -4346,7 +4346,7 @@ fn sys_utimensat(dirfd: usize, path_ptr: usize, times_ptr: usize, flags: usize) 
         if times == [None, None] { return Ok(0); }
     }
 
-    let cred = pcb.lock().model.cred;
+    let cred = pcb.lock().model.cred.clone();
     if flags & !(NOFOLLOW | EMPTY_PATH) != 0 { return Err(AxError::InvalidInput); }
     let update = memfs::TimeUpdate { times, now, both_now };
     let path = if path_ptr == 0 {
@@ -4389,7 +4389,7 @@ fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> Ax
     let pcb = current_pcb();
     let (path, mut cred) = {
         let guard = pcb.lock();
-        (read_user_string(&guard, path_ptr, 4096)?, guard.model.cred)
+        (read_user_string(&guard, path_ptr, 4096)?, guard.model.cred.clone())
     };
     if flags & EACCESS == 0 {
         cred.fsuid = cred.uid;
@@ -4405,7 +4405,7 @@ fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> Ax
             (stat_for_fd(&guard, dirfd, &entry)?, entry.file_system)
         }
     } else {
-        let resolved = resolve_at_as(dirfd, &path, flags & NOFOLLOW == 0, Some(cred))?;
+        let resolved = resolve_at_as(dirfd, &path, flags & NOFOLLOW == 0, Some(cred.clone()))?;
         (stat_for_path(&pcb.lock(), &resolved, &resolved.file_system)?, resolved.file_system)
     };
     if !cred.allows_mode(info.mode, info.uid, info.gid, mode as u32) {
@@ -4580,7 +4580,7 @@ fn sys_mknodat(dirfd: usize, path_ptr: usize, mode: u32, device: u32) -> AxResul
     let pcb = current_pcb();
     let (name, cred, mask) = {
         let guard = pcb.lock();
-        (read_user_string(&guard, path_ptr, 4096)?, guard.model.cred, guard.umask.load(Ordering::Relaxed) as u32)
+        (read_user_string(&guard, path_ptr, 4096)?, guard.model.cred.clone(), guard.umask.load(Ordering::Relaxed) as u32)
     };
     if name.is_empty() { return Err(AxError::NotFound); }
     let path = resolve_at_nofollow(dirfd, &name)?;
@@ -4616,7 +4616,7 @@ fn sys_mkdirat(dirfd: usize, path_ptr: usize, mode: usize) -> AxResult<isize> {
     path.file_system.require_writable()?;
     let guard = pcb.lock();
     let mode = mode & !guard.umask.load(Ordering::Relaxed);
-    path.file_system.create_user_node(&path, memfs::CreateKind::Directory, true, mode as u32, guard.model.cred)?;
+    path.file_system.create_user_node(&path, memfs::CreateKind::Directory, true, mode as u32, guard.model.cred.clone())?;
     Ok(0)
 }
 
@@ -4631,7 +4631,7 @@ fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<isize> 
     if flags & !AT_REMOVEDIR != 0 {
         return Err(AxError::InvalidInput);
     }
-    let cred = pcb.lock().model.cred;
+    let cred = pcb.lock().model.cred.clone();
     let _attributes = path.file_system.attribute_lock().lock();
     let is_link = path.file_system.read_link(&path).is_some();
     let is_dir = !is_link && path.file_system.is_dir(&path);
@@ -4673,11 +4673,11 @@ fn sys_linkat(
     let old = resolve_at_nofollow(olddirfd, &old)?;
     let new = resolve_at_nofollow(newdirfd, &new)?;
     if let Some(node) = old.file_system.special_node(&old) {
-        let cred = pcb.lock().model.cred;
+        let cred = pcb.lock().model.cred.clone();
         if cred.fsuid != 0 && cred.fsuid != node.metadata().uid {
             return Err(linux_err(LinuxError::EPERM));
         }
-        new.file_system.check_special_parent(&new, cred, false)?;
+        new.file_system.check_special_parent(&new, &cred, false)?;
     }
     if !old.file_system.exists(&old) {
         return Err(AxError::NotFound);
@@ -4728,9 +4728,9 @@ fn sys_renameat(
     }
     old.file_system.require_overlay_mutation()?;
     if old.file_system.special_node(&old).is_some() || new.file_system.special_node(&new).is_some() {
-        let cred = pcb.lock().model.cred;
-        old.file_system.check_special_parent(&old, cred, true)?;
-        new.file_system.check_special_parent(&new, cred, true)?;
+        let cred = pcb.lock().model.cred.clone();
+        old.file_system.check_special_parent(&old, &cred, true)?;
+        new.file_system.check_special_parent(&new, &cred, true)?;
     }
     if old.name == new.name {
         return Ok(0);
@@ -4829,7 +4829,7 @@ fn sys_symlinkat(target_ptr: usize, newdirfd: usize, linkpath_ptr: usize) -> AxR
     };
     let linkpath = resolve_at_nofollow(newdirfd, &linkpath)?;
     linkpath.file_system.require_overlay_mutation()?;
-    let cred = pcb.lock().model.cred;
+    let cred = pcb.lock().model.cred.clone();
     let _attributes = linkpath.file_system.attribute_lock().lock();
     linkpath.file_system.check_child_change(&linkpath, true)?;
     if linkpath.file_system.create_symlink_owned(&target, &linkpath, cred.fsuid, cred.fsgid) {
@@ -4886,7 +4886,7 @@ fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, _flags: usize) -> Ax
     };
     let path = resolve_at(dirfd, &path)?;
     if let Some(node) = path.file_system.special_node(&path) {
-        node.chmod(current_pcb().lock().model.cred, mode as u32)?;
+        node.chmod(current_pcb().lock().model.cred.clone(), mode as u32)?;
         return Ok(0);
     }
     if !path.file_system.exists(&path) {
@@ -4903,7 +4903,7 @@ fn sys_fchmod(fd: usize, mode: usize) -> AxResult<isize> {
     let entry = fd_entry_of(fd)?;
     if let Some(node) = entry.special {
         if matches!(entry.kind, FdKind::SpecialPath) { return Err(AxError::BadFileDescriptor); }
-        node.chmod(current_pcb().lock().model.cred, mode as u32)?;
+        node.chmod(current_pcb().lock().model.cred.clone(), mode as u32)?;
         return Ok(0);
     }
     if !matches!(entry.kind, FdKind::File | FdKind::Dir) {
@@ -4925,7 +4925,7 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, owner: usize, group: usize, _flag
     };
     let path = resolve_at(dirfd, &path)?;
     if let Some(node) = path.file_system.special_node(&path) {
-        node.chown(current_pcb().lock().model.cred, owner as u32, group as u32)?;
+        node.chown(current_pcb().lock().model.cred.clone(), owner as u32, group as u32)?;
         return Ok(0);
     }
     let meta = path.file_system.metadata(&path).ok_or(AxError::NotFound)?;
@@ -4942,7 +4942,7 @@ fn sys_fchown(fd: usize, owner: usize, group: usize) -> AxResult<isize> {
     let entry = fd_entry_of(fd)?;
     if let Some(node) = entry.special {
         if matches!(entry.kind, FdKind::SpecialPath) { return Err(AxError::BadFileDescriptor); }
-        node.chown(current_pcb().lock().model.cred, owner as u32, group as u32)?;
+        node.chown(current_pcb().lock().model.cred.clone(), owner as u32, group as u32)?;
         return Ok(0);
     }
     let meta = entry.file_metadata().ok_or(AxError::NotFound)?;
@@ -6452,7 +6452,7 @@ where
 {
     let pcb = current_pcb();
     let mut guard = pcb.lock();
-    let mut cred = guard.model.cred;
+    let mut cred = guard.model.cred.clone();
     if f(&mut cred).is_err() {
         return Err(linux_err(LinuxError::EPERM));
     }
@@ -6463,7 +6463,7 @@ where
 fn sys_getresuid(ruid: usize, euid: usize, suid: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let c = guard.model.cred;
+    let c = guard.model.cred.clone();
     if ruid != 0 {
         write_user_u32(&guard, ruid, c.uid)?;
     }
@@ -6498,7 +6498,7 @@ fn sys_setreuid(r: usize, e: usize) -> AxResult<isize> {
 fn sys_getresgid(rgid: usize, egid: usize, sgid: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let c = guard.model.cred;
+    let c = guard.model.cred.clone();
     if rgid != 0 {
         write_user_u32(&guard, rgid, c.gid)?;
     }
@@ -6556,19 +6556,56 @@ fn sys_setfsgid(gid: usize) -> AxResult<isize> {
     Ok(old as isize)
 }
 
-/// 补充组：不支持（返回 0 组），但语义是明确的"没有补充组"。
-fn sys_getgroups(_size: usize, _list: usize) -> AxResult<isize> {
-    Ok(0)
-}
-
-fn sys_setgroups(_size: usize, _list: usize) -> AxResult<isize> {
+fn sys_getgroups(size: usize, list: usize) -> AxResult<isize> {
+    let size = size as i32;
+    if size < 0 {
+        return Err(AxError::InvalidInput);
+    }
     let pcb = current_pcb();
     let guard = pcb.lock();
-    if guard.model.cred.is_root() {
-        Ok(0)
-    } else {
-        Err(linux_err(LinuxError::EPERM))
+    let groups = &guard.model.cred.groups;
+    if size != 0 {
+        if (size as usize) < groups.len() {
+            return Err(AxError::InvalidInput);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(groups.len() * 4).map_err(|_| AxError::NoMemory)?;
+        for gid in groups.iter() {
+            bytes.extend_from_slice(&gid.to_ne_bytes());
+        }
+        if !bytes.is_empty() {
+            write_user_bytes(&guard, list, &bytes)?;
+        }
     }
+    Ok(groups.len() as isize)
+}
+
+fn sys_setgroups(size: usize, list: usize) -> AxResult<isize> {
+    const NGROUPS_MAX: usize = 65_536;
+    let pcb = current_pcb();
+    let mut guard = pcb.lock();
+    if !guard.model.cred.is_root() {
+        return Err(linux_err(LinuxError::EPERM));
+    }
+    let count = size as u32 as usize;
+    if count > NGROUPS_MAX {
+        return Err(AxError::InvalidInput);
+    }
+    let mut groups = Vec::new();
+    if count != 0 {
+        let bytes = read_user_vec(&guard, list, count * 4)?;
+        groups.try_reserve_exact(count).map_err(|_| AxError::NoMemory)?;
+        for raw in bytes.chunks_exact(4) {
+            let gid = u32::from_ne_bytes(raw.try_into().unwrap());
+            if gid == u32::MAX {
+                return Err(AxError::InvalidInput);
+            }
+            groups.push(gid);
+        }
+        groups.sort_unstable();
+    }
+    guard.model.cred.groups = Arc::new(groups);
+    Ok(0)
 }
 
 // ============================================================
@@ -7119,7 +7156,7 @@ fn check_signal_permission(target: Pid, signum: usize) -> AxResult<()> {
 fn sys_getuid_family(which: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let c = guard.model.cred;
+    let c = guard.model.cred.clone();
     Ok(match which {
         SYS_GETUID => c.uid as isize,
         SYS_GETEUID => c.euid as isize,
