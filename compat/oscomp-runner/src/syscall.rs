@@ -2636,6 +2636,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         Err(AxError::BadFileDescriptor) => return crate::net::sys_recv(fd, buf_ptr, count, 0),
         Err(error) => return Err(error),
     };
+    if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
     if count == 0 && !matches!(entry.kind, FdKind::Stdin | FdKind::Epoll(_)) {
         return Ok(0);
     }
@@ -3223,6 +3224,7 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         Err(AxError::BadFileDescriptor) => return crate::net::sys_send(fd, buf_ptr, count, 0),
         Err(error) => return Err(error),
     };
+    if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
     let buf = read_user_vec(&pcb_guard, buf_ptr, count)?;
@@ -3383,24 +3385,33 @@ fn resolve_at_with(dirfd: usize, path: &str, follow_final: bool) -> AxResult<mem
     if path.is_empty() {
         return Err(AxError::NotFound);
     }
-    if path.starts_with('/') {
-        return Ok(memfs::resolve_from("/", &memfs::FileSystem::default(), path, follow_final));
-    }
     let pcb = current_pcb();
-    let (base, file_system) = {
-        let guard = pcb.lock();
-        if dirfd as isize == AT_FDCWD {
-            let cwd = guard.cwd.lock().clone();
-            (cwd.name, cwd.file_system)
-        } else {
-            match guard.fd_table.lock().get(dirfd) {
-                Some(e) if matches!(e.kind, FdKind::Dir) => (e.path.clone(), e.file_system.clone()),
-                Some(_) => return Err(AxError::NotADirectory),
-                None => return Err(AxError::BadFileDescriptor),
-            }
-        }
+    let guard = pcb.lock();
+    let base = if path.starts_with('/') {
+        memfs::ResolvedPath::at_root("/")
+    } else if dirfd as isize == AT_FDCWD {
+        guard.cwd.lock().clone()
+    } else {
+        let fds = guard.fd_table.lock();
+        let entry = fds.get(dirfd).ok_or(AxError::BadFileDescriptor)?;
+        if !matches!(entry.kind, FdKind::Dir) { return Err(AxError::NotADirectory); }
+        memfs::ResolvedPath { name: entry.path.clone(), file_system: entry.file_system.clone() }
     };
-    Ok(memfs::resolve_from(&base, &file_system, path, follow_final))
+    let cred = guard.model.cred;
+    drop(guard);
+    memfs::resolve_from(&base.name, &base.file_system, path, follow_final, |fs, name| {
+        if name.starts_with("/proc/") {
+            let guard = pcb.lock();
+            if let Some(entry) = crate::procfs::lookup(&guard, name) {
+                return if entry.is_dir { Ok(()) } else { Err(AxError::NotADirectory) };
+            }
+            if crate::procfs::entries(&guard, name).is_some() { return Ok(()); }
+        }
+        let dir = fs.metadata(name).ok_or(AxError::NotFound)?;
+        if !dir.is_dir { return Err(AxError::NotADirectory); }
+        if !dir.allows(&cred, 1) { return Err(AxError::PermissionDenied); }
+        Ok(())
+    })
 }
 
 /// sys_openat: Open a file relative to a directory fd.
@@ -3410,8 +3421,18 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         let guard = pcb.lock();
         read_user_string(&guard, path_ptr, 4096)?
     };
-    let memfs::ResolvedPath { name: path, file_system } = resolve_at(dirfd, &path)?;
+    const O_NOFOLLOW: u32 = 0o400000;
     let flags = flags as u32;
+    let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
+    let follow = flags & O_NOFOLLOW == 0 && !exclusive;
+    let memfs::ResolvedPath { name: path, file_system } = resolve_at_with(dirfd, &path, follow)?;
+    if !follow && file_system.read_link(&path).is_some() {
+        if exclusive { return Err(AxError::AlreadyExists); }
+        if flags & process::O_PATH == 0 { return Err(linux_err(LinuxError::ELOOP)); }
+        if flags & O_DIRECTORY != 0 { return Err(AxError::NotADirectory); }
+        let fd = pcb.lock().fd_table.lock().alloc_fs_entry(flags, path, FdKind::File, file_system);
+        return fd.map(|n| n as isize).ok_or(AxError::TooManyOpenFiles);
+    }
 
     let kind = match path.as_str() {
         // `/dev/stdin|stdout|stderr` 不是设备节点，而是"本进程的 0/1/2"：
@@ -3916,7 +3937,7 @@ fn stat_for_path(
             rdev: 0,
         });
     }
-    let m = file_system.metadata(path).ok_or(AxError::NotFound)?;
+    let m = file_system.symlink_metadata(path).or_else(|| file_system.metadata(path)).ok_or(AxError::NotFound)?;
     Ok(StatInfo {
         ino: m.ino,
         mode: m.mode,
@@ -4099,7 +4120,7 @@ fn sys_newfstatat(
             None => return Err(AxError::BadFileDescriptor),
         }
     } else {
-        let path = resolve_at(dirfd, &path)?;
+        let path = resolve_at_with(dirfd, &path, flags & 0x100 == 0)?;
         let guard = pcb.lock();
         stat_for_path(&guard, &path, &path.file_system)?
     };
@@ -4116,13 +4137,13 @@ fn sys_statx(
     mask: usize,
     buf_ptr: usize,
 ) -> AxResult<isize> {
-    let _ = (flags, mask);
+    let _ = mask;
     let pcb = current_pcb();
     let path = {
         let guard = pcb.lock();
         read_user_string(&guard, path_ptr, 4096)?
     };
-    let path = resolve_at(dirfd, &path)?;
+    let path = resolve_at_with(dirfd, &path, flags & 0x100 == 0)?;
     let info = {
         let guard = pcb.lock();
         stat_for_path(&guard, &path, &path.file_system)?

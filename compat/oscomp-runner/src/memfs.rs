@@ -6,7 +6,7 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use axerrno::{AxError, AxResult, LinuxError};
@@ -324,7 +324,9 @@ pub struct ResolvedPath {
 
 impl ResolvedPath {
     pub fn at_root(name: &str) -> Self {
-        resolve_from("/", &FileSystem::default(), name, true)
+        let name = normalize("/", name);
+        let file_system = filesystem(&name);
+        Self { name, file_system }
     }
 }
 
@@ -344,53 +346,74 @@ fn visible_filesystem(path: &str, covered: Option<&str>) -> FileSystem {
     }
 }
 
-fn follow_links(mut name: String, mut covered: Option<&str>) -> ResolvedPath {
-    for _ in 0..16 {
-        let file_system = visible_filesystem(&name, covered);
-        let (link, hard) = {
-            let overlay = file_system.overlay().lock();
-            (overlay.symlinks.get(&name).cloned(), overlay.links.get(&name).cloned())
-        };
-        if let Some(target) = link {
-            if target.starts_with('/') {
-                covered = None;
-                name = normalize("", &target);
-            } else {
-                name = normalize(parent_of(&name), &target);
-            }
-        } else if let Some(target) = hard {
-            name = target;
-        } else {
-            return ResolvedPath { name, file_system };
-        }
-    }
-    let file_system = visible_filesystem(&name, covered);
-    ResolvedPath { name, file_system }
-}
-
+/// Walk each component in order. In particular, a symlink can change the
+/// parent of a following "..", and a trailing slash requires a directory.
 pub fn resolve_from(
     directory: &str,
     base_fs: &FileSystem,
     path: &str,
     follow_final: bool,
-) -> ResolvedPath {
+    mut search_directory: impl FnMut(&FileSystem, &str) -> AxResult,
+) -> AxResult<ResolvedPath> {
     let absolute = path.starts_with('/');
-    let name = normalize(if absolute { "" } else { directory }, path);
-    // An open directory (or cwd) in the root filesystem remains usable if a
-    // new filesystem is mounted over its name.
-    let cover = if !absolute && base_fs.0.is_none() {
-        filesystem(directory).0
-    } else {
-        None
+    let cover = if !absolute && base_fs.0.is_none() { filesystem(directory).0 } else { None };
+    let mut covered = cover.as_deref().map(|mount| mount.path.as_str());
+    let mut name = if absolute { String::from("/") } else { directory.to_string() };
+    let mut parts = VecDeque::new();
+    let prepend = |parts: &mut VecDeque<String>, path: &str| {
+        if path.ends_with('/') {
+            parts.push_front(String::from("."));
+        }
+        for part in path.rsplit('/').filter(|part| !part.is_empty()) {
+            parts.push_front(part.to_string());
+        }
     };
-    let covered = cover.as_deref().map(|mount| mount.path.as_str());
-    if follow_final || name == "/" {
-        return follow_links(name, covered);
+    prepend(&mut parts, path);
+    let mut links_followed = 0;
+    while let Some(component) = parts.pop_front() {
+        search_directory(&visible_filesystem(&name, covered), &name)?;
+        if component.len() > 255 {
+            return Err(LinuxError::ENAMETOOLONG.into());
+        }
+        match component.as_str() {
+            "." => continue,
+            ".." => {
+                name.truncate(parent_of(&name).len());
+                continue;
+            }
+            _ => {}
+        }
+        if name != "/" { name.push('/'); }
+        name.push_str(&component);
+        if name.len() >= 4096 { return Err(LinuxError::ENAMETOOLONG.into()); }
+        if parts.is_empty() && !follow_final { break; }
+        let fs = visible_filesystem(&name, covered);
+        let source = {
+            let overlay = fs.overlay().lock();
+            if let Some(link) = overlay.symlinks.get(&name) { Some((link.clone(), false)) }
+            else { overlay.links.get(&name).map(|target| (target.clone(), true)) }
+        };
+        if let Some((target, hard)) = source {
+            if hard {
+                // A hard link refers directly to the underlying file.
+                // Its original directory need not be searchable by this caller.
+                name = target;
+                continue;
+            }
+            links_followed += 1;
+            if links_followed > 40 { return Err(LinuxError::ELOOP.into()); }
+            if target.is_empty() { return Err(AxError::NotFound); }
+            if target.starts_with('/') {
+                name.truncate(1);
+                covered = None;
+            } else {
+                name.truncate(parent_of(&name).len());
+            }
+            prepend(&mut parts, &target);
+        }
     }
-    let parent = follow_links(parent_of(&name).to_string(), covered);
-    let name = normalize(&parent, base_name(&name));
     let file_system = visible_filesystem(&name, covered);
-    ResolvedPath { name, file_system }
+    Ok(ResolvedPath { name, file_system })
 }
 
 fn move_dir_entries<T>(entries: &mut BTreeMap<String, T>, old: &str, new: &str) {
@@ -441,7 +464,7 @@ fn read_ext4(path: &str) -> Option<Vec<u8>> {
 }
 
 pub fn read_all(path: &str) -> Option<Vec<u8>> {
-    let resolved = ResolvedPath::at_root(path);
+    let resolved = resolve_from("/", &FileSystem::default(), path, true, |_, _| Ok(())).ok()?;
     resolved.file_system.read_all(&resolved)
 }
 
@@ -550,6 +573,14 @@ impl FileSystem {
             }
         }
         None
+    }
+
+    pub fn symlink_metadata(&self, path: &str) -> Option<Meta> {
+        let fs = self.overlay().lock();
+        let target = fs.symlinks.get(path)?;
+        let (uid, gid) = fs.owners.get(path).copied().unwrap_or_default();
+        Some(Meta { size: target.len() as u64, is_dir: false, mode: 0o120777,
+            ino: hash_path(path), blocks: 0, uid, gid })
     }
 
     pub fn metadata(&self, path: &str) -> Option<Meta> {
