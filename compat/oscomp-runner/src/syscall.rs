@@ -4296,8 +4296,9 @@ fn directory_entries(
     let mut entries: Vec<(String, u8)> = Vec::with_capacity(names.len() + 2);
     entries.push((String::from("."), 4));
     entries.push((String::from(".."), 4));
+    let fd_links = crate::procfs::is_fd_dir(guard, &entry.path);
     for (name, is_dir) in names {
-        entries.push((name, if is_dir { 4 } else { 8 }));
+        entries.push((name, if fd_links { 10 } else if is_dir { 4 } else { 8 }));
     }
     if entry.path == "/dev" {
         for node in crate::drivers::blockdev::nodes() {
@@ -4693,7 +4694,10 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, bufsiz: usize) 
     };
     let path = resolve_at_nofollow(dirfd, &path)?;
 
-    let target = if crate::procfs::is_self_exe(&pcb.lock(), &path) {
+    let proc_fd_target = crate::procfs::fd_link(&pcb.lock(), &path);
+    let target = if let Some(target) = proc_fd_target {
+        target
+    } else if crate::procfs::is_self_exe(&pcb.lock(), &path) {
         // `/proc/self/exe` (and `/proc/thread-self/exe`, `/proc/<tgid>/exe`):
         // the magic link that points at the running program. 阶段 8 keeps the
         // procfs knowledge in `crate::procfs`, so this is a predicate rather

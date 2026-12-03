@@ -102,6 +102,19 @@ pub fn is_self_exe(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> b
     matches!(split(guard, path), Some(("exe", _)))
 }
 
+/// All three process aliases enumerate the caller's actual shared file table.
+pub fn is_fd_dir(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> bool {
+    matches!(split(guard, path), Some(("fd", _)))
+}
+
+pub fn fd_link(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option<String> {
+    let (name, _) = split(guard, path)?;
+    let component = name.strip_prefix("fd/")?;
+    let fd = component.parse::<usize>().ok()?;
+    if component != fd.to_string() { return None; }
+    guard.fd_table.lock().proc_link(fd)
+}
+
 /// 维度五：解析 `/proc/<pid>/task[/<tid>]` 的后缀。
 ///
 /// 返回 `Some("")` 表示路径就是 `.../task` 本身，`Some(tid)` 表示某一层
@@ -170,7 +183,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         return Some(ProcEntry { is_dir: false, size: 0 });
     }
     let (name, _) = split(guard, path)?;
-    if name.is_empty() {
+    if name.is_empty() || name == "fd" {
         // "/proc/self", "/proc/thread-self", "/proc/<tgid>".
         return Some(ProcEntry { is_dir: true, size: 512 });
     }
@@ -255,10 +268,14 @@ pub fn entries(
         return Some(alloc::vec![(String::from("stat"), false)]);
     }
     let (name, _) = split(guard, path)?;
+    if name == "fd" {
+        return Some(guard.fd_table.lock().open_fds().map(|fd| (fd.to_string(), false)).collect());
+    }
     if !name.is_empty() {
         return None;
     }
     Some(alloc::vec![
+        (String::from("fd"), true),
         (String::from("cmdline"), false),
         (String::from("comm"), false),
         // `exe` is a magic symlink; `readlink()` resolves it to the program path.

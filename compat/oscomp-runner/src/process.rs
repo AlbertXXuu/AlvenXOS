@@ -291,6 +291,7 @@ pub struct FdTable {
 /// An FD keeps its own close-on-exec bit. Duplicates and inherited FDs share
 /// the underlying socket, including its nonblocking mode.
 pub struct SocketFd {
+    ino: u64,
     pub socket: Arc<crate::net::Socket>,
     /// Flags stored in the descriptor rather than in the shared socket.
     pub flags: u32,
@@ -728,6 +729,31 @@ impl FdTable {
         (min_fd..self.limit.min(self.table.len())).find(|&i| self.table[i].is_none() && !self.sockets.contains_key(&i))
     }
 
+    /// Include descriptors above a subsequently lowered RLIMIT_NOFILE.
+    pub fn open_fds(&self) -> impl Iterator<Item = usize> + '_ {
+        self.table.iter().enumerate().filter_map(|(fd, entry)| {
+            (entry.is_some() || self.sockets.contains_key(&fd)).then_some(fd)
+        })
+    }
+
+    pub fn proc_link(&self, fd: usize) -> Option<String> {
+        if let Some(socket) = self.sockets.get(&fd) {
+            return Some(alloc::format!("socket:[{}]", socket.ino));
+        }
+        let entry = self.get(fd)?;
+        let name = match &entry.kind {
+            FdKind::PipeRead(p) | FdKind::PipeWrite(p) | FdKind::PipeReadWrite(p)
+                if entry.special.is_none() => alloc::format!("pipe:[{}]", p.ino),
+            FdKind::SocketPair { rx, .. } => alloc::format!("socket:[{}]", rx.ino),
+            FdKind::EventFd(_) => String::from("anon_inode:[eventfd]"),
+            FdKind::TimerFd(_) => String::from("anon_inode:[timerfd]"),
+            FdKind::SignalFd(_) => String::from("anon_inode:[signalfd]"),
+            FdKind::Epoll(_) => String::from("anon_inode:[eventpoll]"),
+            _ => entry.path.clone(),
+        };
+        Some(name)
+    }
+
     /// Allocate a file descriptor for a network socket.
     pub fn alloc_net_fd(&mut self) -> Option<usize> {
         self.free_fd_at_least(0)
@@ -735,7 +761,9 @@ impl FdTable {
 
     /// Install the shared socket and retain the descriptor's own flags.
     pub fn set_socket(&mut self, fd: usize, socket: Arc<crate::net::Socket>, flags: u32) {
+        static NEXT_SOCKET_INO: AtomicU64 = AtomicU64::new(1);
         self.sockets.insert(fd, SocketFd {
+            ino: NEXT_SOCKET_INO.fetch_add(1, Ordering::Relaxed),
             socket,
             flags: flags & !O_NONBLOCK,
         });
@@ -850,7 +878,8 @@ impl FdTable {
                 sock.flags & !O_CLOEXEC
             };
             let socket = sock.socket.clone();
-            self.sockets.insert(new_fd, SocketFd { socket, flags });
+            let ino = sock.ino;
+            self.sockets.insert(new_fd, SocketFd { socket, flags, ino });
         }
         Ok(new_fd)
     }
@@ -978,6 +1007,7 @@ impl FdTable {
                     fd,
                     SocketFd {
                         socket: entry.socket.clone(),
+                        ino: entry.ino,
                         flags: entry.flags,
                     },
                 )
