@@ -248,6 +248,34 @@ impl Suite<'_> {
         })
     }
 
+    // lat_proc calls execve("/tmp/hello") directly. Contest images distribute
+    // the hello applet as a shell command without a shebang, and only copy it
+    // after the exec benchmark. Use the shipped multicall ELF as interpreter
+    // for that exact applet; never substitute a different timed program.
+    fn prepare_lmbench_exec(&self) -> bool {
+        let source = self.path("hello");
+        let Some(helper) = read_text(&source) else {
+            return false;
+        };
+        if helper.trim() != r#"/code/lmbench_src/bin/build/lmbench_all hello "$@""# {
+            println!("[test_runner] unexpected lmbench helper format at {source}");
+            return false;
+        }
+        let fs = crate::memfs::FileSystem::default();
+        let path = "/tmp/hello";
+        let interpreter = self.path("lmbench_all");
+        let script = format!("#!{interpreter} hello\n");
+        if fs.exists(path) && fs.truncate(path, 0).is_err() {
+            return false;
+        }
+        if fs.write_at(path, Some(0), script.as_bytes()).is_err() {
+            return false;
+        }
+        fs.set_mode(path, 0o755);
+        println!("[test_runner] supplied {path} from {source} using {interpreter} hello");
+        true
+    }
+
     fn command_script(&self, suite: &str, seconds: u64) -> bool {
         let Some(script) = self.original(&format!("{suite}_testcode.sh")) else {
             return true;
@@ -283,6 +311,13 @@ impl Suite<'_> {
         }
         for (case, line) in cases {
             let clean = match case {
+                Some(case) if suite == "lmbench"
+                    && line.split_whitespace().eq(["./lmbench_all", "lat_proc", "-P", "1", "exec"])
+                    && !self.prepare_lmbench_exec() =>
+                {
+                    record(&case, "fail", None);
+                    true
+                }
                 Some(case) => self.shell_case(suite, &case, line, seconds),
                 None => {
                     let (code, clean) = crate::test_elf_runner::run_tracked_elf(
