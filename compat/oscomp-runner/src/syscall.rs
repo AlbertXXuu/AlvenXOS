@@ -4339,7 +4339,11 @@ fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<isize> 
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at_nofollow(dirfd, &path)?;
-    let is_dir = path.file_system.is_dir(&path);
+    if flags & !AT_REMOVEDIR != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let is_link = path.file_system.read_link(&path).is_some();
+    let is_dir = !is_link && path.file_system.is_dir(&path);
     if flags & AT_REMOVEDIR != 0 {
         if memfs::mount_covers_path(&path) {
             return Err(linux_err(LinuxError::EBUSY));
@@ -4347,12 +4351,14 @@ fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<isize> 
         if !is_dir {
             return Err(AxError::NotADirectory);
         }
+        path.file_system.check_unlink_parent(&path, &pcb.lock().model.cred)?;
         path.file_system.require_overlay_mutation()?;
         if path.file_system.remove_dir(&path) { Ok(0) } else { Err(AxError::DirectoryNotEmpty) }
     } else {
         if is_dir {
             return Err(AxError::IsADirectory);
         }
+        path.file_system.check_unlink_parent(&path, &pcb.lock().model.cred)?;
         path.file_system.require_overlay_mutation()?;
         if path.file_system.remove_file(&path) { Ok(0) } else { Err(AxError::NotFound) }
     }
@@ -4510,7 +4516,8 @@ fn sys_symlinkat(target_ptr: usize, newdirfd: usize, linkpath_ptr: usize) -> AxR
     };
     let linkpath = resolve_at_nofollow(newdirfd, &linkpath)?;
     linkpath.file_system.require_overlay_mutation()?;
-    if linkpath.file_system.create_symlink(&target, &linkpath) {
+    let cred = pcb.lock().model.cred;
+    if linkpath.file_system.create_symlink_owned(&target, &linkpath, cred.fsuid, cred.fsgid) {
         Ok(0)
     } else if linkpath.file_system.exists(&linkpath) {
         Err(AxError::AlreadyExists)

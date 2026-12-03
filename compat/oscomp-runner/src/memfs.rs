@@ -748,6 +748,10 @@ impl FileSystem {
 
     /// Create a symbolic link. Returns false if the link path already exists.
     pub fn create_symlink(&self, target: &str, link: &str) -> bool {
+        self.create_symlink_owned(target, link, 0, 0)
+    }
+
+    pub fn create_symlink_owned(&self, target: &str, link: &str, uid: u32, gid: u32) -> bool {
         if self.exists(link) {
             return false;
         }
@@ -756,7 +760,11 @@ impl FileSystem {
             return false;
         }
         let mut g = self.overlay().lock();
+        if g.symlinks.contains_key(link) || g.files.contains_key(link) || g.dirs.contains(link) || g.links.contains_key(link) {
+            return false;
+        }
         g.symlinks.insert(link.to_string(), target.to_string());
+        g.owners.insert(link.to_string(), (uid, gid));
         g.removed.remove(link);
         true
     }
@@ -781,6 +789,27 @@ impl FileSystem {
         g.links.insert(new.to_string(), old.to_string());
         g.removed.remove(new);
         true
+    }
+
+    pub fn check_unlink_parent(&self, path: &str, cred: &crate::cred::Cred) -> AxResult {
+        let parent = self.metadata(parent_of(path)).ok_or(AxError::NotFound)?;
+        if !parent.is_dir {
+            return Err(AxError::NotADirectory);
+        }
+        if !parent.allows(cred, 3) {
+            return Err(AxError::PermissionDenied);
+        }
+        if parent.mode & 0o1000 != 0 && cred.fsuid != 0 && cred.fsuid != parent.uid {
+            let owner = {
+                let fs = self.overlay().lock();
+                fs.symlinks.contains_key(path).then(|| fs.owners.get(path).map_or(0, |ids| ids.0))
+            };
+            let owner = owner.or_else(|| self.metadata(path).map(|m| m.uid)).ok_or(AxError::NotFound)?;
+            if owner != cred.fsuid {
+                return Err(AxError::from(LinuxError::EPERM));
+            }
+        }
+        Ok(())
     }
 
     pub fn remove_file(&self, path: &str) -> bool {
