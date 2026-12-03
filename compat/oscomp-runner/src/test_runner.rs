@@ -310,6 +310,20 @@ impl Suite<'_> {
             }
         }
         for (case, line) in cases {
+            let seconds = if suite == "lmbench" {
+                // On RV64 the four lat_fs file sizes and eight lat_ctx process
+                // counts each run their own calibration within one command.
+                let default = match line.split_whitespace().nth(1) {
+                    Some("lat_fs" | "lat_ctx") => 360,
+                    _ => seconds,
+                };
+                option_env!("ALVENX_LMBENCH_TIMEOUT")
+                    .and_then(|value| value.parse().ok())
+                    .filter(|&value| value != 0)
+                    .unwrap_or(default)
+            } else {
+                seconds
+            };
             let clean = match case {
                 Some(case) if suite == "lmbench" && matches!(
                     line.strip_prefix("./lmbench_all lat_proc -P 1 "), Some("exec" | "shell")
