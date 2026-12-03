@@ -4300,6 +4300,7 @@ const S_IFSOCK: u32 = 0o140000;
 #[derive(Clone, Copy)]
 struct StatInfo {
     times: memfs::FileTimes,
+    dev: (u32, u32),
     ino: u64,
     mode: u32,
     nlink: u32,
@@ -4313,6 +4314,9 @@ struct StatInfo {
 /// Encode the Linux asm-generic `struct stat` (128 bytes, riscv64).
 fn encode_stat(info: StatInfo) -> [u8; 128] {
     let mut buf = [0u8; 128];
+    let (major, minor) = info.dev;
+    let dev = ((major as u64) << 8) | u64::from(minor & 0xff) | (u64::from(minor & !0xff) << 12);
+    buf[..8].copy_from_slice(&dev.to_le_bytes());
     buf[8..16].copy_from_slice(&info.ino.to_le_bytes());
     buf[16..20].copy_from_slice(&info.mode.to_le_bytes());
     buf[20..24].copy_from_slice(&info.nlink.to_le_bytes());
@@ -4346,7 +4350,7 @@ fn stat_for_path(
     // 阶段 8: a `/proc` pseudo file exists even though no filesystem has it.
     if let Some(entry) = crate::procfs::lookup(guard, path) {
         return Ok(StatInfo {
-            times: memfs::FileTimes::default(),
+            dev: (0, 0), times: memfs::FileTimes::default(),
             ino: file_system.ino(path),
             mode: if entry.is_dir {
                 S_IFDIR | 0o555
@@ -4362,12 +4366,12 @@ fn stat_for_path(
         });
     }
     let m = file_system.symlink_metadata(path).or_else(|| file_system.metadata(path)).ok_or(AxError::NotFound)?;
-    Ok(stat_from_meta(m))
+    Ok(StatInfo { dev: file_system.mapping_device(), ..stat_from_meta(m) })
 }
 
 fn stat_from_meta(m: memfs::Meta) -> StatInfo {
     StatInfo {
-        times: m.times,
+        dev: (0, 0), times: m.times,
         ino: m.ino,
         mode: m.mode,
         nlink: m.nlink,
@@ -4381,7 +4385,7 @@ fn stat_from_meta(m: memfs::Meta) -> StatInfo {
 
 fn stat_special(node: &memfs::SpecialNode) -> StatInfo {
     let m = node.metadata();
-    StatInfo { times: m.times, ino: m.ino, mode: m.mode, nlink: node.links.load(Ordering::Relaxed),
+    StatInfo { dev: (0, 0), times: m.times, ino: m.ino, mode: m.mode, nlink: node.links.load(Ordering::Relaxed),
         uid: m.uid, gid: m.gid, size: 0, blocks: 0, rdev: node.device as u64 }
 }
 
@@ -4396,7 +4400,7 @@ fn stat_for_fd(
     match &entry.kind {
         FdKind::SpecialPath | FdKind::File | FdKind::Dir => stat_for_path(guard, &entry.path, &entry.file_system),
         FdKind::Stdout | FdKind::StdErr => Ok(StatInfo {
-            times: memfs::FileTimes::default(),
+            dev: (0, 0), times: memfs::FileTimes::default(),
             ino: 0x100 + fd as u64,
             mode: S_IFCHR | 0o666,
             nlink: 1,
@@ -4410,7 +4414,7 @@ fn stat_for_fd(
         FdKind::Char(node) => Ok(char_stat(node)),
         FdKind::Block(node) => Ok(block_stat(node)),
         FdKind::SocketPair { .. } => Ok(StatInfo {
-            times: memfs::FileTimes::default(),
+            dev: (0, 0), times: memfs::FileTimes::default(),
             ino: 0x400 + fd as u64,
             mode: S_IFSOCK | 0o600,
             nlink: 1,
@@ -4421,7 +4425,7 @@ fn stat_for_fd(
             rdev: 0,
         }),
         FdKind::PipeRead(pipe) | FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe) => Ok(StatInfo {
-            times: memfs::FileTimes::default(),
+            dev: (0, 0), times: memfs::FileTimes::default(),
             ino: pipe.ino,
             mode: S_IFIFO | 0o600,
             nlink: 1,
@@ -4432,7 +4436,7 @@ fn stat_for_fd(
             rdev: 0,
         }),
         FdKind::Epoll(_) => Ok(StatInfo {
-            times: memfs::FileTimes::default(),
+            dev: (0, 0), times: memfs::FileTimes::default(),
             ino: 0x500,
             mode: 0o600,
             nlink: 1,
@@ -4443,7 +4447,7 @@ fn stat_for_fd(
             rdev: 0,
         }),
         FdKind::Stdin => Ok(StatInfo {
-            times: memfs::FileTimes::default(),
+            dev: (0, 0), times: memfs::FileTimes::default(),
             ino: 0x100 + fd as u64,
             mode: S_IFCHR | 0o666,
             nlink: 1,
@@ -4456,7 +4460,7 @@ fn stat_for_fd(
         // 维度四：三个 anon_inode 类型（`eventfd`/`timerfd`/`signalfd`/`epoll`）。
         FdKind::EventFd(_) | FdKind::TimerFd(_) | FdKind::SignalFd(_) | FdKind::Epoll(_) => {
             Ok(StatInfo {
-                times: memfs::FileTimes::default(),
+                dev: (0, 0), times: memfs::FileTimes::default(),
                 ino: 0x500 + fd as u64,
                 mode: S_IFREG | 0o600,
                 nlink: 1,
@@ -4471,13 +4475,13 @@ fn stat_for_fd(
 }
 
 fn char_stat(node: &crate::drivers::chardev::CharNode) -> StatInfo {
-    StatInfo { times: memfs::FileTimes::default(), ino: 0x10000 + node.rdev(), mode: S_IFCHR | 0o666, nlink: 1,
+    StatInfo { dev: (0, 0), times: memfs::FileTimes::default(), ino: 0x10000 + node.rdev(), mode: S_IFCHR | 0o666, nlink: 1,
         uid: 0, gid: 0, size: 0, blocks: 0, rdev: node.rdev() }
 }
 
 fn block_stat(node: &crate::drivers::blockdev::BlockNode) -> StatInfo {
     StatInfo {
-        times: memfs::FileTimes::default(),
+        dev: (0, 0), times: memfs::FileTimes::default(),
         ino: 0x300 + node.rdev(),
         mode: S_IFBLK | 0o660,
         nlink: 1,
@@ -4549,10 +4553,16 @@ fn stat_descriptor(guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>, fd:
     let entry = table.get(fd).cloned();
     let socket = table.get_socket(fd).is_some();
     drop(table);
-    if let Some(entry) = entry { return stat_for_fd(guard, fd, &entry); }
+    if let Some(entry) = entry {
+        let mut info = stat_for_fd(guard, fd, &entry)?;
+        if matches!(entry.kind, FdKind::File | FdKind::Dir | FdKind::SpecialPath) {
+            info.dev = entry.file_system.mapping_device();
+        }
+        return Ok(info);
+    }
     if socket {
         return Ok(StatInfo {
-            times: memfs::FileTimes::default(), ino: 0x300 + fd as u64,
+            dev: (0, 0), times: memfs::FileTimes::default(), ino: 0x300 + fd as u64,
             mode: S_IFSOCK | 0o600, nlink: 1, uid: 0, gid: 0,
             size: 0, blocks: 0, rdev: 0,
         });
@@ -4610,6 +4620,8 @@ fn sys_statx(dirfd: usize, path_ptr: usize, flags: usize, mask: usize, buf_ptr: 
     let mut buf = [0u8; 256];
     buf[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // STATX_BASIC_STATS
     buf[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    buf[136..140].copy_from_slice(&info.dev.0.to_le_bytes());
+    buf[140..144].copy_from_slice(&info.dev.1.to_le_bytes());
     let raw_dev = info.rdev as u32;
     buf[128..132].copy_from_slice(&((raw_dev >> 8) & 0xfff).to_le_bytes());
     buf[132..136].copy_from_slice(&((raw_dev & 0xff) | ((raw_dev >> 12) & 0xfff00)).to_le_bytes());

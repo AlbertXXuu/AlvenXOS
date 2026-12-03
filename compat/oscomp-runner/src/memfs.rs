@@ -1625,10 +1625,9 @@ impl FileSystem {
             let flags = inherited.inherited();
             fs.modes.insert(path.into(), mode & 0o7777);
             fs.owners.insert(path.into(), (cred.fsuid, gid));
-            if flags.0 != 0 {
-                let meta = self.path_meta(&fs, path, true, 512);
-                fs.dir_flags.insert(path.into(), Arc::new(Mutex::new(DirectoryFlags { flags, meta })));
-            }
+            let mut meta = self.path_meta(&fs, path, true, 512);
+            meta.ino = NEXT_RAM_INO.fetch_add(1, Ordering::Relaxed);
+            fs.dir_flags.insert(path.into(), Arc::new(Mutex::new(DirectoryFlags { flags, meta })));
         } else {
             fs.install_regular(path, Vec::new(), mode, cred.fsuid, gid)?;
         }
