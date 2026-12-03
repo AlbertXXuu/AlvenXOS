@@ -6325,8 +6325,7 @@ fn sys_rt_sigtimedwait(
 
 /// `sigsuspend(2)`：临时替换信号掩码并睡眠，直到有信号可递送。
 ///
-/// 它总是在被信号打断后返回 `EINTR`（Linux 语义）。掩码在返回前恢复，
-/// 真正的 handler 调用发生在 trap 返回路径上。
+/// 处理程序使用临时掩码进入，rt_sigreturn 从信号帧恢复原掩码。
 fn sys_sigsuspend(mask_ptr: usize, sigsetsize: usize) -> AxResult<isize> {
     if sigsetsize != 8 {
         return Err(AxError::InvalidInput);
@@ -6351,7 +6350,14 @@ fn sys_sigsuspend(mask_ptr: usize, sigsetsize: usize) -> AxResult<isize> {
             pcb.lock().suspend_saved_mask = Some(old);
             break;
         }
-        if crate::task::pending_group_exit_code().is_some() {
+        // Queued realtime signals are consumed through rt_sigtimedwait.
+        // Preserve their existing wakeup path when no bitmap handler runs.
+        let queued_rt = {
+            let g = pcb.lock();
+            let blocked = g.signal_mask.lock().bits() | 0x7fff_ffff;
+            g.model.rt_pending.lock().peek_signo(blocked).is_some()
+        };
+        if queued_rt || crate::task::pending_group_exit_code().is_some() {
             pcb.lock().signal_mask.lock().set_bits(old);
             break;
         }
