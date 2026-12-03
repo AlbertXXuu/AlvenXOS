@@ -2051,7 +2051,7 @@ fn sys_mmap(
         {
             return Err(AxError::PermissionDenied);
         }
-        Some(entry.file_system.read_all(&entry.path).ok_or(AxError::NotFound)?)
+        Some(entry.read_file().ok_or(AxError::NotFound)?)
     };
 
     let mut attachments = pcb_guard.shm_attachments.lock();
@@ -2871,7 +2871,7 @@ fn read_file_into_user(
         generated = content;
         memfs::read_range(&generated, offset, count)
     } else {
-        stored = entry.file_system.read_at(&entry.path, offset, count)?;
+        stored = entry.read_file_at(offset, count)?;
         &stored
     };
     if !data.is_empty() {
@@ -3046,9 +3046,7 @@ fn read_file_vectors(
         }
         _ => match generated {
             Some(contents) => memfs::read_range(&contents, position, count).to_vec(),
-            None => entry
-                .file_system
-                .read_at(&entry.path, position, count)?,
+            None => entry.read_file_at(position, count)?,
         },
     };
     let mut aspace = guard.aspace.lock();
@@ -3122,9 +3120,7 @@ fn write_file_vectors(
         }
         Some(start)
     };
-    let (written, end) = entry
-        .file_system
-        .write_at(&entry.path, position, &data[..copied])?;
+    let (written, end) = entry.write_file_at(position, &data[..copied])?;
     if let Some(cursor) = &mut cursor {
         **cursor = end;
     }
@@ -3285,7 +3281,7 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             drop(pcb_guard);
             let mut offset = entry.offset.lock();
             let pos = (entry.flags & O_APPEND == 0).then_some(*offset);
-            let (written, end) = entry.file_system.write_at(&entry.path, pos, &buf)?;
+            let (written, end) = entry.write_file_at(pos, &buf)?;
             *offset = end;
             Ok(written as isize)
         }
@@ -3334,9 +3330,7 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
     }
     let pcb = current_pcb();
     let buf = read_user_vec(&pcb.lock(), buf_ptr, count)?;
-    let (written, _) = entry
-        .file_system
-        .write_at(&entry.path, Some(offset as u64), &buf)?;
+    let (written, _) = entry.write_file_at(Some(offset as u64), &buf)?;
     Ok(written as isize)
 }
 
@@ -3828,7 +3822,7 @@ fn file_size(entry: &process::FdEntry) -> i64 {
     let guard = pcb.lock();
     match crate::procfs::lookup(&guard, path) {
         Some(entry) => entry.size as i64,
-        None => entry.file_system.metadata(path).map(|m| m.size as i64).unwrap_or(0),
+        None => entry.file_metadata().map(|m| m.size as i64).unwrap_or(0),
     }
 }
 
@@ -4052,16 +4046,20 @@ fn stat_for_path(
         });
     }
     let m = file_system.symlink_metadata(path).or_else(|| file_system.metadata(path)).ok_or(AxError::NotFound)?;
-    Ok(StatInfo {
+    Ok(stat_from_meta(m))
+}
+
+fn stat_from_meta(m: memfs::Meta) -> StatInfo {
+    StatInfo {
         ino: m.ino,
         mode: m.mode,
-        nlink: if m.is_dir { 2 } else { 1 },
+        nlink: m.nlink,
         uid: m.uid,
         gid: m.gid,
         size: m.size,
         blocks: m.blocks,
         rdev: 0,
-    })
+    }
 }
 
 fn stat_special(node: &memfs::SpecialNode) -> StatInfo {
@@ -4076,6 +4074,7 @@ fn stat_for_fd(
     entry: &process::FdEntry,
 ) -> AxResult<StatInfo> {
     if let Some(node) = &entry.special { return Ok(stat_special(node)); }
+    if let Some(file) = &entry.file { return Ok(stat_from_meta(file.metadata())); }
     match &entry.kind {
         FdKind::SpecialPath | FdKind::File | FdKind::Dir => stat_for_path(guard, &entry.path, &entry.file_system),
         FdKind::Stdout | FdKind::StdErr => Ok(StatInfo {
@@ -4774,7 +4773,8 @@ fn sys_fchmod(fd: usize, mode: usize) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
     entry.file_system.require_overlay_mutation()?;
-    entry.file_system.set_mode(&entry.path, mode as u32);
+    if let Some(file) = &entry.file { file.set_mode(mode as u32); }
+    else { entry.file_system.set_mode(&entry.path, mode as u32); }
     Ok(0)
 }
 
@@ -4806,11 +4806,12 @@ fn sys_fchown(fd: usize, owner: usize, group: usize) -> AxResult<isize> {
         node.chown(current_pcb().lock().model.cred, owner as u32, group as u32)?;
         return Ok(0);
     }
-    let meta = entry.file_system.metadata(&entry.path).ok_or(AxError::NotFound)?;
+    let meta = entry.file_metadata().ok_or(AxError::NotFound)?;
     let uid = if owner == usize::MAX { meta.uid } else { owner as u32 };
     let gid = if group == usize::MAX { meta.gid } else { group as u32 };
     entry.file_system.require_overlay_mutation()?;
-    entry.file_system.set_owner(&entry.path, uid, gid);
+    if let Some(file) = &entry.file { file.set_owner(uid, gid); }
+    else { entry.file_system.set_owner(&entry.path, uid, gid); }
     Ok(0)
 }
 
@@ -4844,7 +4845,7 @@ fn sys_ftruncate(fd: usize, length: usize) -> AxResult<isize> {
     if entry.file_system.is_vfat() && entry.flags & (O_WRONLY | O_RDWR) == 0 {
         return Err(AxError::InvalidInput);
     }
-    entry.file_system.truncate(&entry.path, length)?;
+    entry.truncate_file(length)?;
     Ok(0)
 }
 

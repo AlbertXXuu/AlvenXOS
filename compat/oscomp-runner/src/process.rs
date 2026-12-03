@@ -332,6 +332,8 @@ pub struct FdEntry {
     pub special: Option<Arc<crate::memfs::SpecialNode>>,
     pub mount_writer: Option<Arc<crate::memfs::MountWriter>>,
     pipe_status: Option<Arc<AtomicU32>>,
+    /// Regular overlay files remain open independently of their names.
+    pub file: Option<crate::memfs::FileHandle>,
 }
 
 impl FdEntry {
@@ -346,6 +348,7 @@ impl FdEntry {
             directory_entries: matches!(kind, FdKind::Dir).then(|| Arc::new(Mutex::new(Vec::new()))),
             kind,
             file_system: crate::memfs::FileSystem::default(),
+            file: None,
             special: None,
             mount_writer: None,
             pipe_status,
@@ -356,6 +359,41 @@ impl FdEntry {
         match &self.pipe_status {
             Some(status) => (self.flags & !(O_NONBLOCK | O_APPEND)) | status.load(Ordering::Acquire),
             None => self.flags,
+        }
+    }
+
+    pub fn file_metadata(&self) -> Option<crate::memfs::Meta> {
+        match &self.file {
+            Some(file) => Some(file.metadata()),
+            None => self.file_system.metadata(&self.path),
+        }
+    }
+
+    pub fn read_file(&self) -> Option<Vec<u8>> {
+        match &self.file {
+            Some(file) => file.read_all(),
+            None => self.file_system.read_all(&self.path),
+        }
+    }
+
+    pub fn read_file_at(&self, offset: u64, count: usize) -> AxResult<Vec<u8>> {
+        match &self.file {
+            Some(file) => file.read_at(offset, count),
+            None => self.file_system.read_at(&self.path, offset, count),
+        }
+    }
+
+    pub fn write_file_at(&self, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
+        match &self.file {
+            Some(file) => file.write_at(offset, data),
+            None => self.file_system.write_at(&self.path, offset, data),
+        }
+    }
+
+    pub fn truncate_file(&self, len: usize) -> AxResult {
+        match &self.file {
+            Some(file) => file.truncate(len),
+            None => self.file_system.truncate(&self.path, len),
         }
     }
 
@@ -389,6 +427,7 @@ impl FdEntry {
             special: self.special.clone(),
             mount_writer: self.mount_writer.clone(),
             pipe_status: self.pipe_status.clone(),
+            file: self.file.clone(),
         }
     }
 
@@ -813,7 +852,11 @@ impl FdTable {
         file_system: crate::memfs::FileSystem,
     ) -> Option<usize> {
         let fd = self.alloc_entry(flags, path, kind)?;
-        self.get_mut(fd)?.file_system = file_system;
+        let entry = self.get_mut(fd)?;
+        if matches!(entry.kind, FdKind::File) && file_system.read_link(&entry.path).is_none() {
+            entry.file = file_system.open_file(&entry.path);
+        }
+        entry.file_system = file_system;
         Some(fd)
     }
 

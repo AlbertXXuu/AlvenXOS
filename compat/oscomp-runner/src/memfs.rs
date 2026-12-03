@@ -10,10 +10,10 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use axerrno::{AxError, AxResult, LinuxError};
 use alloc::vec::Vec;
-use core::fmt::Write;
+use axerrno::{AxError, AxResult, LinuxError};
 use axstd::sync::Mutex;
+use core::fmt::Write;
 use lazyinit::LazyInit;
 
 #[derive(Debug, Clone)]
@@ -25,6 +25,7 @@ pub struct Meta {
     pub blocks: u64,
     pub uid: u32,
     pub gid: u32,
+    pub nlink: u32,
 }
 
 impl Meta {
@@ -50,13 +51,17 @@ impl SpecialNode {
         Self {
             device,
             links: AtomicU32::new(1),
-            attrs: Mutex::new(Meta { size: 0, is_dir: false, mode, uid, gid,
+            attrs: Mutex::new(Meta { nlink: 1, size: 0, is_dir: false, mode, uid, gid,
                 ino: NEXT.fetch_add(1, Ordering::Relaxed), blocks: 0 }),
             fifo: Mutex::new(Weak::new()),
         }
     }
 
-    pub fn metadata(&self) -> Meta { self.attrs.lock().clone() }
+    pub fn metadata(&self) -> Meta {
+        let mut meta = self.attrs.lock().clone();
+        meta.nlink = self.links.load(Ordering::Relaxed);
+        meta
+    }
 
     pub fn chmod(&self, cred: crate::cred::Cred, mode: u32) -> AxResult {
         let mut attrs = self.attrs.lock();
@@ -102,14 +107,130 @@ impl core::fmt::Debug for SpecialNode {
 
 pub enum CreateKind { Regular, Directory, Special { file_type: u32, device: u32 } }
 
+enum FileData {
+    Ext4(String),
+    Ram(Vec<u8>),
+}
+
+struct RegularFile {
+    meta: Meta,
+    data: FileData,
+}
+
+impl RegularFile {
+    fn ram_data(&mut self) -> AxResult<&mut Vec<u8>> {
+        if let FileData::Ext4(path) = &self.data {
+            self.data = FileData::Ram(read_ext4(path).ok_or(AxError::NotFound)?);
+        }
+        let FileData::Ram(data) = &mut self.data else {
+            unreachable!();
+        };
+        Ok(data)
+    }
+
+    fn modified(&mut self, size: usize) {
+        self.meta.size = size as u64;
+        self.meta.blocks = self.meta.size.div_ceil(512);
+    }
+}
+
+/// A regular file stays live as long as a directory entry or an open FD
+/// refers to it. The link count only counts directory entries.
+#[derive(Clone)]
+pub struct FileHandle(Arc<Mutex<RegularFile>>);
+
+impl core::fmt::Debug for FileHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("FileHandle")
+    }
+}
+
+impl FileHandle {
+    fn new(meta: Meta, data: FileData) -> Self {
+        Self(Arc::new(Mutex::new(RegularFile { meta, data })))
+    }
+
+    fn same_file(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn metadata(&self) -> Meta {
+        self.0.lock().meta.clone()
+    }
+
+    pub fn read_all(&self) -> Option<Vec<u8>> {
+        match &self.0.lock().data {
+            FileData::Ext4(path) => read_ext4(path),
+            FileData::Ram(data) => Some(data.clone()),
+        }
+    }
+
+    pub fn read_at(&self, offset: u64, count: usize) -> AxResult<Vec<u8>> {
+        match &self.0.lock().data {
+            FileData::Ext4(path) => {
+                let data = read_ext4(path).ok_or(AxError::NotFound)?;
+                Ok(read_range(&data, offset, count).to_vec())
+            }
+            FileData::Ram(data) => Ok(read_range(data, offset, count).to_vec()),
+        }
+    }
+
+    pub fn write_at(&self, offset: Option<u64>, bytes: &[u8]) -> AxResult<(usize, u64)> {
+        let mut file = self.0.lock();
+        let offset = offset.unwrap_or(file.meta.size);
+        let start = usize::try_from(offset).map_err(|_| AxError::InvalidInput)?;
+        if bytes.is_empty() {
+            return Ok((0, offset));
+        }
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or(AxError::InvalidInput)?;
+        let data = file.ram_data()?;
+        if end > data.len() {
+            data.try_reserve(end - data.len())
+                .map_err(|_| AxError::NoMemory)?;
+            data.resize(end, 0);
+        }
+        data[start..end].copy_from_slice(bytes);
+        let size = data.len();
+        file.modified(size);
+        Ok((bytes.len(), end as u64))
+    }
+
+    pub fn truncate(&self, len: usize) -> AxResult {
+        let mut file = self.0.lock();
+        if file.meta.size == len as u64 {
+            return Ok(());
+        }
+        let data = file.ram_data()?;
+        if len > data.len() {
+            data.try_reserve(len - data.len())
+                .map_err(|_| AxError::NoMemory)?;
+        }
+        data.resize(len, 0);
+        file.modified(len);
+        Ok(())
+    }
+
+    pub fn set_mode(&self, mode: u32) {
+        self.0.lock().meta.mode = 0o100000 | (mode & 0o7777);
+    }
+
+    pub fn set_owner(&self, uid: u32, gid: u32) {
+        let mut file = self.0.lock();
+        file.meta.uid = uid;
+        file.meta.gid = gid;
+    }
+}
+
+static NEXT_RAM_INO: AtomicU64 = AtomicU64::new(1 << 63);
+
 struct MemFs {
-    files: BTreeMap<String, Vec<u8>>,
     special: BTreeMap<String, Arc<SpecialNode>>,
+    files: BTreeMap<String, FileHandle>,
     dirs: BTreeSet<String>,
     /// Symbolic links created at runtime: link path -> target.
     symlinks: BTreeMap<String, String>,
-    /// Hard links created at runtime: extra path -> existing path.
-    links: BTreeMap<String, String>,
     /// Permission bits changed through chmod.
     modes: BTreeMap<String, u32>,
     /// Owner/group changed through chown.
@@ -119,13 +240,20 @@ struct MemFs {
 }
 
 impl MemFs {
+    fn install_regular(&mut self, path: &str, data: Vec<u8>, mode: u32, uid: u32, gid: u32) {
+        let size = data.len() as u64;
+        let meta = Meta { size, blocks: size.div_ceil(512), is_dir: false,
+            mode: 0o100000 | (mode & 0o7777), ino: NEXT_RAM_INO.fetch_add(1, Ordering::Relaxed),
+            uid, gid, nlink: 1 };
+        self.files.insert(path.into(), FileHandle::new(meta, FileData::Ram(data)));
+    }
+
     fn new(dirs: BTreeSet<String>) -> Self {
         Self {
             files: BTreeMap::new(),
             special: BTreeMap::new(),
             dirs,
             symlinks: BTreeMap::new(),
-            links: BTreeMap::new(),
             modes: BTreeMap::new(),
             owners: BTreeMap::new(),
             removed: BTreeSet::new(),
@@ -331,8 +459,7 @@ pub fn install_musl_loaders() {
             root.symlinks.insert(path.into(), DISK_LIBC.into());
         } else if path == HARD {
             let loader = include_bytes!(concat!(env!("OUT_DIR"), "/ld-musl-riscv64.so.1"));
-            root.files.insert(path.into(), loader.to_vec());
-            root.modes.insert(path.into(), 0o755);
+            root.install_regular(path, loader.to_vec(), 0o755, 0, 0);
         }
     }
 }
@@ -352,8 +479,7 @@ pub fn install_glibc_unwinder() {
     let mut root = root_fs().lock();
     root.dirs.insert(DIR.into());
     let unwind = include_bytes!(concat!(env!("OUT_DIR"), "/libgcc_s.so.1"));
-    root.files.insert(PATH.into(), unwind.to_vec());
-    root.modes.insert(PATH.into(), 0o755);
+    root.install_regular(PATH, unwind.to_vec(), 0o755, 0, 0);
 }
 
 fn root_fs() -> &'static Mutex<MemFs> {
@@ -488,18 +614,8 @@ pub fn resolve_from(
         if name.len() >= 4096 { return Err(LinuxError::ENAMETOOLONG.into()); }
         if parts.is_empty() && !follow_final { break; }
         let fs = visible_filesystem(&name, covered);
-        let source = {
-            let overlay = fs.overlay().lock();
-            if let Some(link) = overlay.symlinks.get(&name) { Some((link.clone(), false)) }
-            else { overlay.links.get(&name).map(|target| (target.clone(), true)) }
-        };
-        if let Some((target, hard)) = source {
-            if hard {
-                // A hard link refers directly to the underlying file.
-                // Its original directory need not be searchable by this caller.
-                name = target;
-                continue;
-            }
+        let target = fs.read_link(&name);
+        if let Some(target) = target {
             links_followed += 1;
             if links_followed > 40 { return Err(LinuxError::ELOOP.into()); }
             if target.is_empty() { return Err(AxError::NotFound); }
@@ -670,8 +786,6 @@ impl FileSystem {
                 } else {
                     normalize(parent_of(&path), target)
                 };
-            } else if let Some(target) = g.links.get(&path) {
-                path = target.clone();
             } else {
                 return Some(path);
             }
@@ -684,7 +798,72 @@ impl FileSystem {
         let target = fs.symlinks.get(path)?;
         let (uid, gid) = fs.owners.get(path).copied().unwrap_or_default();
         Some(Meta { size: target.len() as u64, is_dir: false, mode: 0o120777,
-            ino: hash_path(path), blocks: 0, uid, gid })
+            ino: hash_path(path), blocks: 0, uid, gid, nlink: 1 })
+    }
+
+    fn base_metadata(&self, path: &str) -> Option<(bool, u64, u32)> {
+        if self.0.is_some() {
+            return None;
+        }
+        let meta = axstd::fs::metadata(path).ok()?;
+        Some((meta.is_dir(), meta.len(), u32::from(meta.permissions().bits())))
+    }
+
+    fn path_meta(&self, overlay: &MemFs, path: &str, is_dir: bool, size: u64) -> Meta {
+        let (uid, gid) = overlay.owners.get(path).copied().unwrap_or_default();
+        let default_mode = if is_dir && self.0.is_none() && matches!(path, "/tmp" | "/var/tmp") { 0o1777 } else if is_dir { 0o755 } else { 0o644 };
+        let perm = overlay.modes.get(path).copied().unwrap_or(default_mode);
+        Meta {
+            size,
+            is_dir,
+            mode: if is_dir {
+                0o040000 | perm
+            } else {
+                0o100000 | perm
+            },
+            ino: hash_path(path),
+            blocks: size.div_ceil(512),
+            uid,
+            gid,
+            nlink: if is_dir { 2 } else { 1 },
+        }
+    }
+
+    /// Pin the regular file behind a path without copying its EXT4 contents.
+    /// Synthetic entries and VFAT continue to use their own lookup paths.
+    pub fn open_file(&self, path: &str) -> Option<FileHandle> {
+        if self.is_vfat() {
+            return None;
+        }
+        let path = self.dereference(path)?;
+        {
+            let overlay = self.overlay().lock();
+            if let Some(file) = overlay.files.get(&path) {
+                return Some(file.clone());
+            }
+            if overlay.removed.contains(&path) || overlay.dirs.contains(&path) || overlay.special.contains_key(&path) {
+                return None;
+            }
+        }
+
+        let (false, size, perm) = self.base_metadata(&path)? else {
+            return None;
+        };
+        let mut overlay = self.overlay().lock();
+        if let Some(file) = overlay.files.get(&path) {
+            return Some(file.clone());
+        }
+        if overlay.removed.contains(&path)
+            || overlay.dirs.contains(&path)
+            || overlay.symlinks.contains_key(&path) || overlay.special.contains_key(&path)
+        {
+            return None;
+        }
+        let mut meta = self.path_meta(&overlay, &path, false, size);
+        if !overlay.modes.contains_key(&path) { meta.mode = 0o100000 | perm; }
+        let file = FileHandle::new(meta, FileData::Ext4(path.clone()));
+        overlay.files.insert(path, file.clone());
+        Some(file)
     }
 
     pub fn special_node(&self, path: &str) -> Option<Arc<SpecialNode>> {
@@ -707,87 +886,67 @@ impl FileSystem {
                 blocks: size.div_ceil(512),
                 uid: 0,
                 gid: 0,
+                nlink: if is_dir { 2 } else { 1 },
             });
         }
-        let target = self.dereference(path)?;
-        let path = target.as_str();
-        let g = self.overlay().lock();
-        if g.removed.contains(path) {
-            return None;
-        }
-        if let Some(node) = g.special.get(path) {
-            return Some(node.metadata());
-        }
-        let (uid, gid) = *g.owners.get(path).unwrap_or(&(0, 0));
-        if let Some(data) = g.files.get(path) {
-            let size = data.len() as u64;
-            let perm = *g.modes.get(path).unwrap_or(&0o644);
-            return Some(Meta {
-                size,
-                is_dir: false,
-                mode: 0o100000 | (perm & 0o7777),
-                ino: hash_path(path),
-                blocks: size.div_ceil(512),
-                uid,
-                gid,
-            });
-        }
-        if g.dirs.contains(path) {
-            let default = if self.0.is_none() && matches!(path, "/tmp" | "/var/tmp") { 0o1777 } else { 0o755 };
-            let perm = *g.modes.get(path).unwrap_or(&default);
-            return Some(Meta {
-                size: 512,
-                is_dir: true,
-                mode: 0o040000 | (perm & 0o7777),
-                ino: hash_path(path),
-                blocks: 1,
-                uid,
-                gid,
-            });
-        }
-        drop(g);
 
-        if self.0.is_some() {
+        let target = self.dereference(path)?;
+        let lookup = |overlay: &MemFs| {
+            if let Some(node) = overlay.special.get(&target) { return Some(node.metadata()); }
+            if let Some(file) = overlay.files.get(&target) {
+                return Some(file.metadata());
+            }
+            if overlay.dirs.contains(&target) {
+                return Some(self.path_meta(overlay, &target, true, 512));
+            }
+            None
+        };
+        {
+            let overlay = self.overlay().lock();
+            if overlay.removed.contains(&target) {
+                return None;
+            }
+            if let Some(meta) = lookup(&overlay) {
+                return Some(meta);
+            }
+        }
+        let (is_dir, size, perm) = self.base_metadata(&target)?;
+        let overlay = self.overlay().lock();
+        if overlay.removed.contains(&target) {
             return None;
         }
-        match axstd::fs::metadata(path) {
-            Ok(m) => {
-                let is_dir = m.is_dir();
-                let size = if is_dir { 512 } else { m.len() };
-                let overrides = {
-                    let g = self.overlay().lock();
-                    (
-                        g.modes.get(path).copied(),
-                        g.owners.get(path).copied().unwrap_or((0, 0)),
-                    )
-                };
-                let perm = overrides
-                    .0
-                    .unwrap_or(u32::from(m.permissions().bits()));
-                Some(Meta {
-                    size,
-                    is_dir,
-                    mode: if is_dir {
-                        0o040000 | perm
-                    } else {
-                        0o100000 | perm
-                    },
-                    ino: hash_path(path),
-                    blocks: size.div_ceil(512),
-                    uid: overrides.1 .0,
-                    gid: overrides.1 .1,
-                })
-            }
-            Err(_) => None,
-        }
+        lookup(&overlay).or_else(|| {
+            let mut meta = self.path_meta(
+                &overlay,
+                &target,
+                is_dir,
+                if is_dir { 512 } else { size },
+            );
+            if !overlay.modes.contains_key(&target) { meta.mode = (meta.mode & !0o7777) | perm; }
+            Some(meta)
+        })
     }
 
     pub fn set_mode(&self, path: &str, mode: u32) {
-        self.overlay().lock().modes.insert(path.to_string(), mode & 0o7777);
+        if let Some(file) = self.open_file(path) {
+            file.set_mode(mode);
+        } else {
+            self.overlay()
+                .lock()
+                .modes
+                .insert(path.to_string(), mode & 0o7777);
+        }
     }
 
     pub fn set_owner(&self, path: &str, uid: u32, gid: u32) {
-        self.overlay().lock().owners.insert(path.to_string(), (uid, gid));
+        if let Some(file) = self.open_file(path) {
+            file.set_owner(uid, gid);
+        } else {
+            self.overlay()
+                .lock()
+                .owners
+                .insert(path.to_string(), (uid, gid));
+        }
     }
 
     pub fn check_special_parent(&self, path: &str, cred: crate::cred::Cred, remove: bool) -> AxResult {
@@ -807,11 +966,13 @@ impl FileSystem {
     }
 
     pub fn ino(&self, path: &str) -> u64 {
-        self.metadata(path).map(|m| m.ino).unwrap_or_else(|| hash_path(path))
+        self.metadata(path)
+            .map(|m| m.ino)
+            .unwrap_or_else(|| hash_path(path))
     }
 
     pub fn is_dir(&self, path: &str) -> bool {
-        self.metadata(path).map(|m| m.is_dir).unwrap_or(false)
+        self.metadata(path).is_some_and(|m| m.is_dir)
     }
 
     /// Read a file, preferring the RAM overlay.
@@ -820,16 +981,16 @@ impl FileSystem {
             return volume.read_all(relative);
         }
         let target = self.dereference(path)?;
-        let path = target.as_str();
-        let g = self.overlay().lock();
-        if g.removed.contains(path) || g.special.contains_key(path) {
+        let overlay = self.overlay().lock();
+        if overlay.removed.contains(&target) || overlay.dirs.contains(&target) || overlay.special.contains_key(&target) {
             return None;
         }
-        if let Some(data) = g.files.get(path) {
-            return Some(data.clone());
+        let file = overlay.files.get(&target).cloned();
+        drop(overlay);
+        match file {
+            Some(file) => file.read_all(),
+            None => self.read_base(&target),
         }
-        drop(g);
-        self.read_base(path)
     }
 
 
@@ -861,7 +1022,7 @@ impl FileSystem {
             mode &= !0o2000;
         }
         let mut fs = self.overlay().lock();
-        if fs.dirs.contains(path) || fs.files.contains_key(path) || fs.special.contains_key(path) || fs.symlinks.contains_key(path) || fs.links.contains_key(path) {
+        if fs.dirs.contains(path) || fs.files.contains_key(path) || fs.special.contains_key(path) || fs.symlinks.contains_key(path) {
             return if exclusive { Err(AxError::AlreadyExists) } else { Ok(()) };
         }
         if let CreateKind::Special { file_type, device } = kind {
@@ -872,12 +1033,49 @@ impl FileSystem {
         }
         if directory {
             fs.dirs.insert(path.into());
+            fs.modes.insert(path.into(), mode & 0o7777);
+            fs.owners.insert(path.into(), (cred.fsuid, gid));
         } else {
-            fs.files.insert(path.into(), Vec::new());
+            fs.install_regular(path, Vec::new(), mode, cred.fsuid, gid);
         }
-        fs.modes.insert(path.into(), mode & 0o7777);
-        fs.owners.insert(path.into(), (cred.fsuid, gid));
         fs.removed.remove(path);
+        Ok(())
+    }
+
+    pub fn create_file(&self, path: &str, exclusive: bool) -> AxResult {
+        if let Some((volume, relative)) = self.vfat_path(path) {
+            return volume.create_file(relative, exclusive);
+        }
+        if self.open_file(path).is_some() {
+            return if exclusive {
+                Err(AxError::AlreadyExists)
+            } else {
+                Ok(())
+            };
+        }
+        if self.is_dir(path) {
+            return Err(AxError::IsADirectory);
+        }
+        if !self.is_dir(parent_of(path)) {
+            return Err(AxError::NotFound);
+        }
+
+        let mut overlay = self.overlay().lock();
+        if overlay.files.contains_key(path) {
+            return if exclusive {
+                Err(AxError::AlreadyExists)
+            } else {
+                Ok(())
+            };
+        }
+        if overlay.dirs.contains(path) || overlay.symlinks.contains_key(path) {
+            return Err(AxError::AlreadyExists);
+        }
+        let mut meta = self.path_meta(&overlay, path, false, 0);
+        meta.ino = NEXT_RAM_INO.fetch_add(1, Ordering::Relaxed);
+        let file = FileHandle::new(meta, FileData::Ram(Vec::new()));
+        overlay.files.insert(path.to_string(), file);
+        overlay.removed.remove(path);
         Ok(())
     }
 
@@ -930,7 +1128,7 @@ impl FileSystem {
             return false;
         }
         let mut g = self.overlay().lock();
-        if g.symlinks.contains_key(link) || g.files.contains_key(link) || g.dirs.contains(link) || g.links.contains_key(link) {
+        if g.symlinks.contains_key(link) || g.files.contains_key(link) || g.dirs.contains(link) || g.special.contains_key(link) {
             return false;
         }
         g.symlinks.insert(link.to_string(), target.to_string());
@@ -943,28 +1141,45 @@ impl FileSystem {
         self.overlay().lock().symlinks.get(path).cloned()
     }
 
-    /// Create a hard link (an alias of an existing path).
+    /// Create a second directory entry for an openable regular file.
     pub fn link(&self, old: &str, new: &str) -> bool {
-        if self.exists(new) {
+        if self.exists(new) || !self.is_dir(parent_of(new)) {
             return false;
         }
-        if !self.exists(old) {
+        {
+            let mut fs = self.overlay().lock();
+            if let Some(node) = fs.special.get(old).cloned() {
+                if fs.special.contains_key(new) || fs.files.contains_key(new)
+                    || fs.dirs.contains(new) || fs.symlinks.contains_key(new) { return false; }
+                node.links.fetch_add(1, Ordering::Relaxed);
+                fs.special.insert(new.into(), node);
+                fs.removed.remove(new);
+                return true;
+            }
+        }
+        let Some(file) = self.open_file(old) else {
+            return false;
+        };
+        let mut overlay = self.overlay().lock();
+        if !overlay
+            .files
+            .get(old)
+            .is_some_and(|entry| entry.same_file(&file))
+            || overlay.files.contains_key(new)
+            || overlay.dirs.contains(new) || overlay.special.contains_key(new)
+            || overlay.symlinks.contains_key(new)
+        {
             return false;
         }
-        let parent = parent_of(new);
-        if !self.is_dir(parent) {
-            return false;
+        {
+            let mut inode = file.0.lock();
+            let Some(count) = inode.meta.nlink.checked_add(1) else {
+                return false;
+            };
+            inode.meta.nlink = count;
         }
-        let mut g = self.overlay().lock();
-        if let Some(node) = g.special.get(old).cloned() {
-            if g.special.contains_key(new) || g.files.contains_key(new) || g.links.contains_key(new)
-                || g.dirs.contains(new) || g.symlinks.contains_key(new) { return false; }
-            node.links.fetch_add(1, Ordering::Relaxed);
-            g.special.insert(new.to_string(), node);
-        } else {
-            g.links.insert(new.to_string(), old.to_string());
-        }
-        g.removed.remove(new);
+        overlay.files.insert(new.to_string(), file);
+        overlay.removed.remove(new);
         true
     }
 
@@ -990,19 +1205,20 @@ impl FileSystem {
     }
 
     pub fn remove_file(&self, path: &str) -> bool {
-        let has_base = self.0.is_none()
-            && axstd::fs::metadata(path).is_ok_and(|meta| !meta.is_dir());
+        let has_base = self.base_metadata(path).is_some_and(|(is_dir, _, _)| !is_dir);
         let mut overlay = self.overlay().lock();
         if overlay.dirs.contains(path) {
             return false;
         }
         let special = overlay.special.remove(path);
         if let Some(node) = &special { node.links.fetch_sub(1, Ordering::Relaxed); }
-        let removed_overlay = special.is_some() || overlay.symlinks.remove(path).is_some()
-            || overlay.links.remove(path).is_some()
-            || overlay.files.remove(path).is_some();
+        let removed_link = overlay.symlinks.remove(path).is_some();
+        let removed_file = overlay.files.remove(path);
+        if let Some(file) = &removed_file {
+            file.0.lock().meta.nlink -= 1;
+        }
         let removed_base = has_base && overlay.removed.insert(path.to_string());
-        if removed_overlay || removed_base {
+        if special.is_some() || removed_link || removed_file.is_some() || removed_base {
             overlay.modes.remove(path);
             overlay.owners.remove(path);
             return true;
@@ -1012,14 +1228,16 @@ impl FileSystem {
 
     pub fn remove_dir(&self, path: &str) -> bool {
         let mut g = self.overlay().lock();
-        if path == "/" || self.0.as_ref().is_some_and(|mount| mount.path == path) || !g.dirs.contains(path) {
+        if path == "/"
+            || self.0.as_ref().is_some_and(|mount| mount.path == path)
+            || !g.dirs.contains(path)
+        {
             return false;
         }
         let prefix = alloc::format!("{}/", path);
         if g.special.keys().any(|p| p.starts_with(&prefix)) || g.files.keys().any(|p| p.starts_with(&prefix))
             || g.dirs.iter().any(|p| p.starts_with(&prefix))
             || g.symlinks.keys().any(|p| p.starts_with(&prefix))
-            || g.links.keys().any(|p| p.starts_with(&prefix))
         {
             return false;
         }
@@ -1031,89 +1249,29 @@ impl FileSystem {
         if let Some((volume, relative)) = self.vfat_path(path) {
             return volume.read_at(relative, offset, count);
         }
-        let target = self.dereference(path).ok_or(AxError::NotFound)?;
-        let overlay = self.overlay().lock();
-        if overlay.special.contains_key(&target) { return Err(LinuxError::ESPIPE.into()); }
-        if overlay.removed.contains(&target) {
-            return Err(AxError::NotFound);
-        }
-        if let Some(data) = overlay.files.get(&target) {
-            return Ok(read_range(data, offset, count).to_vec());
-        }
-        drop(overlay);
-        let data = self.read_base(&target).ok_or(AxError::NotFound)?;
-        Ok(read_range(&data, offset, count).to_vec())
-    }
-
-    // An inherited EXT4 file is copied up once. Update existing RAM data
-    // under the same lock so independent opens cannot overwrite each other.
-    fn update_overlay_file<T>(
-        &self,
-        path: &str,
-        update: impl FnOnce(&mut Vec<u8>) -> AxResult<T>,
-    ) -> AxResult<T> {
-        let mut overlay = self.overlay().lock();
-        if overlay.special.contains_key(path) { return Err(AxError::InvalidInput); }
-        if let Some(file) = overlay.files.get_mut(path) {
-            return update(file);
-        }
-        if self.0.is_some() {
-            return Err(AxError::Io);
-        }
-        drop(overlay);
-
-        let base = self.read_base(path);
-        let mut overlay = self.overlay().lock();
-        if let Some(file) = overlay.files.get_mut(path) {
-            return update(file);
-        }
-        let mut file = if overlay.removed.contains(path) {
-            Vec::new()
-        } else {
-            base.unwrap_or_default()
-        };
-        let result = update(&mut file)?;
-        overlay.files.insert(path.to_string(), file);
-        overlay.removed.remove(path);
-        Ok(result)
+        self.open_file(path)
+            .ok_or(AxError::NotFound)?
+            .read_at(offset, count)
     }
 
     pub fn write_at(&self, path: &str, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
         if let Some((volume, relative)) = self.vfat_path(path) {
             return volume.write_at(relative, offset, data);
         }
-        self.update_overlay_file(path, |file| {
-            let offset = offset.map_or(Ok(file.len()), |position| {
-                usize::try_from(position).map_err(|_| AxError::InvalidInput)
-            })?;
-            if data.is_empty() {
-                return Ok((0, offset as u64));
-            }
-            let end = offset
-                .checked_add(data.len())
-                .ok_or(AxError::InvalidInput)?;
-            if end > file.len() {
-                file.try_reserve(end - file.len())
-                    .map_err(|_| AxError::NoMemory)?;
-                file.resize(end, 0);
-            }
-            file[offset..end].copy_from_slice(data);
-            Ok((data.len(), end as u64))
-        })
+        let file = if let Some(file) = self.open_file(path) {
+            file
+        } else {
+            self.create_file(path, false)?;
+            self.open_file(path).ok_or(AxError::NotFound)?
+        };
+        file.write_at(offset, data)
     }
 
     pub fn truncate(&self, path: &str, len: usize) -> AxResult {
         if let Some((volume, relative)) = self.vfat_path(path) {
             return volume.truncate(relative, len as u64);
         }
-        self.update_overlay_file(path, |file| {
-            if len > file.len() {
-                file.try_reserve(len - file.len())
-                    .map_err(|_| AxError::NoMemory)?;
-            }
-            file.resize(len, 0);
-            Ok(())
-        })
+        self.open_file(path).ok_or(AxError::NotFound)?.truncate(len)
     }
 
     /// Move a directory owned by the RAM overlay and its complete namespace.
@@ -1134,13 +1292,13 @@ impl FileSystem {
         }
         let mut g = self.overlay().lock();
         if !g.dirs.contains(old) { return Err(AxError::NotFound); }
-        if g.special.contains_key(new) || g.files.contains_key(new) || g.symlinks.contains_key(new) || g.links.contains_key(new)
+        if g.special.contains_key(new) || g.files.contains_key(new) || g.symlinks.contains_key(new)
             || (lower_dst && !g.removed.contains(new) && dst_entries.is_none()) {
             return Err(AxError::NotADirectory);
         }
         let is_child = |name: &String| name != new && under(name, new);
         if g.special.keys().any(is_child) || g.dirs.iter().any(is_child) || g.files.keys().any(is_child)
-            || g.symlinks.keys().any(is_child) || g.links.keys().any(is_child) {
+            || g.symlinks.keys().any(is_child) {
             return Err(AxError::DirectoryNotEmpty);
         }
         g.modes.remove(new);
@@ -1151,15 +1309,8 @@ impl FileSystem {
         move_dir_entries(&mut g.files, old, new);
         move_dir_entries(&mut g.special, old, new);
         move_dir_entries(&mut g.symlinks, old, new);
-        move_dir_entries(&mut g.links, old, new);
         move_dir_entries(&mut g.modes, old, new);
         move_dir_entries(&mut g.owners, old, new);
-        // Hard links store the backing path. A relative symlink keeps its text.
-        for target in g.links.values_mut() {
-            if under(target, old) {
-                *target = alloc::format!("{}{}", new, &target[old.len()..]);
-            }
-        }
         Ok(())
     }
 
@@ -1172,9 +1323,8 @@ impl FileSystem {
                 if let Some(dest) = fs.special.insert(new.into(), node) {
                     dest.links.fetch_sub(1, Ordering::Relaxed);
                 }
-                fs.files.remove(new);
+                if let Some(file) = fs.files.remove(new) { file.0.lock().meta.nlink -= 1; }
                 fs.symlinks.remove(new);
-                fs.links.remove(new);
                 fs.modes.remove(new);
                 fs.owners.remove(new);
                 fs.removed.remove(new);
@@ -1182,18 +1332,60 @@ impl FileSystem {
                 return true;
             }
         }
-        let data = match self.read_all(old) {
-            Some(d) => d,
-            None => return false,
+        if !self.is_dir(parent_of(new)) {
+            return false;
+        }
+        let old_is_ext4 = self.base_metadata(old).is_some();
+        let new_is_base_dir = self.base_metadata(new).is_some_and(|(is_dir, _, _)| is_dir);
+        let source = if self.read_link(old).is_some() {
+            None
+        } else {
+            self.open_file(old)
         };
-        let old_is_ext4 = self.read_base(old).is_some();
-        let mut g = self.overlay().lock();
-        if let Some(dest) = g.special.remove(new) { dest.links.fetch_sub(1, Ordering::Relaxed); }
-        g.files.insert(new.to_string(), data);
-        g.removed.remove(new);
-        g.files.remove(old);
+
+        let mut overlay = self.overlay().lock();
+        if overlay.dirs.contains(new)
+            || (new_is_base_dir && !overlay.files.contains_key(new) && !overlay.symlinks.contains_key(new))
+        {
+            return false;
+        }
+        if let Some(file) = source {
+            if !overlay
+                .files
+                .get(old)
+                .is_some_and(|entry| entry.same_file(&file))
+            {
+                return false;
+            }
+            if overlay
+                .files
+                .get(new)
+                .is_some_and(|entry| entry.same_file(&file))
+            {
+                return true;
+            }
+            overlay.files.remove(old);
+            if let Some(replaced) = overlay.files.insert(new.to_string(), file) {
+                replaced.0.lock().meta.nlink -= 1;
+            }
+            overlay.symlinks.remove(new);
+            if let Some(node) = overlay.special.remove(new) { node.links.fetch_sub(1, Ordering::Relaxed); }
+        } else if let Some(target) = overlay.symlinks.remove(old) {
+            if let Some(replaced) = overlay.files.remove(new) {
+                replaced.0.lock().meta.nlink -= 1;
+            }
+            if let Some(node) = overlay.special.remove(new) { node.links.fetch_sub(1, Ordering::Relaxed); }
+            overlay.symlinks.insert(new.to_string(), target);
+        } else {
+            return false;
+        }
+        overlay.modes.remove(old);
+        overlay.modes.remove(new);
+        overlay.owners.remove(old);
+        overlay.owners.remove(new);
+        overlay.removed.remove(new);
         if old_is_ext4 {
-            g.removed.insert(old.to_string());
+            overlay.removed.insert(old.to_string());
         }
         true
     }
@@ -1222,12 +1414,6 @@ impl FileSystem {
             )
             .chain(
                 g.symlinks
-                    .keys()
-                    .filter(|p| parent_of(p) == path)
-                    .map(|p| (base_name(p).to_string(), false)),
-            )
-            .chain(
-                g.links
                     .keys()
                     .filter(|p| parent_of(p) == path)
                     .map(|p| (base_name(p).to_string(), false)),
