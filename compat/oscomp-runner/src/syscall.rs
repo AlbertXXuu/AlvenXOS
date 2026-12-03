@@ -251,6 +251,10 @@ pub const SYS_YIELD:      usize = 124;
 pub const SYS_SCHED_YIELD: usize = 124;
 pub const SYS_SET_TID_ADDRESS: usize = 96;
 pub const SYS_PRCTL:      usize = 167;
+#[cfg(target_arch = "riscv64")]
+pub const SYS_GETRLIMIT: usize = 163;
+#[cfg(target_arch = "riscv64")]
+pub const SYS_SETRLIMIT: usize = 164;
 pub const SYS_PRLIMIT64:  usize = 261;
 pub const SYS_RSEQ:       usize = 293;
 pub const SYS_MEMBARRIER: usize = 283;
@@ -501,6 +505,12 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_UNAME      => sys_uname(args[0]),
         SYS_SET_TID_ADDRESS => sys_set_tid_address(args[0]),
         SYS_PRCTL      => sys_prctl(args[0], args[1], args[2], args[3]),
+        #[cfg(target_arch = "riscv64")]
+        SYS_GETRLIMIT | SYS_SETRLIMIT if args[1] == 0 => Err(AxError::BadAddress),
+        #[cfg(target_arch = "riscv64")]
+        SYS_GETRLIMIT  => sys_prlimit64(0, args[0], 0, args[1]),
+        #[cfg(target_arch = "riscv64")]
+        SYS_SETRLIMIT  => sys_prlimit64(0, args[0], args[1], 0),
         SYS_PRLIMIT64  => sys_prlimit64(args[0], args[1], args[2], args[3]),
         SYS_RSEQ       => Ok(0),
         SYS_MEMBARRIER | SYS_MLOCK | SYS_MUNLOCK => Ok(0),
@@ -2892,8 +2902,11 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
         return Err(AxError::InvalidInput);
     }
     let count = crate::uaccess::clamp_rw_count(count);
-    let entry = fd_entry_of(fd)?;
+    let entry = positioned_fd_entry(fd)?;
     match entry.kind {
+        FdKind::File | FdKind::Block(_) if entry.flags & O_WRONLY != 0 => {
+            Err(AxError::BadFileDescriptor)
+        }
         FdKind::File => {
             let content = crate::procfs::read_content(&entry.path)?;
             let pcb = current_pcb();
@@ -2913,7 +2926,10 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
             }
             Ok(n as isize)
         }
-        FdKind::Stdin => Err(linux_err(LinuxError::ESPIPE)),
+        FdKind::PipeWrite(_) => Err(AxError::BadFileDescriptor),
+        FdKind::Stdin | FdKind::PipeRead(_) | FdKind::PipeReadWrite(_) | FdKind::SocketPair { .. } => {
+            Err(linux_err(LinuxError::ESPIPE))
+        }
         _ => sys_read(fd, buf_ptr, count),
     }
 }
@@ -3324,10 +3340,13 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
         return Err(AxError::InvalidInput);
     }
     let count = crate::uaccess::clamp_rw_count(count);
-    let entry = fd_entry_of(fd)?;
+    let entry = positioned_fd_entry(fd)?;
     match entry.kind {
         FdKind::File => {}
         FdKind::Block(_) => return Err(AxError::ReadOnlyFilesystem),
+        FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_) | FdKind::SocketPair { .. } => {
+            return Err(linux_err(LinuxError::ESPIPE));
+        }
         _ => return Err(AxError::BadFileDescriptor),
     }
     entry.file_system.require_writable()?;
@@ -4569,19 +4588,16 @@ fn change_directory(path: memfs::ResolvedPath) -> AxResult<isize> {
 
 /// sys_getcwd: Get current working directory.
 fn sys_getcwd(buf_ptr: usize, size: usize) -> AxResult<isize> {
-    if size == 0 {
-        return Err(AxError::InvalidInput);
-    }
     let pcb = current_pcb();
     let guard = pcb.lock();
     let cwd = guard.cwd.lock().clone();
     let bytes = cwd.as_bytes();
     if bytes.len() + 1 > size {
-        return Err(AxError::InvalidInput);
+        return Err(linux_err(LinuxError::ERANGE));
     }
     write_user_bytes(&guard, buf_ptr, bytes)?;
     write_user_bytes(&guard, buf_ptr + bytes.len(), &[0])?;
-    Ok(buf_ptr as isize)
+    Ok((bytes.len() + 1) as isize)
 }
 
 /// sys_pipe2: Create a real shared-buffer pipe.
