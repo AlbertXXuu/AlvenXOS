@@ -413,10 +413,11 @@ impl FileHandle {
         Ok((bytes.len(), end as u64))
     }
 
-    pub fn truncate(&self, len: usize) -> AxResult {
+    pub fn truncate_checked(&self, len: usize, check_growth: impl FnOnce(u64) -> AxResult) -> AxResult {
         let mut file = self.0.lock();
         if file.executors != 0 { return Err(LinuxError::ETXTBSY.into()); }
         file.flags.check_write(false)?;
+        check_growth(file.meta.size)?;
         if file.meta.size == len as u64 {
             return Ok(());
         }
@@ -1675,10 +1676,17 @@ impl FileSystem {
     }
 
     pub fn truncate(&self, path: &str, len: usize) -> AxResult {
+        self.truncate_checked(path, None, len, |_| Ok(()))
+    }
+
+    /// A held descriptor pins its inode through rename or unlink.
+    pub fn truncate_checked(&self, path: &str, pinned: Option<&FileHandle>, len: usize,
+                            check_growth: impl FnOnce(u64) -> AxResult) -> AxResult {
+        if let Some(file) = pinned { return file.truncate_checked(len, check_growth); }
         if let Some((volume, relative)) = self.vfat_path(path) {
-            return volume.truncate(relative, len as u64);
+            return volume.truncate(relative, len as u64, check_growth);
         }
-        self.open_file(path).ok_or(AxError::NotFound)?.truncate(len)
+        self.open_file(path).ok_or(AxError::NotFound)?.truncate_checked(len, check_growth)
     }
 
     /// Move a directory owned by the RAM overlay and its complete namespace.

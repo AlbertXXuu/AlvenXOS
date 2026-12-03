@@ -789,7 +789,7 @@ fn sys_fork_with_stack(
         vfork_completion: vfork.clone(),
         capture_output: false,
         output_buf: Arc::new(axstd::sync::Mutex::new(alloc::vec::Vec::new())),
-        model: parent.model.fork_copy(),
+        model: parent.model.fork_copy(false),
     }));
 
     // Register the child on the **leader**'s children list: children belong to
@@ -879,7 +879,7 @@ fn sys_clone(
             let guard = pcb.lock();
             guard
                 .model
-                .rlimits
+                .rlimits.lock()
                 .get(crate::cred::RLIMIT_NPROC)
                 .map(|l| l.cur)
                 .unwrap_or(u64::MAX)
@@ -1049,7 +1049,7 @@ fn sys_clone(
         },
         capture_output: parent.capture_output,
         output_buf: parent.output_buf.clone(),
-        model: parent.model.fork_copy(),
+        model: parent.model.fork_copy(is_thread),
     }));
     let parent_tgid = parent.tgid;
     drop(parent);
@@ -4436,83 +4436,70 @@ fn write_statfs(buf_ptr: usize, stat: memfs::FsStats) -> AxResult<isize> {
     Ok(0)
 }
 
-/// sys_fstat: Get file status.
+/// Snapshot a descriptor first so procfs can inspect the file table itself.
+fn stat_descriptor(guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>, fd: usize) -> AxResult<StatInfo> {
+    let table = guard.fd_table.lock();
+    let entry = table.get(fd).cloned();
+    let socket = table.get_socket(fd).is_some();
+    drop(table);
+    if let Some(entry) = entry { return stat_for_fd(guard, fd, &entry); }
+    if socket {
+        return Ok(StatInfo {
+            times: memfs::FileTimes::default(), ino: 0x300 + fd as u64,
+            mode: S_IFSOCK | 0o600, nlink: 1, uid: 0, gid: 0,
+            size: 0, blocks: 0, rdev: 0,
+        });
+    }
+    Err(AxError::BadFileDescriptor)
+}
+
+const STAT_NOFOLLOW: usize = 0x100;
+const STAT_NO_AUTOMOUNT: usize = 0x800;
+const STAT_EMPTY_PATH: usize = 0x1000;
+
+fn stat_at(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<StatInfo> {
+    let pcb = current_pcb();
+    let dirfd = dirfd as i32 as isize as usize;
+    let path = read_user_string(&pcb.lock(), path_ptr, 4096)?;
+    if path.is_empty() && flags & STAT_EMPTY_PATH != 0 {
+        let guard = pcb.lock();
+        if dirfd as isize == AT_FDCWD {
+            let cwd = guard.cwd.lock().clone();
+            return stat_for_path(&guard, &cwd, &cwd.file_system);
+        }
+        return stat_descriptor(&guard, dirfd);
+    }
+    let path = resolve_at_with(dirfd, &path, flags & STAT_NOFOLLOW == 0)?;
+    stat_for_path(&pcb.lock(), &path, &path.file_system)
+}
+
 fn sys_fstat(fd: usize, stat_ptr: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let entry = guard.fd_table.lock().get(fd).cloned();
-    let info = match entry {
-        Some(e) => stat_for_fd(&guard, fd, &e)?,
-        None => {
-            if guard.fd_table.lock().get_socket(fd).is_some() {
-                StatInfo {
-                    times: memfs::FileTimes::default(),
-                    ino: 0x300 + fd as u64,
-                    mode: S_IFSOCK | 0o600,
-                    nlink: 1,
-                    uid: 0,
-                    gid: 0,
-                    size: 0,
-                    blocks: 0,
-                    rdev: 0,
-                }
-            } else {
-                return Err(AxError::BadFileDescriptor);
-            }
-        }
-    };
+    let info = stat_descriptor(&guard, fd)?;
     write_user_bytes(&guard, stat_ptr, &encode_stat(info))?;
     Ok(0)
 }
 
-fn sys_newfstatat(
-    dirfd: usize,
-    path_ptr: usize,
-    stat_ptr: usize,
-    flags: usize,
-) -> AxResult<isize> {
-    const AT_EMPTY_PATH: usize = 0x1000;
-    let pcb = current_pcb();
-    let path = {
-        let guard = pcb.lock();
-        read_user_string(&guard, path_ptr, 4096)?
-    };
-
-    let info = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
-        let guard = pcb.lock();
-        match guard.fd_table.lock().get(dirfd).cloned() {
-            Some(e) => stat_for_fd(&guard, dirfd, &e)?,
-            None => return Err(AxError::BadFileDescriptor),
-        }
-    } else {
-        let path = resolve_at_with(dirfd, &path, flags & 0x100 == 0)?;
-        let guard = pcb.lock();
-        stat_for_path(&guard, &path, &path.file_system)?
-    };
-
-    let guard = pcb.lock();
-    write_user_bytes(&guard, stat_ptr, &encode_stat(info))?;
+fn sys_newfstatat(dirfd: usize, path_ptr: usize, stat_ptr: usize, flags: usize) -> AxResult<isize> {
+    let flags = flags as u32 as usize;
+    if flags & !(STAT_NOFOLLOW | STAT_NO_AUTOMOUNT | STAT_EMPTY_PATH) != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let info = stat_at(dirfd, path_ptr, flags)?;
+    write_user_bytes(&current_pcb().lock(), stat_ptr, &encode_stat(info))?;
     Ok(0)
 }
 
-fn sys_statx(
-    dirfd: usize,
-    path_ptr: usize,
-    flags: usize,
-    mask: usize,
-    buf_ptr: usize,
-) -> AxResult<isize> {
-    let _ = mask;
-    let pcb = current_pcb();
-    let path = {
-        let guard = pcb.lock();
-        read_user_string(&guard, path_ptr, 4096)?
-    };
-    let path = resolve_at_with(dirfd, &path, flags & 0x100 == 0)?;
-    let info = {
-        let guard = pcb.lock();
-        stat_for_path(&guard, &path, &path.file_system)?
-    };
+fn sys_statx(dirfd: usize, path_ptr: usize, flags: usize, mask: usize, buf_ptr: usize) -> AxResult<isize> {
+    const SYNC_TYPE: usize = 0x6000; // FORCE_SYNC and DONT_SYNC are mutually exclusive
+    const STATX_RESERVED: u32 = 0x8000_0000;
+    let flags = flags as u32 as usize;
+    if flags & !(STAT_NOFOLLOW | STAT_NO_AUTOMOUNT | STAT_EMPTY_PATH | SYNC_TYPE) != 0
+        || flags & SYNC_TYPE == SYNC_TYPE || mask as u32 & STATX_RESERVED != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let info = stat_at(dirfd, path_ptr, flags)?;
     let mut buf = [0u8; 256];
     buf[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // STATX_BASIC_STATS
     buf[4..8].copy_from_slice(&4096u32.to_le_bytes());
@@ -4531,8 +4518,7 @@ fn sys_statx(
         buf[off + 8..off + 12].copy_from_slice(&nsec.to_le_bytes());
     }
 
-    let guard = pcb.lock();
-    write_user_bytes(&guard, buf_ptr, &buf)?;
+    write_user_bytes(&current_pcb().lock(), buf_ptr, &buf)?;
     Ok(0)
 }
 
@@ -5172,6 +5158,28 @@ fn sys_fchown(fd: usize, owner: usize, group: usize) -> AxResult<isize> {
     change_fd_attr(fd, memfs::AttrChange::Ownership { uid: owner as u32, gid: group as u32 }, false)
 }
 
+/// Compare against the current size under the backend's mutation lock. A file
+/// already larger than the soft limit can still be left alone or shortened.
+fn truncate_inode(fs: &memfs::FileSystem, path: &str, pinned: Option<&memfs::FileHandle>, length: usize)
+    -> AxResult<isize>
+{
+    let pcb = current_pcb();
+    let (tid, limit) = {
+        let guard = pcb.lock();
+        (guard.pid, guard.model.rlimits.lock().get(crate::cred::RLIMIT_FSIZE).unwrap().cur)
+    };
+    let mut over_limit = false;
+    let result = fs.truncate_checked(path, pinned, length, |size| {
+        if length as u64 > size && length as u64 > limit {
+            over_limit = true;
+            Err(LinuxError::EFBIG.into())
+        } else { Ok(()) }
+    });
+    if over_limit { crate::task::send_signal_to(tid, crate::task::SIGXFSZ); }
+    result?;
+    Ok(0)
+}
+
 /// sys_truncate: Truncate a file to a specified length.
 fn sys_truncate(path_ptr: usize, length: usize) -> AxResult<isize> {
     if (length as isize) < 0 {
@@ -5183,13 +5191,18 @@ fn sys_truncate(path_ptr: usize, length: usize) -> AxResult<isize> {
         read_user_string(&guard, path_ptr, 4096)?
     };
     let path = resolve_at(AT_FDCWD as usize, &path)?;
-    let meta = path.file_system.metadata(&path).ok_or(AxError::NotFound)?;
+    let file = path.file_system.open_file(&path);
+    let meta = match &file {
+        Some(file) => file.metadata(),
+        None => path.file_system.metadata(&path).ok_or(AxError::NotFound)?,
+    };
     if meta.is_dir {
         return Err(AxError::IsADirectory);
     }
+    if meta.mode & 0o170000 != S_IFREG { return Err(AxError::InvalidInput); }
     path.file_system.require_writable()?;
-    path.file_system.truncate(&path, length)?;
-    Ok(0)
+    if !meta.allows(&pcb.lock().model.cred, 2) { return Err(AxError::PermissionDenied); }
+    truncate_inode(&path.file_system, &path, file.as_ref(), length)
 }
 
 /// sys_ftruncate: Truncate a file to a specified length by fd.
@@ -5213,8 +5226,7 @@ fn sys_ftruncate(fd: usize, length: usize) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
     entry.file_system.require_writable()?;
-    entry.truncate_file(length)?;
-    Ok(0)
+    truncate_inode(&entry.file_system, &entry.path, entry.file.as_ref(), length)
 }
 
 /// sys_fsync: Synchronize a file's in-core state with storage.
@@ -5640,11 +5652,9 @@ fn sys_prlimit64(pid: usize, resource: usize, new_limit: usize, old_limit: usize
             .get(pid)
             .ok_or(AxError::NoSuchProcess)?
     };
-    let mut guard = target.lock();
-    let old = guard
-        .model
-        .rlimits
-        .get(resource)
+    let guard = target.lock();
+    let mut limits = guard.model.rlimits.lock();
+    let old = limits.get(resource)
         .ok_or(AxError::InvalidInput)?;
 
     if old_limit != 0 {
@@ -5661,13 +5671,10 @@ fn sys_prlimit64(pid: usize, resource: usize, new_limit: usize, old_limit: usize
         let is_root = guard.model.cred.is_root();
         if max == old.max && cur <= old.max {
             // 只降软限制：任何进程都能做。
-            if !guard.model.rlimits.set_cur(resource, cur) {
+            if !limits.set_cur(resource, cur) {
                 return Err(AxError::InvalidInput);
             }
-        } else if guard
-            .model
-            .rlimits
-            .set(resource, crate::cred::Rlimit::new(cur, max), is_root)
+        } else if limits.set(resource, crate::cred::Rlimit::new(cur, max), is_root)
             .is_err()
         {
             return Err(linux_err(LinuxError::EPERM));
@@ -5679,10 +5686,7 @@ fn sys_prlimit64(pid: usize, resource: usize, new_limit: usize, old_limit: usize
     }
     // 维度三：把 `RLIMIT_NOFILE` 同步到 fd 表（它是唯一执行检查的地方）。
     if resource == crate::cred::RLIMIT_NOFILE {
-        let lim = guard
-            .model
-            .rlimits
-            .get(resource)
+        let lim = limits.get(resource)
             .map(|l| l.cur)
             .unwrap_or(u64::MAX);
         let lim = if lim == crate::cred::RLIM_INFINITY {
@@ -6109,8 +6113,8 @@ fn update_schedule(pid: usize, policy: Option<usize>, param_ptr: usize) -> AxRes
     let (min, max) = sched_priority_bounds(policy);
     if !(min..=max).contains(&priority) { return Err(AxError::InvalidInput); }
     if euid != 0 {
-        let limit = model.rlimits.get(crate::cred::RLIMIT_RTPRIO).unwrap().cur;
-        let nice_limit = model.rlimits.get(crate::cred::RLIMIT_NICE).unwrap().cur;
+        let limit = model.rlimits.lock().get(crate::cred::RLIMIT_RTPRIO).unwrap().cur;
+        let nice_limit = model.rlimits.lock().get(crate::cred::RLIMIT_NICE).unwrap().cur;
         let rt = matches!(policy, SCHED_FIFO | SCHED_RR);
         if (euid != model.cred.euid && euid != model.cred.uid)
             || (rt && policy != old.policy && limit == 0)
@@ -6189,7 +6193,7 @@ fn sys_setpriority(which: usize, who: usize, requested: isize) -> AxResult<isize
             error = Some(linux_err(LinuxError::EPERM));
             continue;
         }
-        if euid != 0 && nice < model.nice && (20 - nice) as u64 > model.rlimits.get(crate::cred::RLIMIT_NICE).unwrap().cur {
+        if euid != 0 && nice < model.nice && (20 - nice) as u64 > model.rlimits.lock().get(crate::cred::RLIMIT_NICE).unwrap().cur {
             error = Some(linux_err(LinuxError::EACCES));
             continue;
         }

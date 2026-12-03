@@ -488,12 +488,6 @@ impl FdEntry {
         }
     }
 
-    pub fn truncate_file(&self, len: usize) -> AxResult {
-        match &self.file {
-            Some(file) => file.truncate(len),
-            None => self.file_system.truncate(&self.path, len),
-        }
-    }
 
     /// Duplicate this descriptor, bumping pipe endpoint reference counts.
     pub fn dup_handle(&self, fd: usize) -> Self {

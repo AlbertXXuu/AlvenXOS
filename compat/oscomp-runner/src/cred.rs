@@ -648,7 +648,7 @@ pub struct ProcModel {
     /// 凭证（`getuid` 家族、信号权限、execve 的 setuid 位）。
     pub cred: Cred,
     /// 资源限制（`prlimit64`，并真正参与 `fork`/`open` 的判定）。
-    pub rlimits: Rlimits,
+    pub rlimits: Arc<Mutex<Rlimits>>,
     /// 所属会话（含**控制终端**与前台进程组）。同一会话的进程共享这个 `Arc`。
     pub session: Arc<Mutex<Session>>,
     /// Suite runner that started this process tree, including detached daemons.
@@ -693,7 +693,7 @@ impl Default for ProcModel {
         Self {
             cred: Cred::root(),
             stop_reported: false,
-            rlimits: Rlimits::new(),
+            rlimits: Arc::new(Mutex::new(Rlimits::new())),
             session: Arc::new(Mutex::new(Session::new(0, 0))),
             suite_root: None,
             subreaper: false,
@@ -728,11 +728,11 @@ impl ProcModel {
     /// * 会话 **共享** `Arc`（同一会话的 ctty 与前台组必须看到同一份数据）；
     /// * 实时信号队列新建（pending 信号不继承，Linux 语义）；
     /// * 停机/ptrace 状态清空（子进程不是被追踪者，除非显式 `PTRACE_TRACEME`）。
-    pub fn fork_copy(&self) -> Self {
+    pub fn fork_copy(&self, share_limits: bool) -> Self {
         Self {
             cred: self.cred.clone(),
             stop_reported: false,
-            rlimits: self.rlimits,
+            rlimits: if share_limits { self.rlimits.clone() } else { Arc::new(Mutex::new(*self.rlimits.lock())) },
             session: self.session.clone(),
             suite_root: self.suite_root,
             subreaper: self.subreaper,
@@ -758,7 +758,7 @@ impl ProcModel {
         Self {
             cred: self.cred.clone(),
             stop_reported: false,
-            rlimits: self.rlimits,
+            rlimits: self.rlimits.clone(),
             session: self.session.clone(),
             suite_root: self.suite_root,
             subreaper: self.subreaper,

@@ -281,13 +281,12 @@ impl Volume {
         Ok((done, offset + done as u64))
     }
 
-    pub fn truncate(&self, path: &str, len: u64) -> AxResult {
-        if len > u32::MAX as u64 {
-            return Err(LinuxError::EFBIG.into());
-        }
+    pub fn truncate(&self, path: &str, len: u64, check_growth: impl FnOnce(u64) -> AxResult) -> AxResult {
         let fs = self.fs.lock();
         let mut file = fs.root_dir().open_file(path).map_err(as_fs_error)?;
         let size = file.seek(SeekFrom::End(0)).map_err(as_fs_error)?;
+        check_growth(size)?;
+        if len > u32::MAX as u64 { return Err(LinuxError::EFBIG.into()); }
         if len > size {
             pad_file(&mut file, len - size)?;
         } else if len < size {
