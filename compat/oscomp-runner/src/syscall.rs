@@ -5436,6 +5436,11 @@ fn sys_itimer(which: usize, new_ptr: Option<usize>, old_ptr: usize) -> AxResult<
         let timer = &mut tg.cpu_timers[which - 1];
         report(timer.interval, timer.left)?;
         if let Some((interval, left)) = next {
+            // The accounting tick containing the syscall may include work done
+            // before arming. Linux adds one tick to the first non-zero expiry.
+            let left = if left.is_zero() { left } else {
+                left.saturating_add(Duration::from_nanos(crate::timer::TICK_INTERVAL_NANOS))
+            };
             *timer = crate::timer::CpuTimer { interval, left };
         }
     }
@@ -5484,7 +5489,16 @@ const CLOCK_TAI: usize = 11;
 
 fn clock_now(clockid: usize) -> AxResult<axhal::time::TimeValue> {
     match clockid {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_TAI => Ok(axhal::time::wall_time()),
+        CLOCK_REALTIME | CLOCK_TAI => Ok(axhal::time::wall_time()),
+        CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => {
+            let now = if clockid == CLOCK_REALTIME_COARSE {
+                axhal::time::wall_time()
+            } else {
+                axhal::time::monotonic_time()
+            };
+            let tick = crate::timer::TICK_INTERVAL_NANOS as u32;
+            Ok(core::time::Duration::new(now.as_secs(), now.subsec_nanos() / tick * tick))
+        }
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
             let ticks = if clockid == CLOCK_PROCESS_CPUTIME_ID {
                 let (user, system, _, _) = crate::task::group_cpu_times(current_tgid());
@@ -5500,7 +5514,7 @@ fn clock_now(clockid: usize) -> AxResult<axhal::time::TimeValue> {
                 ((ticks % hz) * 1_000_000_000 / hz) as u32,
             ))
         }
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME => {
             Ok(axhal::time::monotonic_time())
         }
         _ => Err(AxError::InvalidInput),
@@ -5531,6 +5545,7 @@ fn sys_clock_getres(clockid: usize, tp_ptr: usize) -> AxResult<isize> {
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
             1_000_000_000i64 / crate::config::TICKS_PER_SEC as i64
         }
+        CLOCK_MONOTONIC_COARSE | CLOCK_REALTIME_COARSE => crate::timer::TICK_INTERVAL_NANOS as i64,
         _ => 1_000,
     };
     buf[8..16].copy_from_slice(&resolution_ns.to_le_bytes());
