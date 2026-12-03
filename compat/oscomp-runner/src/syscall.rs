@@ -2745,6 +2745,7 @@ fn write_stream_part(pipe: &process::MemPipe, flags: u32, data: &[u8], source: p
 }
 
 fn write_buffered_stream(pipe: &process::MemPipe, flags: u32, data: &[u8]) -> AxResult<isize> {
+    if let Some(messages) = &pipe.datagrams { return Ok(messages.send(pipe, flags, data)? as isize); }
     let source = if flags & process::O_DIRECT != 0 { process::PipeWrite::Packet } else { process::PipeWrite::Stream };
     let mut done = 0;
     while done < data.len() {
@@ -2759,6 +2760,7 @@ fn write_buffered_stream(pipe: &process::MemPipe, flags: u32, data: &[u8]) -> Ax
 
 fn read_buffered_stream(pipe: &process::MemPipe, flags: u32, count: usize) -> AxResult<Vec<u8>> {
     if count == 0 { return Ok(Vec::new()); }
+    if let Some(messages) = &pipe.datagrams { return Ok(messages.receive(pipe, flags, count, false)?.0); }
     loop {
         let generation = pipe.read_generation.load(Ordering::Acquire);
         let mut queue = pipe.buffer.lock();
@@ -2777,13 +2779,14 @@ fn read_buffered_stream(pipe: &process::MemPipe, flags: u32, count: usize) -> Ax
 
 /// Read regular-file data in bounded batches. After a short write or an
 /// error, report only the bytes accepted by the destination.
-fn sendfile_chunks(input: &process::FdEntry, position: u64, count: usize,
+fn sendfile_chunks(input: &process::FdEntry, position: u64, count: usize, packet_pages: bool,
                    mut write: impl FnMut(&[u8], usize) -> AxResult<usize>) -> AxResult<usize> {
     const BATCH: usize = 64 * 1024;
     if position > (i64::MAX as u64).saturating_sub(count as u64) { return Err(AxError::InvalidInput); }
     let mut done = 0;
     while done < count {
-        let n = (count - done).min(BATCH);
+        let batch = if packet_pages { PAGE_SIZE_4K - ((position as usize + done) % PAGE_SIZE_4K) } else { BATCH };
+        let n = (count - done).min(batch);
         let transfer = input.read_file_at(position + done as u64, n).and_then(|data| {
             if data.is_empty() { return Ok(0); }
             write(&data, done)
@@ -2805,7 +2808,7 @@ fn sendfile_to_file(input: &process::FdEntry, output: &process::FdEntry,
     output.file_system.require_writable()?;
     let transfer = |start, dest: &mut u64| {
         if *dest > (i64::MAX as u64).saturating_sub(count as u64) { return Err(AxError::InvalidInput); }
-        sendfile_chunks(input, start, count, |data, _| {
+        sendfile_chunks(input, start, count, false, |data, _| {
             let (n, end) = output.write_file_at(Some(*dest), data)?;
             *dest = end;
             Ok(n)
@@ -2846,10 +2849,22 @@ fn transfer_file(out_fd: usize, in_fd: usize, explicit: Option<i64>, count: usiz
     let count = count.min(0x7fff_f000);
     match &output.kind {
         FdKind::File => sendfile_to_file(&input, &output, explicit, count),
+        FdKind::SocketPair { tx, .. } if tx.datagrams.is_some() => {
+            let messages = tx.datagrams.as_ref().unwrap();
+            let send = |pos| sendfile_chunks(&input, pos, count, true, |bytes, done| {
+                let flags = output.flags | if done == 0 { 0 } else { process::O_NONBLOCK };
+                messages.send(tx, flags, bytes)
+            });
+            if let Some(pos) = explicit { return send(pos); }
+            let mut cursor = input.offset.lock();
+            let n = send(*cursor)?;
+            *cursor += n as u64;
+            Ok(n)
+        }
         FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe) => {
             // A broken or full pipe is detected even if the input is at EOF.
             with_pipe_space(pipe, output.flags, |queue, limit| Ok((queue.occupied_capacity() < limit) as usize))?;
-            let send = |pos| sendfile_chunks(&input, pos, count, |bytes, done| {
+            let send = |pos| sendfile_chunks(&input, pos, count, false, |bytes, done| {
                 // Once any data is queued, return progress instead of waiting
                 // for the reader to create more room.
                 let flags = output.flags | if done == 0 { 0 } else { process::O_NONBLOCK };
@@ -3422,12 +3437,16 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
     let entry = match fd_entry_of(fd) {
         Ok(entry) if matches!(entry.kind, FdKind::Epoll(_)) => return Err(AxError::InvalidInput),
         Ok(entry) if matches!(entry.kind, FdKind::EventFd(_)) && count < 8 => return Err(AxError::InvalidInput),
+        Ok(entry) if count == 0 && matches!(&entry.kind, FdKind::SocketPair { tx, .. } if tx.datagrams.is_some()) => entry,
         _ if count == 0 => return Ok(0),
         Ok(entry) => entry,
         Err(AxError::BadFileDescriptor) => return crate::net::sys_send(fd, buf_ptr, count, 0),
         Err(error) => return Err(error),
     };
     if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
+    if let FdKind::SocketPair { tx, .. } = &entry.kind {
+        if let Some(messages) = &tx.datagrams { messages.check_send_len(tx.capacity(), count)?; }
+    }
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
     // eventfd, like Linux 5.x, consumes just the first native-endian u64.
@@ -3526,7 +3545,7 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
         Ok(entry) if matches!(entry.kind, FdKind::File | FdKind::Block(_)) => {
             return write_file_vectors(entry, iov_ptr, iovcnt, -1, false);
         }
-        Ok(process::FdEntry { kind: FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe), flags, .. }) => {
+        Ok(process::FdEntry { kind: FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe) | FdKind::SocketPair { tx: pipe, .. }, flags, .. }) => {
             let (iovecs, count) = positioned_iovecs(iov_ptr, iovcnt, 0)?;
             return write_buffered_stream(&pipe, flags, &gather_vector_data(&iovecs, count)?);
         }
@@ -4148,6 +4167,9 @@ fn sys_ioctl(fd: usize, request: usize, arg: usize) -> AxResult<isize> {
         FIONREAD => {
             let used = match &entry.kind {
                 FdKind::PipeRead(pipe) | FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe) => pipe.buffer.lock().len(),
+                FdKind::SocketPair { rx, .. } => match &rx.datagrams {
+                    Some(q) => q.next_len().unwrap_or(0), None => rx.buffer.lock().len(),
+                },
                 _ => return Err(linux_err(LinuxError::ENOTTY)),
             } as i32;
             write_user_bytes(&current_pcb().lock(), arg, &used.to_ne_bytes())?;
@@ -7646,6 +7668,17 @@ fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
                 rev |= POLLERR;
             }
             if p.buffer.lock().occupied_capacity() < p.capacity() {
+                rev |= POLLOUT;
+            }
+        }
+        FdKind::SocketPair { rx, tx } if rx.datagrams.is_some() => {
+            let receive = rx.datagrams.as_ref().unwrap();
+            if receive.next_len().is_some() { rev |= POLLIN; }
+            if receive.local_shutdown(true) {
+                rev |= POLLIN | SocketPoll::READ_HANG_UP as i16;
+                if tx.datagrams.as_ref().unwrap().local_shutdown(false) { rev |= POLLHUP; }
+            }
+            if tx.readers.load(Ordering::Acquire) == 0 || tx.datagrams.as_ref().unwrap().writable(tx.capacity()) {
                 rev |= POLLOUT;
             }
         }

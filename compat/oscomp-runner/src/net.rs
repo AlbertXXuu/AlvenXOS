@@ -73,6 +73,7 @@ const TCP_NODELAY: usize = 1;
 /// this kernel has no `SIGPIPE`-delivery to suppress and only one route.
 const MSG_OOB: usize = 0x1;
 const MSG_PEEK: usize = 0x2;
+const MSG_TRUNC: usize = 0x20;
 const MSG_DONTWAIT: usize = 0x40;
 
 /// `sizeof(struct sockaddr_in)`
@@ -880,9 +881,57 @@ pub fn sys_connect(fd: usize, addr_ptr: usize, addrlen: usize) -> AxResult<isize
 // send / recv families
 // ============================================================
 
+enum MessageSocket {
+    Network(Arc<Socket>),
+    Datagram(Arc<MemPipe>, Arc<MemPipe>, u32),
+}
+
+impl MessageSocket {
+    fn from_fd(fd: usize) -> AxResult<Self> {
+        let pcb = crate::task::current_pcb();
+        let guard = pcb.lock();
+        let table = guard.fd_table.lock();
+        if let Some(socket) = table.get_socket(fd) { return Ok(Self::Network(socket.clone())); }
+        let entry = table.get(fd).ok_or(AxError::BadFileDescriptor)?;
+        match &entry.kind {
+            FdKind::SocketPair { rx, tx } if rx.datagrams.is_some() =>
+                Ok(Self::Datagram(rx.clone(), tx.clone(), entry.effective_flags())),
+            _ => Err(linux_err(LinuxError::ENOTSOCK)),
+        }
+    }
+
+    fn check_send_len(&self, len: usize) -> AxResult<()> {
+        if let Self::Datagram(_, tx, _) = self {
+            tx.datagrams.as_ref().unwrap().check_send_len(tx.capacity(), len)?;
+        }
+        Ok(())
+    }
+}
+
+fn datagram_pair(fd: usize) -> Option<(Arc<MemPipe>, Arc<MemPipe>, u32)> {
+    match MessageSocket::from_fd(fd).ok()? {
+        MessageSocket::Datagram(rx, tx, status) => Some((rx, tx, status)),
+        MessageSocket::Network(_) => None,
+    }
+}
+
+fn unnamed_unix_address(addr_ptr: usize, len_ptr: usize) -> AxResult<isize> {
+    let raw = read_user(len_ptr, 4)?;
+    let cap = i32::from_ne_bytes(raw[..4].try_into().unwrap());
+    if cap < 0 { return Err(AxError::InvalidInput); }
+    let family = (AF_UNIX as u16).to_ne_bytes();
+    if cap > 0 { write_user(addr_ptr, &family[..family.len().min(cap as usize)])?; }
+    write_user(len_ptr, &(family.len() as u32).to_ne_bytes())?;
+    Ok(0)
+}
+
+fn recv_return_len(flags: usize, copied: usize, full: usize) -> usize {
+    if flags & MSG_TRUNC != 0 { full } else { copied }
+}
+
 /// Common tail of `send(2)`, `sendto(2)` and `sendmsg(2)`.
 fn send_bytes(
-    fd: usize,
+    endpoint: MessageSocket,
     buf: &[u8],
     flags: usize,
     addr_ptr: usize,
@@ -893,7 +942,14 @@ fn send_bytes(
         // sent at all.
         return Err(linux_err(LinuxError::EOPNOTSUPP));
     }
-    let socket = Socket::from_fd(fd)?;
+    let socket = match endpoint {
+        MessageSocket::Network(socket) => socket,
+        MessageSocket::Datagram(_, tx, status) => {
+            if addr_ptr != 0 && addrlen != 0 { return Err(linux_err(LinuxError::EISCONN)); }
+            let status = if flags & MSG_DONTWAIT != 0 { status | crate::process::O_NONBLOCK } else { status };
+            return Ok(tx.datagrams.as_ref().unwrap().send(&tx, status, buf)? as isize);
+        }
+    };
     let nonblocking = flags & MSG_DONTWAIT != 0;
     let sent = match &*socket {
         Socket::Tcp(s) => {
@@ -930,7 +986,14 @@ fn recv_message(
     if flags & MSG_OOB != 0 {
         return Err(linux_err(LinuxError::EOPNOTSUPP));
     }
-    let socket = Socket::from_fd(fd)?;
+    let socket = match MessageSocket::from_fd(fd)? {
+        MessageSocket::Network(socket) => socket,
+        MessageSocket::Datagram(rx, _, status) => {
+            let status = if flags & MSG_DONTWAIT != 0 { status | crate::process::O_NONBLOCK } else { status };
+            let (bytes, full) = rx.datagrams.as_ref().unwrap().receive(&rx, status, len, flags & MSG_PEEK != 0)?;
+            return Ok((bytes, full, None));
+        }
+    };
     let mut buf = alloc::vec![0u8; len];
     let peek = flags & MSG_PEEK != 0;
     let nonblocking = flags & MSG_DONTWAIT != 0;
@@ -950,6 +1013,7 @@ fn recv_message(
             (n, Some(addr))
         }
     };
+    buf.truncate(n);
     Ok((buf, n, peer))
 }
 
@@ -964,12 +1028,10 @@ pub fn sys_sendto(
     addrlen: usize,
 ) -> AxResult<isize> {
     let len = crate::uaccess::clamp_rw_count(len);
-    if len == 0 {
-        // An empty UDP payload is a datagram and the buffer may be null.
-        return send_bytes(fd, &[], flags, addr_ptr, addrlen);
-    }
+    let socket = MessageSocket::from_fd(fd)?;
+    socket.check_send_len(len)?;
     let buf = read_user(buf_ptr, len)?;
-    send_bytes(fd, &buf, flags, addr_ptr, addrlen)
+    send_bytes(socket, &buf, flags, addr_ptr, addrlen)
 }
 
 /// `recvfrom(2)`; `recv(2)` is the same call with a `NULL` address.
@@ -987,12 +1049,12 @@ pub fn sys_recvfrom(
         crate::uaccess::check_user_range(buf_ptr, len)?;
     }
 
-    let (data, n, peer) = recv_message(fd, len, flags)?;
-    if n > 0 {
-        write_user(buf_ptr, &data[..n])?;
-    }
-    write_sockaddr_out(addr_ptr, addrlen_ptr, peer)?;
-    Ok(n as isize)
+    let (data, full, peer) = recv_message(fd, len, flags)?;
+    if !data.is_empty() { write_user(buf_ptr, &data)?; }
+    if peer.is_none() && addr_ptr != 0 && datagram_pair(fd).is_some() {
+        write_user(addrlen_ptr, &0u32.to_ne_bytes())?;
+    } else { write_sockaddr_out(addr_ptr, addrlen_ptr, peer)?; }
+    Ok(recv_return_len(flags, data.len(), full) as isize)
 }
 
 pub fn sys_send(fd: usize, buf_ptr: usize, len: usize, flags: usize) -> AxResult<isize> {
@@ -1014,21 +1076,25 @@ pub fn sys_sendmsg(fd: usize, msg_ptr: usize, flags: usize) -> AxResult<isize> {
     }
     let iovs = read_iovecs(hdr.iov, hdr.iovlen)?;
 
+    let socket = MessageSocket::from_fd(fd)?;
+    let total = iovs.iter().try_fold(0usize, |n, (_, len)| n.checked_add(*len)).ok_or(AxError::InvalidInput)?;
+    socket.check_send_len(total)?;
     let mut buf = Vec::new();
+    buf.try_reserve_exact(total).map_err(|_| AxError::NoMemory)?;
     for (base, len) in iovs {
         if len == 0 {
             continue;
         }
         buf.extend_from_slice(&read_user(base, len)?);
     }
-    send_bytes(fd, &buf, flags, hdr.name, hdr.namelen)
+    send_bytes(socket, &buf, flags, hdr.name, hdr.namelen)
 }
 
 /// `recvmsg(2)`: receive one message and scatter it over the `iovec` array.
 pub fn sys_recvmsg(fd: usize, msg_ptr: usize, flags: usize) -> AxResult<isize> {
     let hdr = read_msghdr(msg_ptr)?;
     let iovs = read_iovecs(hdr.iov, hdr.iovlen)?;
-    let total: usize = iovs.iter().map(|(_, len)| *len).sum();
+    let total = iovs.iter().try_fold(0usize, |n, (_, len)| n.checked_add(*len)).ok_or(AxError::InvalidInput)?;
     // Every nonempty destination has to be writable before consuming a datagram.
     for (base, len) in &iovs {
         if *len != 0 {
@@ -1036,7 +1102,8 @@ pub fn sys_recvmsg(fd: usize, msg_ptr: usize, flags: usize) -> AxResult<isize> {
         }
     }
 
-    let (data, n, peer) = recv_message(fd, total, flags)?;
+    let (data, full, peer) = recv_message(fd, total, flags)?;
+    let n = data.len();
 
     let mut off = 0usize;
     for (base, len) in &iovs {
@@ -1059,12 +1126,11 @@ pub fn sys_recvmsg(fd: usize, msg_ptr: usize, flags: usize) -> AxResult<isize> {
             namelen = SOCKADDR_IN_SIZE as u32;
         }
     }
-    // No ancillary data is ever produced, so `msg_controllen` becomes 0, and the
-    // returned `msg_flags` are 0 as well (no `MSG_TRUNC`/`MSG_EOR` here).
+    let returned_flags = if n < full { MSG_TRUNC as u32 } else { 0 };
     write_user(msg_ptr + 8, &namelen.to_le_bytes())?;
     write_user(msg_ptr + 40, &0u64.to_le_bytes())?;
-    write_user(msg_ptr + 48, &0u32.to_le_bytes())?;
-    Ok(n as isize)
+    write_user(msg_ptr + 48, &returned_flags.to_le_bytes())?;
+    Ok(recv_return_len(flags, n, full) as isize)
 }
 
 
@@ -1074,6 +1140,12 @@ pub fn sys_recvmsg(fd: usize, msg_ptr: usize, flags: usize) -> AxResult<isize> {
 
 /// `shutdown(2)`: close one or both directions of a connection.
 pub fn sys_shutdown(fd: usize, how: usize) -> AxResult<isize> {
+    if let Some((rx, tx, _)) = datagram_pair(fd) {
+        if how > SHUT_RDWR { return Err(AxError::InvalidInput); }
+        if how != SHUT_WR { rx.datagrams.as_ref().unwrap().shutdown(&rx, true); }
+        if how != SHUT_RD { tx.datagrams.as_ref().unwrap().shutdown(&tx, false); }
+        return Ok(0);
+    }
     match &*Socket::from_fd(fd)? {
         Socket::Tcp(s) => s.shutdown(how)?,
         Socket::Udp(s) => s.shutdown(how)?,
@@ -1086,6 +1158,7 @@ pub fn sys_shutdown(fd: usize, how: usize) -> AxResult<isize> {
 /// An unbound socket reports `0.0.0.0:0` rather than failing, which is what a
 /// program that prints "listening on ..." expects before `bind()`.
 pub fn sys_getsockname(fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> AxResult<isize> {
+    if datagram_pair(fd).is_some() { return unnamed_unix_address(addr_ptr, addrlen_ptr); }
     let socket = Socket::from_fd(fd)?;
     let local = match &*socket {
         Socket::Tcp(s) => s.local_addr(),
@@ -1098,6 +1171,7 @@ pub fn sys_getsockname(fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> AxResu
 /// `getpeername(2)`: the address of the other end; `ENOTCONN` when there is
 /// none, like Linux.
 pub fn sys_getpeername(fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> AxResult<isize> {
+    if datagram_pair(fd).is_some() { return unnamed_unix_address(addr_ptr, addrlen_ptr); }
     let socket = Socket::from_fd(fd)?;
     let peer = match &*socket {
         Socket::Tcp(s) => s.peer_addr(),
@@ -1127,6 +1201,15 @@ pub fn sys_setsockopt(
     optval_ptr: usize,
     optlen: usize,
 ) -> AxResult<isize> {
+    if let Some((rx, tx, _)) = datagram_pair(fd) {
+        if level != SOL_SOCKET || !matches!(optname, SO_RCVBUF | SO_SNDBUF) {
+            return Err(linux_err(LinuxError::ENOPROTOOPT));
+        }
+        let value = read_optval_int(optval_ptr, optlen)?;
+        let pipe = if optname == SO_RCVBUF { rx } else { tx };
+        pipe.datagrams.as_ref().unwrap().set_buffer_size(&pipe, value, optname == SO_RCVBUF);
+        return Ok(0);
+    }
     let socket = Socket::from_fd(fd)?;
     match level {
         SOL_SOCKET => match optname {
@@ -1172,6 +1255,17 @@ pub fn sys_getsockopt(
     optval_ptr: usize,
     optlen_ptr: usize,
 ) -> AxResult<isize> {
+    if let Some((rx, tx, _)) = datagram_pair(fd) {
+        if level != SOL_SOCKET { return Err(linux_err(LinuxError::ENOPROTOOPT)); }
+        let value = match optname {
+            SO_TYPE => SOCK_DGRAM, SO_DOMAIN => AF_UNIX, SO_PROTOCOL | SO_ERROR | SO_ACCEPTCONN => 0,
+            SO_SNDBUF => tx.datagrams.as_ref().unwrap().buffer_size(tx.capacity(), false),
+            SO_RCVBUF => rx.datagrams.as_ref().unwrap().buffer_size(rx.capacity(), true),
+            _ => return Err(linux_err(LinuxError::ENOPROTOOPT)),
+        };
+        write_optval(optval_ptr, optlen_ptr, &(value as i32).to_ne_bytes())?;
+        return Ok(0);
+    }
     let socket = Socket::from_fd(fd)?;
     match level {
         SOL_SOCKET => {
@@ -1301,29 +1395,36 @@ fn get_socket_error(socket: &Socket, optval_ptr: usize, optlen_ptr: usize) -> Ax
 // socketpair(2)
 // ============================================================
 
-/// `socketpair(2)`: a connected `AF_UNIX` pair backed by two in-kernel byte
-/// queues; each endpoint can both read and write.
-///
-/// This is the one `AF_UNIX` facility available: named `AF_UNIX` sockets would
-/// need a filesystem namespace for addresses, but a connected pair needs none,
-/// and `socketpair()` is what `ssh`, `expect` and friends actually use.
+/// Create two unnamed, connected Unix socket endpoints. Each direction owns
+/// an independent stream or datagram queue.
 pub fn sys_socketpair(
     domain: usize,
     socktype: usize,
-    _protocol: usize,
+    protocol: usize,
     sv_ptr: usize,
 ) -> AxResult<isize> {
-    if domain != AF_UNIX {
-        return Err(linux_err(LinuxError::EAFNOSUPPORT));
+    let kind = socktype & 0xf;
+    if kind > 10 || socktype & !(0xf | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+        return Err(linux_err(LinuxError::EINVAL));
     }
+    if domain == AF_INET {
+        return Err(linux_err(match (kind, protocol) {
+            (SOCK_STREAM, 0 | IPPROTO_TCP) | (SOCK_DGRAM, 0 | IPPROTO_UDP) => LinuxError::EOPNOTSUPP,
+            (0 | 4..=10, 0) => LinuxError::ESOCKTNOSUPPORT,
+            _ => LinuxError::EPROTONOSUPPORT,
+        }));
+    }
+    if domain != AF_UNIX { return Err(linux_err(LinuxError::EAFNOSUPPORT)); }
+    if protocol != 0 && protocol != AF_UNIX { return Err(linux_err(LinuxError::EPROTONOSUPPORT)); }
     let nonblock = socktype & SOCK_NONBLOCK != 0;
     let cloexec = socktype & SOCK_CLOEXEC != 0;
-    if socktype & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != SOCK_STREAM {
-        return Err(linux_err(LinuxError::EPROTONOSUPPORT));
-    }
-
-    let a_to_b = Arc::new(MemPipe::new());
-    let b_to_a = Arc::new(MemPipe::new());
+    let make_queue = match kind {
+        SOCK_STREAM => MemPipe::new,
+        SOCK_DGRAM | 3 => MemPipe::new_datagram_pair_queue, // Unix raw sockets are datagrams.
+        _ => return Err(linux_err(LinuxError::ESOCKTNOSUPPORT)),
+    };
+    let a_to_b = Arc::new(make_queue());
+    let b_to_a = Arc::new(make_queue());
 
     // Both descriptors are ordinary fd-table entries, so `SOCK_CLOEXEC` /
     // `SOCK_NONBLOCK` simply join the access mode.
@@ -1332,46 +1433,40 @@ pub fn sys_socketpair(
         | (if nonblock { SOCK_NONBLOCK } else { 0 }) as u32;
 
     let pcb = crate::task::current_pcb();
-    let (a, b) = {
-        let guard = pcb.lock();
-        let mut table = guard.fd_table.lock();
-        let a = table
-            .alloc_entry(
-                fd_flags,
-                alloc::string::String::from("socketpair:[a]"),
-                FdKind::SocketPair {
-                    rx: b_to_a.clone(),
-                    tx: a_to_b.clone(),
-                },
-            )
-            .ok_or(linux_err(LinuxError::EMFILE))?;
-        let b = table
-            .alloc_entry(
-                fd_flags,
-                alloc::string::String::from("socketpair:[b]"),
-                FdKind::SocketPair {
-                    rx: a_to_b,
-                    tx: b_to_a,
-                },
-            )
-            .ok_or(linux_err(LinuxError::EMFILE))?;
-        (a, b)
+    let guard = pcb.lock();
+    let mut table = guard.fd_table.lock();
+    let a = table
+        .alloc_entry(
+            fd_flags,
+            alloc::string::String::from("socketpair:[a]"),
+            FdKind::SocketPair {
+                rx: b_to_a.clone(),
+                tx: a_to_b.clone(),
+            },
+        )
+        .ok_or(linux_err(LinuxError::EMFILE))?;
+    let Some(b) = table
+        .alloc_entry(
+            fd_flags,
+            alloc::string::String::from("socketpair:[b]"),
+            FdKind::SocketPair {
+                rx: a_to_b,
+                tx: b_to_a,
+            },
+        )
+    else {
+        let _ = table.close(a);
+        return Err(linux_err(LinuxError::EMFILE));
     };
 
     let mut bytes = [0u8; 8];
     bytes[0..4].copy_from_slice(&(a as u32).to_le_bytes());
     bytes[4..8].copy_from_slice(&(b as u32).to_le_bytes());
 
-    // `sv` is validated last, after both descriptors exist, so that a bad
-    // pointer is reported as `EFAULT` exactly once; the descriptors are then
-    // released again, leaving no half-installed pair behind.
-    let copied = {
-        let guard = pcb.lock();
-        crate::uaccess::copy_to_user(&mut guard.aspace.lock(), sv_ptr, &bytes)
-    };
-    if let Err(e) = copied {
-        let guard = pcb.lock();
-        let mut table = guard.fd_table.lock();
+    // Keep both new descriptors private under the table lock until their
+    // numbers have been copied out. A partial allocation or copyout error
+    // cannot leak one descriptor or accidentally close a reused number.
+    if let Err(e) = crate::uaccess::copy_to_user(&mut guard.aspace.lock(), sv_ptr, &bytes) {
         let _ = table.close(a);
         let _ = table.close(b);
         return Err(e);

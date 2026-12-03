@@ -55,6 +55,7 @@ mod syscall;
 mod epoll;
 mod memfs;
 mod net;
+mod unix_dgram;
 mod task;
 #[cfg(target_arch = "riscv64")]
 mod rv64_signal;

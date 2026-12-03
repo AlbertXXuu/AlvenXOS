@@ -190,6 +190,7 @@ impl PipeBuffer {
 pub struct MemPipe {
     pub ino: u64,
     pub buffer: Mutex<PipeBuffer>,
+    pub datagrams: Option<crate::unix_dgram::Datagrams>,
     pub readers: AtomicUsize,
     pub writers: AtomicUsize,
     pub reader_opens: AtomicUsize,
@@ -209,6 +210,7 @@ impl MemPipe {
         Self {
             ino: NEXT_PIPE_INO.fetch_add(1, Ordering::Relaxed),
             buffer: Mutex::new(PipeBuffer::default()),
+            datagrams: None,
             readers: AtomicUsize::new(1),
             writers: AtomicUsize::new(1),
             reader_opens: AtomicUsize::new(0),
@@ -220,6 +222,12 @@ impl MemPipe {
             capacity: AtomicUsize::new(DEFAULT_PIPE_PAGES * PAGE_SIZE_4K),
             owner: None,
         }
+    }
+
+    pub fn new_datagram_pair_queue() -> Self {
+        let mut pipe = Self::new();
+        pipe.datagrams = Some(Default::default());
+        pipe
     }
 
     fn new_pipe(uid: u32, privileged: bool) -> Self {
@@ -518,7 +526,7 @@ pub struct FdEntry {
 
 impl FdEntry {
     pub fn new(fd: usize, flags: u32, path: String, kind: FdKind) -> Self {
-        let shared_status = matches!(kind, FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_) | FdKind::EventFd(_) | FdKind::TimerFd(_))
+        let shared_status = matches!(kind, FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_) | FdKind::EventFd(_) | FdKind::TimerFd(_) | FdKind::SocketPair { .. })
             .then(|| Arc::new(AtomicU32::new(flags & SHARED_STATUS_FLAGS)));
         Self {
             fd,
