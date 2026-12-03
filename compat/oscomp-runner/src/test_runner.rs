@@ -34,7 +34,26 @@ const DEFAULT_LTP: &str = concat!(
     "pipe2_02:60,pipe2_04:60,preadv01:60,preadv02:60,preadv201:60,preadv202:60,pwritev01:60,pwritev02:60,",
     "pwritev201:60,pwritev202:60,read01:60,read02:60,read03:60,read04:60,times01:60,times03:60,",
     "umask01:60,uname01:60,uname02:60,unlink05:60,unlink07:60,unlink08:60,unlink09:60,write01:60,",
-    "write02:60,write03:60,write04:60,write05:60,write06:60",
+    "write02:60,write03:60,write04:60,write05:60,write06:60,",
+    // File modes, ownership and descriptor metadata.
+    "access01:60,faccessat01:60,chmod01:60,chmod03:60,chmod05:60,",
+    "chmod06:60,fchmod01:60,fchmod02:60,fchmod03:60,fchmod04:60,",
+    "fchmod05:60,chown01:60,chown02:60,chown03:60,chown04:60,",
+    "chown05:60,fchown01:60,fchown02:60,fchown03:60,fchown04:60,",
+    "fchown05:60,",
+    // Pathnames, directory descriptors, and scalar and vectored file I/O.
+    "fchdir01:60,getcwd01:60,getcwd02:60,getcwd03:60,link02:60,",
+    "lseek01:60,lseek02:60,mkdirat01:60,readlink01:60,unlinkat01:60,",
+    "rmdir01:60,symlink02:60,ftruncate01:60,ftruncate03:60,fdatasync01:60,",
+    "pread01:60,pread02:60,pwrite01:60,pwrite02:60,pwrite03:60,",
+    "readv01:60,readv02:60,writev01:60,writev02:60,",
+    // Job control, credentials, resource limits and clocks.
+    "getpgid01:60,getpgid02:60,getpgrp01:60,getsid01:60,setpgid01:60,",
+    "setpgid02:60,getgroups01:60,getgroups03:60,setgroups01:60,setgroups02:60,",
+    "setgroups03:60,setgroups04:60,getrlimit01:60,getrlimit02:60,getrlimit03:60,",
+    "getpagesize01:60,getrusage01:60,clock_getres01:60,clock_gettime02:60,sched_getaffinity01:60,",
+    "sched_getparam01:60,sched_getscheduler01:60,sched_getscheduler02:60,sched_get_priority_max02:60,sched_get_priority_min02:60,",
+    "sched_yield01:60",
 );
 #[cfg(not(target_arch = "riscv64"))]
 const DEFAULT_LTP: &str = "fork01:30,getpid01:30,getpid02:30,stat01:30,stat02:30,stat03:30";
