@@ -487,6 +487,13 @@ fn signal_has_user_handler(handler: usize) -> bool {
     !matches!(handler, SIG_DFL | SIG_IGN)
 }
 
+pub fn current_catches_signal(signum: usize) -> bool {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let action = guard.signal_actions.lock()[signum - 1];
+    signal_has_user_handler(action.handler) && !guard.signal_mask.lock().contains(signum as i32)
+}
+
 /// Whether an unmasked signal will be handled on return to user mode.
 pub fn has_interrupting_signal() -> bool {
     let pcb = current_pcb();

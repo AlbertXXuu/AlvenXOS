@@ -17,6 +17,18 @@ use riscv::register::{scause, sie, sscratch, sstatus, stval, stvec};
 
 global_asm!(include_str!("trap.S"));
 
+/// A user handler can deliberately resume a protection fault many times.
+fn queue_page_fault(code: usize, address: usize) {
+    if crate::trace::verbose() || !crate::task::current_catches_signal(SIGSEGV) {
+        let cx = current_trap_cx();
+        axlog::warn!(
+            "Page fault: code={}, addr={:#x}, pc={:#x}, sp={:#x} ra={:#x} a0={:#x}",
+            code, address, cx.sepc, cx.x[2], cx.x[1], cx.x[10],
+        );
+    }
+    current_add_signal(SIGSEGV);
+}
+
 /// Map trampoline code into the kernel page table at the TRAMPOLINE address.
 ///
 /// The trap.S code (__alltraps, __restore) is linked at a kernel virtual
@@ -243,12 +255,7 @@ pub fn trap_handler() -> ! {
                         stval_val
                     );
                 } else {
-                    let cx_dbg = current_trap_cx();
-                    axlog::warn!(
-                        "Page fault: code={}, addr={:#x}, pc={:#x}, sp={:#x} ra={:#x} a0={:#x}",
-                        code, stval_val, cx_dbg.sepc, cx_dbg.x[2], cx_dbg.x[1], cx_dbg.x[10],
-                    );
-                    current_add_signal(SIGSEGV);
+                    queue_page_fault(code, stval_val);
                 }
             }
             EXC_INST_FETCH_FAULT | EXC_INST_PAGE_FAULT
@@ -267,12 +274,7 @@ pub fn trap_handler() -> ! {
                         stval_val
                     );
                 } else {
-                    let cx_dbg = current_trap_cx();
-                    axlog::warn!(
-                        "Page fault: code={}, addr={:#x}, pc={:#x}, sp={:#x} ra={:#x} a0={:#x}",
-                        code, stval_val, cx_dbg.sepc, cx_dbg.x[2], cx_dbg.x[1], cx_dbg.x[10],
-                    );
-                    current_add_signal(SIGSEGV);
+                    queue_page_fault(code, stval_val);
                 }
             }
             EXC_ILLEGAL_INST => {
