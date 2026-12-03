@@ -99,7 +99,7 @@ pub fn ax_tcp_poll(socket: &AxTcpSocketHandle) -> AxResult<AxPollState> {
 }
 
 pub fn ax_tcp_peer_read_closed(socket: &AxTcpSocketHandle) -> bool {
-    socket.peer_read_closed()
+    socket.0.peer_read_closed()
 }
 
 pub fn ax_tcp_poll_with_connect_status(socket: &AxTcpSocketHandle) -> AxResult<(AxPollState, bool, bool)> {
