@@ -6553,10 +6553,11 @@ fn sys_kill(pid: usize, signum: usize) -> AxResult<isize> {
         crate::cred::SigInfo::user(signum as i32, g.tgid as i32, g.model.cred.uid)
     };
     let send = |tgid| {
-        if signum >= 32 {
-            crate::task::send_group_info(tgid, sender).is_ok()
+        if signum == 0 { return true; }
+        if signum == crate::task::SIGKILL || signum == crate::task::SIGCONT || crate::task::signal_stops(signum) {
+            crate::task::send_signal_to_group(tgid, signum)
         } else {
-            signum == 0 || crate::task::send_signal_to_group(tgid, signum)
+            crate::task::send_group_info(tgid, sender).is_ok()
         }
     };
     let caller = current_tgid();
@@ -7122,15 +7123,17 @@ fn sys_rt_sigqueueinfo(pid: i32, signo: usize, uinfo: usize) -> AxResult<isize> 
     let target = pid as usize;
     let info = user_queue_info(target, signo, uinfo)?;
     check_signal_permission(target, signo)?;
-    if signo != 0 { crate::task::send_group_info(target, info)?; }
+    let pcb = process::process_manager().lock().get(target).ok_or(AxError::NoSuchProcess)?;
+    let group = pcb.lock().tgid;
+    if signo != 0 { crate::task::send_group_info(group, info)?; }
     Ok(0)
 }
 
-fn user_queue_info(target_group: usize, signo: usize, uinfo: usize) -> AxResult<crate::cred::SigInfo> {
+fn user_queue_info(tid: usize, signo: usize, uinfo: usize) -> AxResult<crate::cred::SigInfo> {
     let pcb = current_pcb();
     let g = pcb.lock();
     let mut info = read_siginfo(&g, uinfo)?;
-    if target_group != g.tgid && (info.code >= 0 || info.code == crate::cred::SigInfo::SI_TKILL) {
+    if tid != g.pid && (info.code >= 0 || info.code == crate::cred::SigInfo::SI_TKILL) {
         return Err(linux_err(LinuxError::EPERM));
     }
     info.signo = signo as i32;
@@ -7140,7 +7143,7 @@ fn user_queue_info(target_group: usize, signo: usize, uinfo: usize) -> AxResult<
 /// `rt_tgsigqueueinfo(2)`：把带载荷的信号投给**某一个线程**。
 fn sys_rt_tgsigqueueinfo(tgid: usize, tid: usize, signo: usize, uinfo: usize) -> AxResult<isize> {
     if tgid == 0 || tid == 0 || signo > 64 { return Err(AxError::InvalidInput); }
-    let info = user_queue_info(tgid, signo, uinfo)?;
+    let info = user_queue_info(tid, signo, uinfo)?;
     let target = process::process_manager().lock().get(tid).ok_or(AxError::NoSuchProcess)?;
     if target.lock().tgid != tgid { return Err(AxError::NoSuchProcess); }
     check_signal_permission(tid, signo)?;
@@ -7627,11 +7630,12 @@ fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: usize) -> A
         return Err(AxError::InvalidInput);
     }
     const SFD_CLOEXEC: usize = 0o2000000;
+    if flags & !(SFD_CLOEXEC | process::O_NONBLOCK as usize) != 0 { return Err(AxError::InvalidInput); }
     let mask = {
         let pcb = current_pcb();
         let guard = pcb.lock();
         let raw = read_user_vec(&guard, mask_ptr, 8)?;
-        u64::from_le_bytes(raw[0..8].try_into().unwrap())
+        u64::from_le_bytes(raw[0..8].try_into().unwrap()) & !(signal_to_bit(crate::task::SIGKILL) | signal_to_bit(crate::task::SIGSTOP))
     };
     let pcb = current_pcb();
     let guard = pcb.lock();
@@ -7648,7 +7652,7 @@ fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: usize) -> A
     let obj = Arc::new(process::SignalFdObj {
         mask: AtomicU64::new(mask),
     });
-    let fd_flags = if flags & SFD_CLOEXEC != 0 { O_CLOEXEC } else { 0 };
+    let fd_flags = flags as u32 & (O_CLOEXEC | process::O_NONBLOCK);
     let new_fd = table
         .alloc_entry(
             fd_flags,
