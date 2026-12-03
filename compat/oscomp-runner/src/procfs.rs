@@ -293,11 +293,13 @@ fn cpuinfo() -> String {
 }
 
 pub fn is_writable_sysctl(path: &str) -> bool {
-    crate::sysv_shm::is_sysctl(path) || crate::sysv_msg::is_sysctl(path)
+    crate::sysv_shm::is_sysctl(path) || crate::sysv_msg::is_sysctl(path) || path == "/proc/sys/kernel/sem"
 }
 
 pub fn write_sysctl(path: &str, bytes: &[u8]) -> axerrno::AxResult {
-    if crate::sysv_msg::is_sysctl(path) {
+    if path == "/proc/sys/kernel/sem" {
+        crate::sysv_sem::set_limits(bytes)
+    } else if crate::sysv_msg::is_sysctl(path) {
         crate::sysv_msg::write_sysctl(path, bytes)
     } else {
         crate::sysv_shm::write_sysctl(path, bytes)
@@ -689,15 +691,4 @@ fn meminfo() -> Vec<u8> {
          Hugepagesize:          0 kB\n"
     )
     .into_bytes()
-}
-
-
-
-pub fn is_writable_sysctl(path: &str) -> bool {
-    crate::sysv_shm::is_sysctl(path) || path == "/proc/sys/kernel/sem"
-}
-
-pub fn write_sysctl(path: &str, data: &[u8]) -> axerrno::AxResult<()> {
-    if path == "/proc/sys/kernel/sem" { crate::sysv_sem::set_limits(data) }
-    else { crate::sysv_shm::write_sysctl(path, data) }
 }
