@@ -402,6 +402,10 @@ pub fn notify_parent_exit(parent: Pid, signum: usize) {
         let pcb = member.lock();
         if pcb.state == process::ProcessState::Exited { continue; }
         if !pcb.signal_mask.lock().contains(signum as i32) {
+            let action = pcb.signal_actions.lock()[signum - 1];
+            if action.handler == SIG_IGN || action.handler == SIG_DFL && signum == SIGCHLD {
+                return;
+            }
             pcb.pending_signals.lock().add(signum as i32);
             return;
         }

@@ -1680,7 +1680,7 @@ impl Default for ProcessManager {
 ///
 /// 阶段 5：`ppid` 是父**进程**的 TGID，所以线程退出时唤醒的也是父进程
 /// 挂在 leader PCB 上的那个等待队列（线程共享 leader 的 `wait_queue`）。
-pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signal: usize) {
+fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signal: usize, notify_signal: usize) {
     let (pid, ppid, own_wait_queue, vfork) = {
         let mut guard = pcb.lock();
         if guard.state == ProcessState::Exited {
@@ -1691,6 +1691,9 @@ pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_s
         guard.exit_signal = exit_signal;
         (guard.pid, guard.ppid, guard.wait_queue.clone(), guard.vfork_completion.take())
     };
+    // wait4 can return as soon as the parent is woken. Generate the exit
+    // signal before that wake permits it to change its signal disposition.
+    if notify_signal != 0 { crate::task::notify_parent_exit(ppid, notify_signal); }
     if let Some(vfork) = vfork { vfork.release(); }
 
     // Re-parent the surviving children onto init (PID 1): they must never stay
@@ -1841,11 +1844,8 @@ pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exi
 
     // Step 2: record the status, adopt orphans, wake the parent.
     let parent_signal = group.lock().parent_signal;
-    let parent = pcb.lock().ppid;
-    mark_exited(&pcb, exit_code, exit_signal);
-    if was_member && remaining == 0 && parent_signal != 0 {
-        crate::task::notify_parent_exit(parent, parent_signal);
-    }
+    let notify_signal = if was_member && remaining == 0 { parent_signal } else { 0 };
+    mark_exited(&pcb, exit_code, exit_signal, notify_signal);
 
     if pid == INIT_PID {
         // Init never exits; if it ever did there would be nobody to adopt its
