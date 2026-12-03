@@ -86,6 +86,15 @@ if [[ -d "$suite_root_musl" ]]; then
     sudo cp -rL "$suite_root_musl"/. "$workdir/mnt/musl"/
 fi
 
+# The original UnixBench multi.sh passes ./sort.src to each worker.
+# Some suite releases stage only *.sh from scripts/unixbench.
+for abi in glibc musl; do
+    dest="$workdir/mnt/$abi"
+    if [[ -f "$dest/multi.sh" && ! -f "$dest/sort.src" ]]; then
+        sudo install -m 0644 "$TESTSUITS_DIR/scripts/unixbench/sort.src" "$dest/sort.src"
+    fi
+done
+
 # Copy shared DSO files to top-level directories (matching upstream sdcard layout)
 if [[ -d "$workdir/mnt/musl/lib" ]]; then
     for dso in dlopen_dso.so tls_get_new-dtv_dso.so; do
