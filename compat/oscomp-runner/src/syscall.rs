@@ -818,12 +818,9 @@ fn sys_fork_with_stack(
     let mut child_ext = crate::TaskExtImpl::new(child_pid, true);
     child_ext.trap_ctx_vaddr = trap_ctx_vaddr;
     child_task.init_task_ext(child_ext);
-    // The child inherits the caller's CFS weight (`fork(2)`: the nice value is
-    // inherited). `set_nice` must run before the task is added to a run queue.
-    child_task.set_nice(current_nice() as isize);
 
     // Spawn the child task
-    axtask::spawn_task(child_task);
+    process::spawn_user_task(child_task, &child_pcb);
     if let Some(vfork) = vfork { vfork.wait(); }
 
     // 阶段 0：观测 fork 结果
@@ -1045,7 +1042,7 @@ fn sys_clone(
     }));
     let parent_tgid = parent.tgid;
     drop(parent);
-    process::process_manager().lock().add(child_pcb);
+    process::process_manager().lock().add(child_pcb.clone());
     if is_thread {
         // 登记进线程组：`wait4()` 要等它退出才报告 leader 的退出状态，
         // `exit_group()` 也要能找到它。
@@ -1079,11 +1076,7 @@ fn sys_clone(
     let mut ext = crate::TaskExtImpl::new(child_pid, true);
     ext.trap_ctx_vaddr = tc_addr;
     task.init_task_ext(ext);
-    // Threads share the nice value of the thread group (`clone(2)`: `nice` is
-    // per-thread in Linux, but `pthread_create()` does not change it, so every
-    // new thread starts with the creator's value).
-    task.set_nice(current_nice() as isize);
-    axtask::spawn_task(task);
+    process::spawn_user_task(task, &child_pcb);
     if let Some(vfork) = vfork { vfork.wait(); }
 
     Ok(child_pid as isize)
@@ -5775,23 +5768,6 @@ fn sys_getaffinity(pid: usize, cpusetsize: usize, mask_ptr: usize) -> AxResult<i
 // Scheduling policy / parameter syscalls
 // ============================================================
 
-/// Policy and priority last requested by user space.
-///
-/// The runner is built with the preemptive CFS scheduler (`sched-cfs`), so
-/// these values are no longer bookkeeping only: the `setpriority` / `nice` /
-/// `sched_setscheduler` family below feeds them into the scheduler weight of
-/// the calling task (`axtask::set_priority`), and `on_timer_tick()` preempts a
-/// task once its vruntime falls behind the run queue minimum — that is what
-/// makes the time slice observable. The value is mirrored in the PCB
-/// (`model.nice`) so `getpriority()` and `/proc/<pid>/stat` report it.
-///
-/// Apart from that, user space must still be able to *read back* what it asked
-/// for: `rt-tests` (`cyclictest`, `hackbench`, ...) aborts with "unable to get
-/// scheduler parameters" when `sched_getparam()` fails, and glibc's
-/// `pthread_setschedparam()` reports an error when `sched_setscheduler()` does.
-static SCHED_POLICY: AtomicUsize = AtomicUsize::new(SCHED_OTHER);
-static SCHED_PRIORITY: AtomicUsize = AtomicUsize::new(0);
-
 const SCHED_OTHER: usize = 0;
 const SCHED_FIFO: usize = 1;
 const SCHED_RR: usize = 2;
@@ -5820,13 +5796,13 @@ fn sched_priority_bounds(policy: usize) -> (usize, usize) {
 /// Reads `struct sched_param { int sched_priority; }` from user memory.
 fn read_sched_param(param_ptr: usize) -> AxResult<usize> {
     if param_ptr == 0 {
-        return Ok(0);
+        return Err(AxError::InvalidInput);
     }
     let pcb = current_pcb();
     let guard = pcb.lock();
     let buf = read_user_vec(&guard, param_ptr, 4)?;
     let priority = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    Ok(priority.max(0) as usize)
+    usize::try_from(priority).map_err(|_| AxError::InvalidInput)
 }
 
 /// Writes `struct sched_param { int sched_priority; }` to user memory.
@@ -5837,17 +5813,6 @@ fn write_sched_param(param_ptr: usize, priority: usize) -> AxResult<()> {
     let pcb = current_pcb();
     let guard = pcb.lock();
     write_user_bytes(&guard, param_ptr, &(priority as i32).to_le_bytes())
-}
-
-/// Maps a real-time priority (`1..=99`) onto a CFS nice value (`0..=-20`).
-///
-/// CFS has no notion of real-time priorities; mapping them onto the same
-/// weight scale is what makes `sched_setscheduler(SCHED_FIFO)` actually change
-/// scheduling order — a higher RT priority yields a smaller nice, hence a
-/// larger CPU share.
-fn rt_priority_to_nice(priority: usize) -> isize {
-    let p = priority.clamp(1, SCHED_RT_PRIORITY_MAX);
-    -((((p - 1) * 20) / (SCHED_RT_PRIORITY_MAX - 1)) as isize)
 }
 
 /// Target PCB of a `setpriority()`/`getpriority()` call.
@@ -5886,49 +5851,69 @@ fn apply_current_nice(nice: isize) -> isize {
     nice
 }
 
-/// Validates and records `policy`/`priority`, and applies the resulting CFS
-/// weight to the calling task.
-///
-/// `pid` is accepted as 0 (current thread), the calling thread's tid or the
-/// process' tgid: the scheduler weights threads (not groups), and the call is
-/// always applied to the caller. The priority is clamped into the policy's
-/// range instead of being rejected, which keeps `pthread_setschedparam
-/// (pthread_self(), SCHED_FIFO, {0})` (used by several test programs to probe
-/// privileges) working.
-fn set_sched_policy(policy: usize, param_ptr: usize) -> AxResult<isize> {
-    if !sched_policy_valid(policy) {
+const RESET_ON_FORK: usize = 0x4000_0000;
+
+fn scheduling_target(pid: usize) -> AxResult<Arc<axstd::sync::Mutex<ProcessControlBlock>>> {
+    match pid as i32 {
+        value if value < 0 => Err(AxError::InvalidInput),
+        0 => Ok(current_pcb()),
+        tid => process::process_manager().lock().get(tid as usize)
+            .ok_or_else(|| linux_err(LinuxError::ESRCH)),
+    }
+}
+
+fn update_schedule(pid: usize, policy: Option<usize>, param_ptr: usize) -> AxResult<isize> {
+    if (pid as i32) < 0 || param_ptr == 0 { return Err(AxError::InvalidInput); }
+    let priority = read_sched_param(param_ptr)?;
+    let target = scheduling_target(pid)?;
+    let euid = current_pcb().lock().model.cred.euid;
+    let mut thread = target.lock();
+    let model = &mut thread.model;
+    let old = model.scheduling;
+    let reset = policy.map_or(old.reset_on_fork, |p| p & RESET_ON_FORK != 0);
+    let policy = policy.map_or(old.policy, |p| p & !RESET_ON_FORK);
+    // Deadline scheduling requires runtime/deadline/period via sched_setattr.
+    if !sched_policy_valid(policy) || policy == SCHED_DEADLINE {
         return Err(AxError::InvalidInput);
     }
     let (min, max) = sched_priority_bounds(policy);
-    let priority = read_sched_param(param_ptr)?.clamp(min, max);
-    SCHED_POLICY.store(policy, Ordering::Relaxed);
-    SCHED_PRIORITY.store(priority, Ordering::Relaxed);
-    let nice = match policy {
-        // Only the real-time policies carry a priority that has to be mapped
-        // onto the CFS weight scale; `SCHED_OTHER`/`SCHED_BATCH`/`SCHED_IDLE`
-        // keep the nice value managed by `setpriority()` (Linux does not reset
-        // it when a task switches back to the default policy).
-        SCHED_FIFO | SCHED_RR => rt_priority_to_nice(priority),
-        _ => current_nice() as isize,
-    };
-    apply_current_nice(nice);
+    if !(min..=max).contains(&priority) { return Err(AxError::InvalidInput); }
+    if euid != 0 {
+        let limit = model.rlimits.get(crate::cred::RLIMIT_RTPRIO).unwrap().cur;
+        let nice_limit = model.rlimits.get(crate::cred::RLIMIT_NICE).unwrap().cur;
+        let rt = matches!(policy, SCHED_FIFO | SCHED_RR);
+        if (euid != model.cred.euid && euid != model.cred.uid)
+            || (rt && policy != old.policy && limit == 0)
+            || (rt && priority > usize::from(old.priority) && priority as u64 > limit)
+            || (old.reset_on_fork && !reset)
+            || (old.policy == SCHED_IDLE && policy != SCHED_IDLE && (20 - model.nice) as u64 > nice_limit)
+        { return Err(linux_err(LinuxError::EPERM)); }
+    }
+    let settings = crate::cred::SchedSettings { policy, priority: priority as u8, reset_on_fork: reset };
+    if let Some(task) = model.task_ref.upgrade() {
+        axtask::set_task_policy(&task, settings.class());
+    }
+    model.scheduling = settings;
     Ok(0)
 }
 
-fn sys_setscheduler(_pid: usize, policy: usize, param_ptr: usize) -> AxResult<isize> {
-    set_sched_policy(policy, param_ptr)
+fn sys_setscheduler(pid: usize, policy: usize, param_ptr: usize) -> AxResult<isize> {
+    update_schedule(pid, Some(policy as u32 as usize), param_ptr)
 }
 
-fn sys_setparam(_pid: usize, param_ptr: usize) -> AxResult<isize> {
-    set_sched_policy(SCHED_POLICY.load(Ordering::Relaxed), param_ptr)
+fn sys_setparam(pid: usize, param_ptr: usize) -> AxResult<isize> {
+    update_schedule(pid, None, param_ptr)
 }
 
-fn sys_getscheduler(_pid: usize) -> AxResult<isize> {
-    Ok(SCHED_POLICY.load(Ordering::Relaxed) as isize)
+fn sys_getscheduler(pid: usize) -> AxResult<isize> {
+    let schedule = scheduling_target(pid)?.lock().model.scheduling;
+    Ok((schedule.policy | if schedule.reset_on_fork { RESET_ON_FORK } else { 0 }) as isize)
 }
 
-fn sys_getparam(_pid: usize, param_ptr: usize) -> AxResult<isize> {
-    write_sched_param(param_ptr, SCHED_PRIORITY.load(Ordering::Relaxed))?;
+fn sys_getparam(pid: usize, param_ptr: usize) -> AxResult<isize> {
+    if param_ptr == 0 { return Err(AxError::InvalidInput); }
+    let priority = scheduling_target(pid)?.lock().model.scheduling.priority;
+    write_sched_param(param_ptr, usize::from(priority))?;
     Ok(0)
 }
 
@@ -5946,21 +5931,16 @@ fn sys_get_priority_min(policy: usize) -> AxResult<isize> {
     Ok(sched_priority_bounds(policy).0 as isize)
 }
 
-/// `sched_rr_get_interval(pid, ts)`: the current time slice, as a `timespec`.
-///
-/// CFS has no fixed round-robin interval; report the CFS target latency, which
-/// is what `rt-tests`/`cyclictest` display and what the run queue effectively
-/// hands a task of nice 0 before another task gets a turn.
-fn sys_sched_rr_get_interval(_pid: usize, ts_ptr: usize) -> AxResult<isize> {
-    if ts_ptr == 0 {
-        return Err(AxError::InvalidInput);
-    }
-    /// 10 ms — the CFS `sched_latency` with a handful of runnable tasks.
-    const SCHED_TIME_SLICE_NANOS: i64 = 10_000_000;
-    // `struct timespec { time_t tv_sec; long tv_nsec; }` is two 64-bit words on
-    // both riscv64 and loongarch64.
+/// FIFO has no quantum. RR consumes a fixed quantum of running CPU time.
+fn sys_sched_rr_get_interval(pid: usize, ts_ptr: usize) -> AxResult<isize> {
+    let policy = scheduling_target(pid)?.lock().model.scheduling.policy;
+    let ns: u64 = match policy {
+        SCHED_FIFO => 0,
+        SCHED_RR => axtask::RR_INTERVAL_NS,
+        _ => axhal::time::NANOS_PER_SEC / axconfig::TICKS_PER_SEC as u64,
+    };
     let mut buf = [0u8; 16];
-    buf[8..16].copy_from_slice(&SCHED_TIME_SLICE_NANOS.to_le_bytes());
+    buf[8..].copy_from_slice(&ns.to_le_bytes());
     let pcb = current_pcb();
     let guard = pcb.lock();
     write_user_bytes(&guard, ts_ptr, &buf)?;

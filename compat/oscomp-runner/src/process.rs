@@ -1157,6 +1157,16 @@ impl Default for FdTable {
 // Global Process Manager
 // ============================================================
 
+/// Publish a weak scheduler handle before the thread enters its run queue.
+pub fn spawn_user_task(mut task: axtask::TaskInner, pcb: &Arc<Mutex<ProcessControlBlock>>) {
+    task.set_nice(pcb.lock().model.nice as isize);
+    axtask::spawn_task_with(task, |task_ref| {
+        let mut process = pcb.lock();
+        axtask::set_task_policy(task_ref, process.model.scheduling.class());
+        process.model.task_ref = Arc::downgrade(task_ref);
+    });
+}
+
 impl ProcessControlBlock {
     /// Final status of a leader whose members have finished exit cleanup.
     pub(crate) fn wait_status(&self) -> Option<(i32, usize)> {

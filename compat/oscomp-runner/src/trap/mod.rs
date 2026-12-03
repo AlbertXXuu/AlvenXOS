@@ -9,7 +9,7 @@ use crate::syscall::syscall_dispatch;
 use crate::task::{
     SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, check_fatal_signals, check_signals_of_current,
     current_add_signal, current_trap_cx, current_trap_cx_user_va, current_user_token,
-    deliver_signal, exit_current_and_run_next_by_signal, suspend_current_and_run_next,
+    deliver_signal, exit_current_and_run_next_by_signal,
 };
 use crate::timer::{check_timer, set_next_trigger};
 
@@ -309,8 +309,8 @@ pub fn trap_handler() -> ! {
                 // `nanosleep`) and advance the scheduler's tick. Interrupts are
                 // disabled here, as required.
                 check_timer();
-                // Give the woken tasks a chance to run.
-                suspend_current_and_run_next();
+                // A timer IRQ is preemption, not a voluntary FIFO/RR yield.
+                axtask::preempt_if_pending();
                 // 维度三：这一 tick 是"用户态被 timer 打断"的，记到当前进程的
                 // utime 上（100 Hz，与 times(2)/getrusage(2) 的口径一致）。
                 crate::task::account_cpu_time(true, 1);

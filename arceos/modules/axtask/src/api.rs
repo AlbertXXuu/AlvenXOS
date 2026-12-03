@@ -159,9 +159,36 @@ pub fn on_timer_tick() {
     current_run_queue::<NoOp>().scheduler_timer_tick();
 }
 
+/// Non-owning handle used by a PCB to address its scheduled task.
+pub type WeakTaskRef = alloc::sync::Weak<AxTask>;
+
+/// Ready-queue class. Higher realtime priorities run before lower ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskPolicy {
+    #[default]
+    Fair,
+    Idle,
+    Fifo(u8),
+    RoundRobin(u8),
+}
+
+pub const RR_INTERVAL_NS: u64 = 100_000_000;
+
+/// Apply a policy to a particular thread, including when it is runnable.
+#[cfg(feature = "sched-cfs")]
+pub fn set_task_policy(task: &AxTaskRef, policy: TaskPolicy) {
+    crate::run_queue::set_task_policy(task, policy);
+}
+
 /// Adds the given task to the run queue, returns the task reference.
 pub fn spawn_task(task: TaskInner) -> AxTaskRef {
+    spawn_task_with(task, |_| {})
+}
+
+/// Install a PCB binding before the new task can start executing.
+pub fn spawn_task_with(task: TaskInner, bind: impl FnOnce(&AxTaskRef)) -> AxTaskRef {
     let task_ref = task.into_arc();
+    bind(&task_ref);
     select_run_queue::<NoPreemptIrqSave>(&task_ref).add_task(task_ref.clone());
     task_ref
 }
@@ -200,6 +227,12 @@ where
 /// [CFS]: https://en.wikipedia.org/wiki/Completely_Fair_Scheduler
 pub fn set_priority(prio: isize) -> bool {
     current_run_queue::<NoPreemptIrqSave>().set_current_priority(prio)
+}
+
+/// Honor a scheduler decision after a user-mode timer interrupt.
+pub fn preempt_if_pending() {
+    #[cfg(feature = "preempt")]
+    TaskInner::current_check_preempt_pending();
 }
 
 /// Check for a runnable peer at a safe return-to-user boundary.

@@ -257,7 +257,7 @@ fn run_elf_test_inner(
         axconfig::TASK_STACK_SIZE,
     );
     task.init_task_ext(crate::TaskExtImpl::new(pid, true));
-    axtask::spawn_task(task);
+    process::spawn_user_task(task, &pcb);
 
     // Wait for the test to complete by *blocking* on the PCB's wait queue
     // instead of spinning on `yield_now()`: `process::on_process_exit()` (via

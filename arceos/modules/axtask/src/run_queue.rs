@@ -180,6 +180,29 @@ pub(crate) fn select_run_queue<G: BaseGuard>(task: &AxTaskRef) -> AxRunQueueRef<
     }
 }
 
+#[cfg(feature = "sched-cfs")]
+pub(crate) fn set_task_policy(task: &AxTaskRef, policy: crate::TaskPolicy) {
+    let _guard = kernel_guard::NoPreemptIrqSave::new();
+    loop {
+        #[cfg(feature = "smp")]
+        let cpu = task.cpu_id() as usize;
+        #[cfg(not(feature = "smp"))]
+        let cpu = this_cpu_id();
+        #[cfg(feature = "smp")]
+        let rq = get_run_queue(cpu);
+        #[cfg(not(feature = "smp"))]
+        // The guard pins the current CPU and disables interrupts.
+        let rq = unsafe { RUN_QUEUE.current_ref_raw() };
+        let mut scheduler = rq.scheduler.lock();
+        #[cfg(feature = "smp")]
+        if task.cpu_id() as usize != cpu { continue; }
+        let runnable = scheduler.change_policy(task, policy);
+        #[cfg(feature = "preempt")]
+        if runnable && cpu == this_cpu_id() { crate::current().set_preempt_pending(true); }
+        break;
+    }
+}
+
 /// [`AxRunQueue`] represents a run queue for global system or a specific CPU.
 pub(crate) struct AxRunQueue {
     /// The ID of the CPU this run queue is associated with.
@@ -242,6 +265,10 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
         let nice = task.nice();
         let mut scheduler = self.inner.scheduler.lock();
         scheduler.add_task(task.clone());
+        #[cfg(all(feature = "sched-cfs", feature = "preempt"))]
+        if self.inner.cpu_id == this_cpu_id() && task.class_rank() > crate::current().as_task_ref().class_rank() {
+            crate::current().set_preempt_pending(true);
+        }
         // The scheduler starts every task at nice 0; propagate the value the
         // creator stored on the task (`TaskInner::set_nice`) so that a child
         // inherits its parent's weight. `set_priority` is the only weighting
@@ -260,6 +287,8 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
     /// This function does nothing if the task is not in [`TaskState::Blocked`],
     /// which means the task is already unblocked by other cores.
     pub fn unblock_task(&mut self, task: AxTaskRef, resched: bool) {
+        #[cfg(all(feature = "sched-cfs", feature = "preempt"))]
+        let resched = resched || task.class_rank() > crate::current().as_task_ref().class_rank();
         let task_id_name = task.id_name();
         // Try to change the state of the task from `Blocked` to `Ready`,
         // if successful, the task will be put into this run queue,
@@ -516,6 +545,8 @@ impl AxRunQueue {
             if current_state == TaskState::Blocked {
                 scheduler.place_waking_task(&task);
             }
+            #[cfg(feature = "sched-cfs")]
+            let preempt = preempt && current_state == TaskState::Running;
             scheduler.put_prev_task(task, preempt);
             true
         } else {

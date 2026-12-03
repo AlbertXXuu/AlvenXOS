@@ -620,6 +620,29 @@ pub enum StopKind {
 // 挂在 PCB 上的"进程模型"状态包
 // ============================================================
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SchedSettings {
+    pub policy: usize,
+    pub priority: u8,
+    pub reset_on_fork: bool,
+}
+
+impl SchedSettings {
+    pub fn class(self) -> axtask::TaskPolicy {
+        match self.policy {
+            1 => axtask::TaskPolicy::Fifo(self.priority),
+            2 => axtask::TaskPolicy::RoundRobin(self.priority),
+            5 => axtask::TaskPolicy::Idle,
+            _ => axtask::TaskPolicy::Fair,
+        }
+    }
+
+    fn for_child(self) -> Self {
+        if self.reset_on_fork && matches!(self.policy, 1 | 2) { return Self::default(); }
+        Self { reset_on_fork: false, ..self }
+    }
+}
+
 /// 一个进程（线程）的全部"模型侧"状态。
 ///
 /// 单独打包成一个结构而不是把十几个字段摊进 [`crate::process::ProcessControlBlock`]，
@@ -641,6 +664,8 @@ pub struct ProcModel {
     pub subreaper: bool,
     /// `nice` 值（-20..=19）。只做记账与上报，不改变 axtask 的调度。
     pub nice: i32,
+    pub scheduling: SchedSettings,
+    pub task_ref: axtask::WeakTaskRef,
     /// `prctl(PR_SET_DUMPABLE)`：影响 `/proc/<pid>` 的可读性，本项目只记录。
     pub dumpable: bool,
     /// `prctl(PR_SET_PDEATHSIG)`：父进程退出时给自己发的信号。
@@ -680,6 +705,8 @@ impl Default for ProcModel {
             suite_root: None,
             subreaper: false,
             nice: 0,
+            scheduling: SchedSettings::default(),
+            task_ref: axtask::WeakTaskRef::new(),
             dumpable: true,
             pdeath_signal: 0,
             stop_signal: 0,
@@ -716,7 +743,9 @@ impl ProcModel {
             session: self.session.clone(),
             suite_root: self.suite_root,
             subreaper: self.subreaper,
-            nice: self.nice,
+            nice: if self.scheduling.reset_on_fork { self.nice.max(0) } else { self.nice },
+            scheduling: self.scheduling.for_child(),
+            task_ref: axtask::WeakTaskRef::new(),
             dumpable: self.dumpable,
             pdeath_signal: self.pdeath_signal,
             stop_signal: 0,
@@ -741,6 +770,8 @@ impl ProcModel {
             suite_root: self.suite_root,
             subreaper: self.subreaper,
             nice: self.nice,
+            scheduling: self.scheduling,
+            task_ref: self.task_ref.clone(),
             dumpable: self.dumpable,
             pdeath_signal: self.pdeath_signal,
             stop_signal: 0,

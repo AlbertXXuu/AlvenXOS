@@ -429,6 +429,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
             let utime = guard.model.utime_ticks;
             let stime = guard.model.stime_ticks;
             let nice = guard.model.nice;
+            let schedule = guard.model.scheduling;
             let starttime = guard.model.start_ticks;
             let (ctty, fg) = {
                 let session = guard.model.session.lock();
@@ -440,7 +441,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                 "{pid} ({comm}) {st} {ppid} {pgrp} {sid} {ctty} {fg} 0 0 0 0 0 \
                  {utime} {stime} 0 0 {prio} {nice} {threads} 0 {starttime} \
                  {vsize} {rss} 18446744073709551615 0 0 {stack} 0 0 {pending} \
-                 {blocked} 0 0 0 0 0 17 0 0 0 0 {heap} {brk} {heap} {args} {args} \
+                 {blocked} 0 0 0 0 0 17 0 {rt} {policy} 0 {heap} {brk} {heap} {args} {args} \
                  {args} {args} 0",
                 pid = pid,
                 comm = comm,
@@ -452,7 +453,9 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                 fg = fg,
                 utime = utime,
                 stime = stime,
-                prio = 20 + nice,
+                prio = if schedule.priority > 0 { -1 - i32::from(schedule.priority) } else { 20 + nice },
+                rt = schedule.priority,
+                policy = schedule.policy,
                 nice = nice,
                 threads = threads,
                 starttime = starttime,
