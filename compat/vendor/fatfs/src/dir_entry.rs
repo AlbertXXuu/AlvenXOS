@@ -610,7 +610,37 @@ impl<'a, IO: ReadWriteSeek, TP, OCC: OemCpConverter> DirEntry<'a, IO, TP, OCC> {
         self.data.first_cluster(self.fs.fat_type())
     }
 
-    fn editor(&self) -> DirEntryEditor {
+    /// Position of the short directory entry in the volume.
+    #[must_use]
+    pub fn position(&self) -> u64 { self.entry_pos }
+
+    /// Change the access date and modification time of an existing entry.
+    pub fn set_times(&self, accessed: Option<Date>, modified: Option<DateTime>) -> Result<(), Error<IO::Error>> {
+        let mut editor = self.editor();
+        if let Some(date) = accessed { editor.set_accessed(date); }
+        if let Some(time) = modified { editor.set_modified(time); }
+        editor.flush(self.fs)?;
+        Ok(())
+    }
+
+    /// Persist the FAT read-only attribute; preserve all other directory fields.
+    pub fn set_read_only(&self, value: bool) -> Result<(), Error<IO::Error>> {
+        let mut editor = self.editor();
+        editor.data.attrs.set(FileAttributes::READ_ONLY, value);
+        editor.dirty = true;
+        editor.flush(self.fs)?;
+        Ok(())
+    }
+
+    pub(crate) fn replace_with(&self, source: &Self) -> Result<(), Error<IO::Error>> {
+        let mut editor = self.editor();
+        editor.data = source.data.renamed(*self.data.name());
+        editor.dirty = true;
+        editor.flush(self.fs)?;
+        Ok(())
+    }
+
+    pub(crate) fn editor(&self) -> DirEntryEditor {
         DirEntryEditor::new(self.data.clone(), self.entry_pos)
     }
 

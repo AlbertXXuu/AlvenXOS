@@ -1192,7 +1192,7 @@ impl FileSystem {
         Ok(())
     }
 
-    fn vfat_path<'a>(&self, path: &'a str) -> Option<(&crate::vfat::Volume, &'a str)> {
+    pub fn vfat_path<'a>(&self, path: &'a str) -> Option<(&crate::vfat::Volume, &'a str)> {
         let mount = self.0.as_deref()?;
         let volume = mount.vfat.as_ref()?;
         let rest = path.strip_prefix(mount.path.as_str())?;
@@ -1342,8 +1342,13 @@ impl FileSystem {
     /// Regular and special inodes own their timestamps. Directory and symlink
     /// namespace entries store them with the other overlay attributes.
     pub fn set_times(&self, path: &str, update: &TimeUpdate, cred: &crate::cred::Cred) -> AxResult {
-        self.require_overlay_mutation()?;
+        self.require_writable()?;
         let _attributes = self.attribute_lock().lock();
+        if let Some((volume, relative)) = self.vfat_path(path) {
+            let mut meta = self.metadata(path).ok_or(AxError::NotFound)?;
+            update.apply(&mut meta, InodeFlags::default(), cred)?;
+            return volume.set_times(relative, update);
+        }
         let symlink = self.symlink_metadata(path);
         if symlink.is_none() {
             if let Some(file) = self.open_file(path) { return file.set_times(update, cred); }
@@ -1365,18 +1370,18 @@ impl FileSystem {
 
     pub fn metadata(&self, path: &str) -> Option<Meta> {
         if let Some((volume, relative)) = self.vfat_path(path) {
-            let (is_dir, size) = volume.metadata(relative)?;
+            let (is_dir, size, readonly, ino, times) = volume.metadata(relative)?;
             return Some(Meta {
-                times: FileTimes::default(),
+                times,
                 size,
                 is_dir,
-                mode: match (is_dir, volume.writable()) {
+                mode: match (is_dir, !readonly) {
                     (true, true) => 0o040755,
                     (true, false) => 0o040555,
                     (false, true) => 0o100644,
                     (false, false) => 0o100444,
                 },
-                ino: hash_path(path),
+                ino,
                 blocks: size.div_ceil(512),
                 uid: 0,
                 gid: 0,
@@ -1464,8 +1469,17 @@ impl FileSystem {
     }
 
     pub fn change_attr(&self, path: &str, change: AttrChange, cred: &crate::cred::Cred) -> AxResult {
-        self.require_overlay_mutation()?;
+        self.require_writable()?;
         let _attributes = self.attribute_lock().lock();
+        if let Some((volume, relative)) = self.vfat_path(path) {
+            let mut meta = self.metadata(path).ok_or(AxError::NotFound)?;
+            change.apply(&mut meta, cred)?;
+            return match change {
+                AttrChange::Mode(mode) => volume.chmod(relative, mode),
+                AttrChange::Ownership { .. } if meta.uid == 0 && meta.gid == 0 => Ok(()),
+                _ => Err(LinuxError::EPERM.into()),
+            };
+        }
         if let Some(mut link) = self.symlink_metadata(path) {
             if matches!(change, AttrChange::Mode(_)) { return Err(AxError::OperationNotSupported); }
             change.apply(&mut link, cred)?;

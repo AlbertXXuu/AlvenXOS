@@ -59,8 +59,9 @@ spin = "0.9"
 shlex = { version = "1.3.0", default-features = false }
 page_table_multiarch = "0.5.5"
 
-[target.'cfg(target_arch = "riscv64")'.dependencies]
 chrono = { version = "0.4", default-features = false }
+
+[target.'cfg(target_arch = "riscv64")'.dependencies]
 sbi-rt = "0.0.3"
 riscv = "0.12"
 

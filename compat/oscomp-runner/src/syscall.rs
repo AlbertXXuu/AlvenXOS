@@ -4995,14 +4995,16 @@ fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<isize> 
             return Err(AxError::NotADirectory);
         }
         path.file_system.check_unlink_parent(&path, &cred)?;
-        path.file_system.require_overlay_mutation()?;
+        path.file_system.require_writable()?;
+        if let Some((volume, rel)) = path.file_system.vfat_path(&path) { volume.remove(rel)?; return Ok(0); }
         if path.file_system.remove_dir(&path) { Ok(0) } else { Err(AxError::DirectoryNotEmpty) }
     } else {
         if is_dir {
             return Err(AxError::IsADirectory);
         }
         path.file_system.check_unlink_parent(&path, &cred)?;
-        path.file_system.require_overlay_mutation()?;
+        path.file_system.require_writable()?;
+        if let Some((volume, rel)) = path.file_system.vfat_path(&path) { volume.remove(rel)?; return Ok(0); }
         if path.file_system.remove_file(&path) { Ok(0) } else { Err(AxError::NotFound) }
     }
 }
@@ -5078,7 +5080,15 @@ fn sys_renameat(
     if memfs::mount_covers_path(&old) || memfs::mount_covers_path(&new) {
         return Err(linux_err(LinuxError::EBUSY));
     }
-    old.file_system.require_overlay_mutation()?;
+    old.file_system.require_writable()?;
+    if let (Some((volume, src)), Some((_, dst))) = (old.file_system.vfat_path(&old), new.file_system.vfat_path(&new)) {
+        let cred = pcb.lock().model.cred.clone();
+        let _attributes = old.file_system.attribute_lock().lock();
+        old.file_system.check_special_parent(&old, &cred, true)?;
+        new.file_system.check_special_parent(&new, &cred, true)?;
+        volume.rename(src, dst)?;
+        return Ok(0);
+    }
     if old.file_system.special_node(&old).is_some() || new.file_system.special_node(&new).is_some() {
         let cred = pcb.lock().model.cred.clone();
         old.file_system.check_special_parent(&old, &cred, true)?;
@@ -5266,7 +5276,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, bufsiz: usize) 
 fn change_fd_attr(fd: usize, change: memfs::AttrChange, allow_path: bool) -> AxResult<isize> {
     let entry = fd_entry_of(fd)?;
     if !allow_path && entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
-    entry.file_system.require_overlay_mutation()?;
+    entry.file_system.require_writable()?;
     let cred = current_pcb().lock().model.cred.clone();
     if let Some(node) = &entry.special { node.change_attr(change, &cred)?; }
     else if let Some(file) = &entry.file { file.change_attr(change, &cred)?; }

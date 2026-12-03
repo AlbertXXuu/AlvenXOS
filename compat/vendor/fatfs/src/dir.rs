@@ -411,21 +411,37 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
     /// * `Error::AlreadyExists` will be returned if `dst_path` points to an existing directory entry.
     /// * `Error::Io` will be returned if the underlying storage object returned an I/O error.
     pub fn rename(&self, src_path: &str, dst_dir: &Dir<IO, TP, OCC>, dst_path: &str) -> Result<(), Error<IO::Error>> {
+        self.rename_path(src_path, dst_dir, dst_path, false)
+    }
+
+    /// Rename a file or directory, replacing a regular file or an empty directory.
+    pub fn rename_replace(&self, src_path: &str, dst_dir: &Dir<IO, TP, OCC>, dst_path: &str) -> Result<(), Error<IO::Error>> {
+        self.rename_path(src_path, dst_dir, dst_path, true)
+    }
+
+    /// Look up a directory entry including its FAT attributes.
+    pub fn entry(&self, path: &str) -> Result<DirEntry<'a, IO, TP, OCC>, Error<IO::Error>> {
+        let (name, rest) = split_path(path);
+        if let Some(rest) = rest { return self.find_entry(name, Some(true), None)?.to_dir().entry(rest); }
+        self.find_entry(name, None, None)
+    }
+
+    fn rename_path(&self, src_path: &str, dst_dir: &Dir<IO, TP, OCC>, dst_path: &str, replace: bool) -> Result<(), Error<IO::Error>> {
         trace!("Dir::rename {} {}", src_path, dst_path);
         // traverse source path
         let (src_name, src_rest_opt) = split_path(src_path);
         if let Some(rest) = src_rest_opt {
             let e = self.find_entry(src_name, Some(true), None)?;
-            return e.to_dir().rename(rest, dst_dir, dst_path);
+            return e.to_dir().rename_path(rest, dst_dir, dst_path, replace);
         }
         // traverse destination path
         let (dst_name, dst_rest_opt) = split_path(dst_path);
         if let Some(rest) = dst_rest_opt {
             let e = dst_dir.find_entry(dst_name, Some(true), None)?;
-            return self.rename(src_path, &e.to_dir(), rest);
+            return self.rename_path(src_path, &e.to_dir(), rest, replace);
         }
         // move/rename file
-        self.rename_internal(src_path, dst_dir, dst_path)
+        self.rename_internal(src_path, dst_dir, dst_path, replace)
     }
 
     fn rename_internal(
@@ -433,13 +449,14 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         src_name: &str,
         dst_dir: &Dir<IO, TP, OCC>,
         dst_name: &str,
+        replace: bool,
     ) -> Result<(), Error<IO::Error>> {
         trace!("Dir::rename_internal {} {}", src_name, dst_name);
         // find existing file
         let e = self.find_entry(src_name, None, None)?;
         // check if destionation filename is unused
         let r = dst_dir.check_for_existence(dst_name, None)?;
-        let short_name = match r {
+        let replaced_cluster = match r {
             // destination file already exist
             DirEntryOrShortName::DirEntry(ref dst_e) => {
                 // check if source and destination entry is the same
@@ -447,11 +464,18 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
                     // nothing to do
                     return Ok(());
                 }
-                // destination file exists and it is not the same as source file - fail
-                return Err(Error::AlreadyExists);
+                if !replace { return Err(Error::AlreadyExists); }
+                if e.is_dir() != dst_e.is_dir() { return Err(Error::InvalidInput); }
+                if dst_e.is_dir() && !dst_e.to_dir().is_empty()? { return Err(Error::DirectoryIsNotEmpty); }
+                dst_e.replace_with(&e)?;
+                dst_e.first_cluster()
             }
             // destionation file does not exist, short name has been generated
-            DirEntryOrShortName::ShortName(short_name) => short_name,
+            DirEntryOrShortName::ShortName(short_name) => {
+                // Allocate/publish the new name first, so ENOSPC preserves the old name.
+                dst_dir.write_entry(dst_name, e.data.renamed(short_name))?;
+                None
+            }
         };
         // free long and short name entries
         let mut stream = self.stream.clone();
@@ -464,9 +488,14 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
             stream.seek(SeekFrom::Current(-i64::from(DIR_ENTRY_SIZE)))?;
             data.serialize(&mut stream)?;
         }
-        // save new directory entry
-        let sfn_entry = e.data.renamed(short_name);
-        dst_dir.write_entry(dst_name, sfn_entry)?;
+        if e.is_dir() {
+            let dir = e.to_dir();
+            let mut parent = dir.find_entry("..", Some(true), None)?.editor();
+            let cluster = if dst_dir.stream.is_root_dir() { None } else { dst_dir.stream.first_cluster() };
+            parent.set_first_cluster(cluster, self.fs.fat_type());
+            parent.flush(self.fs)?;
+        }
+        if let Some(cluster) = replaced_cluster { self.fs.free_cluster_chain(cluster)?; }
         Ok(())
     }
 

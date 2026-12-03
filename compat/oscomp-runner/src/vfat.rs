@@ -1,11 +1,36 @@
 //! FAT volumes backed by a bounded block device region.
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use axerrno::{AxError, AxResult, LinuxError};
 use axstd::sync::Mutex;
 use fatfs::{IoBase, IoError, Read, Seek, SeekFrom, Write};
 
 use crate::drivers::blockdev::DiskRegion;
+use crate::memfs::{FileTimes, Timestamp, TimeUpdate};
+use chrono::{Datelike, Timelike};
+
+#[derive(Clone, Copy, Debug)]
+struct Clock;
+
+fn fat_time(time: Timestamp) -> fatfs::DateTime {
+    // FAT stores UTC dates from 1980-01-01 to 2107-12-31.
+    let t = chrono::DateTime::from_timestamp(time.0.clamp(315532800,4354819199),time.1).unwrap();
+    fatfs::DateTime::new(
+        fatfs::Date::new(t.year() as u16,t.month() as u16,t.day() as u16),
+        fatfs::Time::new(t.hour() as u16,t.minute() as u16,t.second() as u16,(t.nanosecond()/1_000_000) as u16),
+    )
+}
+
+fn timestamp(date: fatfs::Date, hour: u16, min: u16, sec: u16) -> Timestamp {
+    let datetime = chrono::NaiveDate::from_ymd_opt(date.year.into(),date.month.into(),date.day.into())
+        .and_then(|d| d.and_hms_opt(hour.into(),min.into(),sec.into()));
+    (datetime.map_or(0,|t| t.and_utc().timestamp()),0)
+}
+
+impl fatfs::TimeProvider for Clock {
+    fn get_current_date_time(&self) -> fatfs::DateTime { fat_time(crate::memfs::timestamp()) }
+    fn get_current_date(&self) -> fatfs::Date { self.get_current_date_time().date }
+}
 
 #[derive(Debug)]
 enum DiskError {
@@ -131,7 +156,8 @@ impl Drop for MountClaim {
 /// The FAT library uses a shared disk cursor and interior mutability. All
 /// operations on a volume run under one lock, including borrowed file handles.
 pub struct Volume {
-    fs: Mutex<fatfs::FileSystem<Storage>>,
+    fs: Mutex<fatfs::FileSystem<Storage, Clock>>,
+    inodes: Mutex<BTreeMap<u64, u64>>,
     writable: bool,
     // Keep the claim until the filesystem and its buffered metadata have been dropped.
     claim: MountClaim,
@@ -165,12 +191,13 @@ impl Volume {
             needs_flush: false,
         };
         let fs =
-            fatfs::FileSystem::new(storage, fatfs::FsOptions::new()).map_err(|err| match err {
+            fatfs::FileSystem::new(storage, fatfs::FsOptions::new().time_provider(Clock)).map_err(|err| match err {
                 fatfs::Error::Io(DiskError::Device(error)) => error,
                 _ => AxError::InvalidInput,
             })?;
         Ok(Self {
             fs: Mutex::new(fs),
+            inodes: Mutex::new(BTreeMap::new()),
             writable,
             claim,
         })
@@ -296,15 +323,84 @@ impl Volume {
         file.flush().map_err(as_fs_error)
     }
 
-    pub fn metadata(&self, path: &str) -> Option<(bool, u64)> {
+    fn inode(&self, position: u64) -> u64 {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(2);
+        *self.inodes.lock().entry(position).or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn metadata(&self, path: &str) -> Option<(bool, u64, bool, u64, FileTimes)> {
+        if path.is_empty() { return Some((true, 512, !self.writable, 1, FileTimes::default())); }
+        let fs = self.fs.lock();
+        let entry = fs.root_dir().entry(path).ok()?;
+        let readonly = !self.writable || entry.attributes().contains(fatfs::FileAttributes::READ_ONLY);
+        let changed = entry.modified();
+        let modify = timestamp(changed.date, changed.time.hour, changed.time.min, changed.time.sec);
+        let times = FileTimes { access: timestamp(entry.accessed(), 0, 0, 0), modify, change: modify };
+        Some((entry.is_dir(), if entry.is_dir() {512} else {entry.len()}, readonly, self.inode(entry.position()), times))
+    }
+
+    pub fn set_times(&self, path: &str, update: &TimeUpdate) -> AxResult {
+        if path.is_empty() { return Err(AxError::OperationNotSupported); }
+        let fs = self.fs.lock();
+        let entry = fs.root_dir().entry(path).map_err(as_fs_error)?;
+        entry.set_times(update.times[0].map(|t| fat_time(t).date), update.times[1].map(fat_time)).map_err(as_fs_error)?;
+        fs.sync().map_err(as_fs_error)
+    }
+
+    pub fn chmod(&self, path: &str, mode: u32) -> AxResult {
+        if mode & 0o7000 != 0 { return Err(LinuxError::EPERM.into()); }
+        if path.is_empty() { return Ok(()); }
+        let fs = self.fs.lock();
+        let entry = fs.root_dir().entry(path).map_err(as_fs_error)?;
+        // Linux FAT ignores changes to permissions the filesystem cannot represent.
+        // This mount uses 0755/0644 for directories/files, plus the FAT read-only bit.
+        let base = if entry.is_dir() {0o755} else {0o644};
+        let perm = mode & base;
+        if !entry.is_dir() && (perm & 0o555) == (base & 0o555) {
+            entry.set_read_only(perm & 0o222 == 0).map_err(as_fs_error)?;
+            fs.sync().map_err(as_fs_error)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, path: &str) -> AxResult {
         let fs = self.fs.lock();
         let root = fs.root_dir();
-        if path.is_empty() || root.open_dir(path).is_ok() {
-            return Some((true, 512));
+        let position = root.entry(path).map_err(as_fs_error)?.position();
+        root.remove(path).map_err(as_fs_error)?;
+        self.inodes.lock().remove(&position);
+        fs.sync().map_err(as_fs_error)
+    }
+
+    pub fn rename(&self, old: &str, new: &str) -> AxResult {
+        let fs = self.fs.lock();
+        let root = fs.root_dir();
+        let source = root.entry(old).map_err(as_fs_error)?;
+        let old_pos = source.position();
+        let ino = self.inode(old_pos);
+        if source.is_dir() {
+            let mut src = old.split('/');
+            let mut dst = new.split('/');
+            if src.all(|part| dst.next().is_some_and(|q| part.eq_ignore_ascii_case(q))) && dst.next().is_some() {
+                return Err(AxError::InvalidInput);
+            }
         }
-        let mut file = root.open_file(path).ok()?;
-        let size = file.seek(SeekFrom::End(0)).ok()?;
-        Some((false, size))
+        let dest_pos = match root.entry(new) {
+            Ok(dest) if dest.position() == old_pos => return Ok(()),
+            Ok(dest) if dest.is_dir() && !source.is_dir() => return Err(AxError::IsADirectory),
+            Ok(dest) if !dest.is_dir() && source.is_dir() => return Err(AxError::NotADirectory),
+            Ok(dest) => Some(dest.position()),
+            Err(fatfs::Error::NotFound) => None,
+            Err(e) => return Err(as_fs_error(e)),
+        };
+        root.rename_replace(old, &root, new).map_err(as_fs_error)?;
+        let new_pos = root.entry(new).map_err(as_fs_error)?.position();
+        let mut inodes = self.inodes.lock();
+        inodes.remove(&old_pos);
+        if let Some(pos) = dest_pos { inodes.remove(&pos); }
+        inodes.insert(new_pos, ino);
+        fs.sync().map_err(as_fs_error)
     }
 
     pub fn read_all(&self, path: &str) -> Option<Vec<u8>> {
