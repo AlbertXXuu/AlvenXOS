@@ -2364,7 +2364,7 @@ const EPOLL_SUPPORTED_EVENTS: u32 = SocketPoll::READ
     | SocketPoll::ERROR
     | SocketPoll::HANG_UP
     | SocketPoll::READ_HANG_UP
-    | 0x0002 // EPOLLPRI
+    | POLLPRI as u32
     | EPOLLET
     | EPOLLONESHOT;
 
@@ -3594,12 +3594,15 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
     let follow = flags & O_NOFOLLOW == 0 && !exclusive;
     let memfs::ResolvedPath { name: path, file_system } = resolve_at_with(dirfd, &path, follow)?;
-    if !follow && file_system.read_link(&path).is_some() {
+    if let Some(target) = (!follow).then(|| file_system.read_link(&path)).flatten() {
         if exclusive { return Err(AxError::AlreadyExists); }
         if flags & process::O_PATH == 0 { return Err(linux_err(LinuxError::ELOOP)); }
         if flags & O_DIRECTORY != 0 { return Err(AxError::NotADirectory); }
-        let fd = pcb.lock().fd_table.lock().alloc_fs_entry(flags, path, FdKind::File, file_system);
-        return fd.map(|n| n as isize).ok_or(AxError::TooManyOpenFiles);
+        let guard = pcb.lock();
+        let mut table = guard.fd_table.lock();
+        let fd = table.alloc_fs_entry(flags, path, FdKind::File, file_system).ok_or(AxError::TooManyOpenFiles)?;
+        table.get_mut(fd).unwrap().link_target = Some(Arc::from(target.as_str()));
+        return Ok(fd as isize);
     }
 
     let kind = match path.as_str() {
@@ -4950,11 +4953,26 @@ fn sys_symlinkat(target_ptr: usize, newdirfd: usize, linkpath_ptr: usize) -> AxR
 
 /// sys_readlinkat: Read value of a symbolic link.
 fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, bufsiz: usize) -> AxResult<isize> {
+    let bufsiz = bufsiz as i32;
+    if bufsiz <= 0 { return Err(AxError::InvalidInput); }
+    let bufsiz = bufsiz as usize;
     let pcb = current_pcb();
     let path = {
         let guard = pcb.lock();
         read_user_string(&guard, path_ptr, 4096)?
     };
+    if path.is_empty() {
+        if dirfd as i32 == AT_FDCWD { return Err(AxError::NotFound); }
+        let guard = pcb.lock();
+        let table = guard.fd_table.lock();
+        if table.get_socket(dirfd).is_some() { return Err(AxError::NotFound); }
+        let entry = table.get(dirfd).ok_or(AxError::BadFileDescriptor)?;
+        let target = entry.link_target.clone().ok_or(AxError::NotFound)?;
+        drop(table);
+        let count = target.len().min(bufsiz);
+        write_user_bytes(&guard, buf_ptr, &target.as_bytes()[..count])?;
+        return Ok(count as isize);
+    }
     let path = resolve_at_nofollow(dirfd, &path)?;
 
     let proc_fd_target = crate::procfs::fd_link(&pcb.lock(), &path);
@@ -7403,6 +7421,7 @@ fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: usize) -> A
 // eventfd、timerfd、signalfd）都通过 [`fd_readiness`] 统一判定。
 
 const POLLIN: i16 = 0x001;
+const POLLPRI: i16 = 0x002;
 const POLLOUT: i16 = 0x004;
 const POLLERR: i16 = 0x008;
 const POLLHUP: i16 = 0x010;
@@ -7517,109 +7536,70 @@ fn poll_once(pcb: &Arc<Mutex<ProcessControlBlock>>, fds: &mut [PollFd]) -> usize
     ready
 }
 
-/// Wait for readiness, a deadline, or an interrupting signal or group exit.
-fn poll_wait(fds: &mut [PollFd], deadline_ms: Option<u64>) -> AxResult<usize> {
+/// The sixth pselect6 argument points to a kernel signal-set pointer and its size.
+fn sys_select(nfds: usize, rfds: usize, wfds: usize, efds: usize, timeout_ptr: usize, mask_arg: usize)
+    -> AxResult<isize>
+{
+    let nfds = nfds as i32;
+    if nfds < 0 { return Err(AxError::InvalidInput); }
+    let nfds = (nfds as usize).min(process::MAX_FD);
+    let bytes = nfds.div_ceil(usize::BITS as usize) * size_of::<usize>();
     let pcb = current_pcb();
-    loop {
-        let n = poll_once(&pcb, fds);
-        if n > 0 {
-            return Ok(n);
-        }
-        if let Some(d) = deadline_ms {
-            if now_ms() >= d {
-                return Ok(0);
-            }
-        }
-        if crate::task::pending_group_exit_code().is_some()
-            || crate::task::has_interrupting_signal()
-        {
-            return Err(linux_err(LinuxError::EINTR));
-        }
-        axtask::sleep(core::time::Duration::from_millis(5));
-    }
-}
-
-/// `pselect6(2)`：把三个 `fd_set` 转成 `pollfd` 数组，复用同一套等待。
-fn sys_select(
-    nfds: usize,
-    rfds: usize,
-    wfds: usize,
-    efds: usize,
-    timeout_ptr: usize,
-    _sigmask: usize,
-) -> AxResult<isize> {
-    let nfds = nfds.min(1024);
-    let timeout_ms: isize = if timeout_ptr == 0 {
-        -1
-    } else {
-        let d = read_timespec(timeout_ptr)?;
-        d.as_millis() as isize
+    let (mask, size) = if mask_arg == 0 { (0, 0) } else {
+        let raw = read_user_vec(&pcb.lock(), mask_arg, 2 * size_of::<usize>())?;
+        (usize::from_le_bytes(raw[..8].try_into().unwrap()), usize::from_le_bytes(raw[8..].try_into().unwrap()))
     };
-    let (r, w, e) = {
-        let pcb = current_pcb();
-        let guard = pcb.lock();
-        let zero = alloc::vec![0u8; 128];
-        (
-            if rfds != 0 { read_user_vec(&guard, rfds, 128)? } else { zero.clone() },
-            if wfds != 0 { read_user_vec(&guard, wfds, 128)? } else { zero.clone() },
-            if efds != 0 { read_user_vec(&guard, efds, 128)? } else { zero },
-        )
+    let deadline = if timeout_ptr == 0 { None } else {
+        Some(axhal::time::monotonic_time().saturating_add(read_timespec(timeout_ptr)?))
     };
-    let mut fds: Vec<PollFd> = Vec::new();
-    for fd in 0..nfds {
-        let bit = 1u8 << (fd % 8);
-        let mut ev = 0i16;
-        if r[fd / 8] & bit != 0 {
-            ev |= POLLIN;
-        }
-        if w[fd / 8] & bit != 0 {
-            ev |= POLLOUT;
-        }
-        if e[fd / 8] & bit != 0 {
-            ev |= POLLERR;
-        }
-        if ev != 0 {
-            fds.push(PollFd { fd: fd as i32, events: ev, revents: 0 });
-        }
-    }
-    let deadline = if timeout_ms < 0 {
-        None
-    } else {
-        Some(now_ms() + timeout_ms as u64)
-    };
-    let n = poll_wait(&mut fds, deadline)?;
-
-    // 写回：只保留"就绪"的位（Linux 的 select 语义）。
-    let mut r2 = [0u8; 128];
-    let mut w2 = [0u8; 128];
-    let mut e2 = [0u8; 128];
-    for p in &fds {
-        let fd = p.fd as usize;
-        let bit = 1u8 << (fd % 8);
-        if p.revents & (POLLIN | POLLHUP) != 0 {
-            r2[fd / 8] |= bit;
-        }
-        if p.revents & POLLOUT != 0 {
-            w2[fd / 8] |= bit;
-        }
-        if p.revents & POLLERR != 0 {
-            e2[fd / 8] |= bit;
-        }
-    }
-    let pcb = current_pcb();
+    let pointers = [rfds, wfds, efds];
     let guard = pcb.lock();
-    if rfds != 0 {
-        write_user_bytes(&guard, rfds, &r2)?;
+    let mut sets = alloc::vec::Vec::with_capacity(3);
+    for ptr in pointers {
+        sets.push(if ptr == 0 { alloc::vec![0; bytes] } else { read_user_vec(&guard, ptr, bytes)? });
     }
-    if wfds != 0 {
-        write_user_bytes(&guard, wfds, &w2)?;
+    drop(guard);
+    let mut fds = Vec::new();
+    for fd in 0..nfds {
+        let mut events = 0;
+        for (set, flag) in sets.iter().zip([POLLIN, POLLOUT, POLLPRI]) {
+            if set[fd / 8] & (1 << (fd % 8)) != 0 { events |= flag; }
+        }
+        if events != 0 { fds.push(PollFd { fd: fd as i32, events, revents: 0 }); }
     }
-    if efds != 0 {
-        write_user_bytes(&guard, efds, &e2)?;
+    for set in &mut sets { set.fill(0); }
+    let count = with_poll_sigmask(mask, size, || {
+        loop {
+            poll_once(&pcb, &mut fds);
+            let mut ready_bits = 0;
+            for fd in &fds {
+                if fd.revents & POLLNVAL != 0 { return Err(AxError::BadFileDescriptor); }
+                for (index, (request, result)) in [
+                    (POLLIN, POLLIN | POLLHUP | POLLERR),
+                    (POLLOUT, POLLOUT | POLLERR), (POLLPRI, POLLPRI),
+                ].into_iter().enumerate() {
+                    if fd.events & request != 0 && fd.revents & result != 0 {
+                        sets[index][fd.fd as usize / 8] |= 1 << (fd.fd as usize % 8);
+                        ready_bits += 1;
+                    }
+                }
+            }
+            let now = axhal::time::monotonic_time();
+            if ready_bits > 0 || deadline.is_some_and(|d| d <= now) { return Ok(ready_bits); }
+            if crate::task::pending_group_exit_code().is_some() || crate::task::has_interrupting_signal() {
+                return Err(linux_err(LinuxError::EINTR));
+            }
+            let check = now.saturating_add(core::time::Duration::from_millis(5));
+            let wake = deadline.map_or(check, |d| d.min(check));
+            axtask::sleep_until(wake.saturating_add(core::time::Duration::from_nanos(axhal::time::epochoffset_nanos())));
+        }
+    })?;
+    let guard = pcb.lock();
+    for (ptr, set) in pointers.into_iter().zip(sets) {
+        if ptr != 0 { write_user_bytes(&guard, ptr, &set)?; }
     }
-    Ok(n as isize)
+    Ok(count)
 }
-
 
 /// 维度三：把 `brk` / `mmap_top` 写穿到线程组里的每个线程。
 ///

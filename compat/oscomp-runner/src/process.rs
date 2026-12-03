@@ -359,6 +359,8 @@ pub struct FdEntry {
     /// Regular overlay files remain open independently of their names.
     pub file: Option<crate::memfs::FileHandle>,
     pub proc_snapshot: Option<Arc<Vec<u8>>>,
+    /// Immutable contents of a symlink opened with O_PATH | O_NOFOLLOW.
+    pub link_target: Option<Arc<str>>,
     pub directory_flags: Option<Arc<Mutex<crate::memfs::DirectoryFlags>>>,
 }
 
@@ -376,6 +378,7 @@ impl FdEntry {
             file_system: crate::memfs::FileSystem::default(),
             file: None,
             proc_snapshot: None,
+            link_target: None,
             directory_flags: None,
             special: None,
             mount_writer: None,
@@ -467,6 +470,7 @@ impl FdEntry {
             shared_status: self.shared_status.clone(),
             file: self.file.clone(),
             proc_snapshot: self.proc_snapshot.clone(),
+            link_target: self.link_target.clone(),
             directory_flags: self.directory_flags.clone(),
         }
     }
