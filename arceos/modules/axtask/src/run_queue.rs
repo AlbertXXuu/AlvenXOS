@@ -289,7 +289,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
     pub fn unblock_task(&mut self, task: AxTaskRef, resched: bool) {
         #[cfg(all(feature = "sched-cfs", feature = "preempt"))]
         let resched = resched || task.class_rank() > crate::current().as_task_ref().class_rank();
-        let task_id_name = task.id_name();
+        let task_id = task.id();
         // Try to change the state of the task from `Blocked` to `Ready`,
         // if successful, the task will be put into this run queue,
         // otherwise, the task is already unblocked by other cores.
@@ -301,7 +301,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
         {
             // Since now, the task to be unblocked is in the `Ready` state.
             let cpu_id = self.inner.cpu_id;
-            debug!("task unblock: {} on run_queue {}", task_id_name, cpu_id);
+            debug!("task unblock: {} on run_queue {}", task_id.as_u64(), cpu_id);
             // Note: when the task is unblocked on another CPU's run queue,
             // we just ingiore the `resched` flag.
             if resched && cpu_id == this_cpu_id() {

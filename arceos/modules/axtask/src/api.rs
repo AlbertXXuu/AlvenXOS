@@ -338,6 +338,13 @@ pub fn exit(exit_code: i32) -> ! {
 /// It runs an infinite loop that keeps calling [`yield_now()`].
 pub fn run_idle() -> ! {
     loop {
+        // RISC-V WFI wakes on an individually enabled pending interrupt even
+        // with SIE clear. Keep the final run-queue check atomic with WFI: a
+        // timer interrupt consumed in between would leave a ready task asleep
+        // until the following timer tick. Each task restores its own IRQ state
+        // when the scheduler switches back to it.
+        #[cfg(all(target_arch = "riscv64", feature = "irq"))]
+        let _irq = kernel_guard::IrqSave::new();
         yield_now();
         debug!("idle task: waiting for IRQs...");
         #[cfg(feature = "irq")]

@@ -5751,9 +5751,14 @@ fn sys_clock_getres(clockid: usize, tp_ptr: usize) -> AxResult<isize> {
 pub(crate) fn read_timespec(ptr: usize) -> AxResult<core::time::Duration> {
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let raw = read_user_vec(&guard, ptr, 16)?;
-    let secs = i64::from_le_bytes(raw[0..8].try_into().unwrap());
-    let nsecs = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let mut raw = [0u8; 16];
+    crate::uaccess::check_user_range(ptr, raw.len())?;
+    let mut aspace = guard.aspace.lock();
+    let start = VirtAddr::from_usize(ptr);
+    prepare_user_buffer(&mut aspace, start, raw.len(), MappingFlags::READ)?;
+    aspace.read(start, &mut raw)?;
+    let secs = i64::from_le_bytes(raw[..8].try_into().unwrap());
+    let nsecs = i64::from_le_bytes(raw[8..].try_into().unwrap());
     if secs < 0 || !(0..1_000_000_000).contains(&nsecs) {
         return Err(AxError::InvalidInput);
     }
@@ -7952,6 +7957,12 @@ fn sys_select(nfds: usize, rfds: usize, wfds: usize, efds: usize, timeout_ptr: u
     }
     for set in &mut sets { set.fill(0); }
     let count = with_poll_sigmask(mask, size, || {
+        // Without watched descriptors only a signal or the timeout can wake us.
+        if fds.is_empty() {
+            if let Some(end) = deadline {
+                return interruptible_sleep(end, 0);
+            }
+        }
         loop {
             poll_once(&pcb, &mut fds);
             let mut ready_bits = 0;
