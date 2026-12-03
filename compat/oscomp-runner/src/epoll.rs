@@ -346,18 +346,14 @@ impl Epoll {
         if max == 0 {
             return Err(AxError::InvalidInput);
         }
-        if !self
-            .registrations
-            .lock()
-            .entries
-            .iter()
-            .any(|entry| !entry.delivery.disabled)
-        {
-            return Ok(0);
-        }
-
-        // NIC polling may progress unrelated sockets and must precede both locks.
-        let network_available = net::poll_interfaces().is_ok();
+        let needs_network = {
+            let registry = self.registrations.lock();
+            let mut active = registry.entries.iter().filter(|e| !e.delivery.disabled).peekable();
+            if active.peek().is_none() { return Ok(0); }
+            active.any(|e| matches!(e.target, RegisteredTarget::Socket(_)))
+        };
+        // Polling a pipe, timer, or local socket pair needs no NIC work.
+        let network_available = !needs_network || net::poll_interfaces().is_ok();
         // A concurrently closed socket may poll the NIC in Drop. Objects
         // retired by sampling must be destroyed after the scan lock releases.
         let mut retired_sockets = Vec::new();

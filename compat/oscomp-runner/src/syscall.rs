@@ -2503,7 +2503,7 @@ fn epoll_wait(
     let event_bytes = maxevents.checked_mul(EPOLL_EVENT_SIZE)
         .filter(|&size| size != 0 && size <= i32::MAX as usize)
         .ok_or(AxError::InvalidInput)?;
-    let started = axhal::time::monotonic_time();
+    let deadline = timeout.map(|t| axhal::time::monotonic_time().saturating_add(t));
     let pcb = current_pcb();
     let (epoll, aspace) = {
         let guard = pcb.lock();
@@ -2529,18 +2529,18 @@ fn epoll_wait(
             return Ok(delivered as isize);
         }
 
-        let elapsed = axhal::time::monotonic_time().saturating_sub(started);
-        let tick = core::time::Duration::from_nanos(crate::timer::TICK_INTERVAL_NANOS);
-        let sleep = timeout.map_or(tick, |limit| tick.min(limit.saturating_sub(elapsed)));
-        if sleep.is_zero() {
-            return Ok(0);
-        }
+        let now = axhal::time::monotonic_time();
+        if deadline.is_some_and(|end| end <= now) { return Ok(0); }
+        let poll_at = now.saturating_add(core::time::Duration::from_nanos(crate::timer::TICK_INTERVAL_NANOS));
+        let wake_at = deadline.map_or(poll_at, |end| end.min(poll_at));
         if crate::task::pending_group_exit_code().is_some()
             || crate::task::has_interrupting_signal()
         {
             return Err(linux_err(LinuxError::EINTR));
         }
-        axtask::sleep(sleep);
+        axtask::sleep_until(wake_at.saturating_add(core::time::Duration::from_nanos(
+            axhal::time::epochoffset_nanos(),
+        )));
     }
 }
 
