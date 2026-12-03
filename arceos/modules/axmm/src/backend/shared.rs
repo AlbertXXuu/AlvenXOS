@@ -14,9 +14,24 @@ pub struct SharedPages {
     data: SpinNoIrq<PageData>,
 }
 
+struct Page {
+    frame: PhysAddr,
+    // Truncating a file must not free a frame still installed in a page table.
+    mappings: usize,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        dealloc_frame(self.frame);
+    }
+}
+
 struct PageData {
-    frames: BTreeMap<usize, PhysAddr>,
+    frames: BTreeMap<usize, Page>,
+    // The original file image is dense. Extensions only change the logical
+    // size; file writes and mapping faults materialize individual 4 KiB pages.
     initial: Vec<u8>,
+    file_size: Option<usize>,
 }
 
 impl PageData {
@@ -27,81 +42,178 @@ impl PageData {
         output[count..].fill(0);
     }
 
-    // Visit only resident bytes overlapping the half-open file range.
+    fn allocate_page(&self, offset: usize) -> AxResult<Page> {
+        let frame = alloc_frame(false).ok_or(AxError::NoMemory)?;
+        let target = unsafe {
+            core::slice::from_raw_parts_mut(phys_to_virt(frame).as_mut_ptr(), PAGE_SIZE_4K)
+        };
+        self.copy_initial(offset, target);
+        Ok(Page { frame, mappings: 0 })
+    }
+
     fn resident(&self, start: usize, end: usize, mut visit: impl FnMut(usize, PhysAddr, usize)) {
-        if start >= end { return; }
+        if start >= end {
+            return;
+        }
         let first = start / PAGE_SIZE_4K * PAGE_SIZE_4K;
-        for (&page, &frame) in self.frames.range(first..end) {
-            let from = start.max(page);
-            let to = end.min(page.saturating_add(PAGE_SIZE_4K));
-            visit(from, frame + (from - page), to - from);
+        for (&offset, page) in self.frames.range(first..end) {
+            let from = start.max(offset);
+            let to = end.min(offset.saturating_add(PAGE_SIZE_4K));
+            visit(from, page.frame + (from - offset), to - from);
         }
     }
 
-    fn resize(&mut self, size: usize) -> AxResult {
-        let old = self.initial.len();
-        if old == size { return Ok(()); }
-        if size > old {
-            self.initial.try_reserve(size - old).map_err(|_| AxError::NoMemory)?;
+    fn resize(&mut self, size: usize) {
+        let old = self.file_size.expect("regular file backing");
+        if size < old {
+            self.initial.truncate(size);
+            if self.initial.len() <= self.initial.capacity() / 2 {
+                self.initial.shrink_to_fit();
+            }
+            self.frames
+                .retain(|&offset, page| offset < size || page.mappings != 0);
         }
-        self.initial.resize(size, 0);
-        // The last partial page can have been written beyond EOF through a
-        // mapping. Never expose those bytes when the file is extended.
-        self.resident(size.min(old), old.max(size), |_, frame, len| unsafe {
+        // Include bytes beyond the previous EOF in its final page. A shared
+        // mapping can write there, but extending a file exposes zero bytes.
+        self.resident(size.min(old), size.max(old), |_, frame, len| unsafe {
             core::ptr::write_bytes(phys_to_virt(frame).as_mut_ptr(), 0, len);
         });
+        self.file_size = Some(size);
+    }
+
+    fn prepare_write(&mut self, start: usize, end: usize) -> AxResult {
+        let first = start.max(self.initial.len());
+        if first >= end {
+            return Ok(());
+        }
+        // Acquire every missing page before changing any visible byte. A
+        // failed allocation leaves the existing file and its mappings intact.
+        let mut new_pages = Vec::new();
+        for offset in (first / PAGE_SIZE_4K * PAGE_SIZE_4K..end).step_by(PAGE_SIZE_4K) {
+            if !self.frames.contains_key(&offset) {
+                new_pages.try_reserve(1).map_err(|_| AxError::NoMemory)?;
+                new_pages.push((offset, self.allocate_page(offset)?));
+            }
+        }
+        self.frames.extend(new_pages);
         Ok(())
     }
 }
 
 impl SharedPages {
-    /// Creates an empty, lazy shared backing.
+    /// Creates an empty shared anonymous mapping or System V segment.
     pub fn new() -> Self {
-        Self::from_bytes(Vec::new())
+        Self {
+            data: SpinNoIrq::new(PageData {
+                frames: BTreeMap::new(),
+                initial: Vec::new(),
+                file_size: None,
+            }),
+        }
     }
 
-    /// Reserves the supplied file range without installing any user PTEs.
+    /// Retains the original file image without installing any user PTEs.
     pub fn from_bytes(initial: Vec<u8>) -> Self {
-        Self { data: SpinNoIrq::new(PageData { frames: BTreeMap::new(), initial }) }
+        Self {
+            data: SpinNoIrq::new(PageData {
+                frames: BTreeMap::new(),
+                file_size: Some(initial.len()),
+                initial,
+            }),
+        }
+    }
+
+    /// Counts allocated file blocks in 512-byte units for stat(2).
+    pub fn file_blocks(&self) -> u64 {
+        let data = self.data.lock();
+        let size = data.file_size.expect("regular file backing");
+        let dense = data.initial.len().div_ceil(PAGE_SIZE_4K);
+        let extra = if data.initial.len() == size {
+            0
+        } else {
+            // Exclude cached pages from the original image and any truncated
+            // frames that are still pinned by a user mapping.
+            let prefix = dense.saturating_mul(PAGE_SIZE_4K);
+            if prefix >= size {
+                0
+            } else {
+                data.frames.len()
+                    - data.frames.range(..prefix).count()
+                    - data.frames.range(size..).count()
+            }
+        };
+        (dense + extra) as u64 * (PAGE_SIZE_4K / 512) as u64
     }
 
     /// Reads the current file contents, including bytes dirtied through any mapping.
     pub fn file_bytes(&self, start: usize, count: usize) -> AxResult<Vec<u8>> {
         let data = self.data.lock();
-        let len = count.min(data.initial.len().saturating_sub(start));
+        let len = count.min(
+            data.file_size
+                .expect("regular file backing")
+                .saturating_sub(start),
+        );
         let mut output = Vec::new();
-        if len == 0 { return Ok(output); }
-        output.try_reserve_exact(len).map_err(|_| AxError::NoMemory)?;
-        output.extend_from_slice(&data.initial[start..start + len]);
+        output
+            .try_reserve_exact(len)
+            .map_err(|_| AxError::NoMemory)?;
+        let original = data.initial.get(start..).unwrap_or_default();
+        output.extend_from_slice(&original[..len.min(original.len())]);
+        output.resize(len, 0);
         data.resident(start, start + len, |from, frame, n| unsafe {
-            core::ptr::copy_nonoverlapping(phys_to_virt(frame).as_ptr(), output.as_mut_ptr().add(from - start), n);
+            core::ptr::copy_nonoverlapping(
+                phys_to_virt(frame).as_ptr(),
+                output.as_mut_ptr().add(from - start),
+                n,
+            );
         });
         Ok(output)
     }
 
     /// Writes file bytes and keeps installed user pages immediately coherent.
     pub fn write_file(&self, start: usize, bytes: &[u8]) -> AxResult<usize> {
-        let end = start.checked_add(bytes.len()).ok_or(AxError::InvalidInput)?;
         let mut data = self.data.lock();
-        if end > data.initial.len() { data.resize(end)?; }
-        data.initial[start..end].copy_from_slice(bytes);
+        let size = data.file_size.expect("regular file backing");
+        if bytes.is_empty() {
+            return Ok(size);
+        }
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or(AxError::InvalidInput)?;
+        data.prepare_write(start, end)?;
+        if end > size {
+            data.resize(end);
+        }
+        let dense_end = end.min(data.initial.len());
+        if start < dense_end {
+            data.initial[start..dense_end].copy_from_slice(&bytes[..dense_end - start]);
+        }
         data.resident(start, end, |from, frame, n| unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr().add(from - start), phys_to_virt(frame).as_mut_ptr(), n);
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr().add(from - start),
+                phys_to_virt(frame).as_mut_ptr(),
+                n,
+            );
         });
-        Ok(data.initial.len())
+        Ok(end.max(size))
     }
 
-    /// Updates the length of a mapped regular file.
-    pub fn resize_file(&self, size: usize) -> AxResult { self.data.lock().resize(size) }
+    /// Changes the logical file length and discards storage beyond the new end.
+    pub fn resize_file(&self, size: usize) {
+        self.data.lock().resize(size);
+    }
 
     pub(super) fn read(&self, offset: usize, output: &mut [u8]) {
         let base = offset / PAGE_SIZE_4K * PAGE_SIZE_4K;
         debug_assert!(output.len() <= PAGE_SIZE_4K - (offset - base));
         let data = self.data.lock();
-        if let Some(&frame) = data.frames.get(&base) {
+        if let Some(page) = data.frames.get(&base) {
             unsafe {
-                core::ptr::copy_nonoverlapping(phys_to_virt(frame + (offset - base)).as_ptr(),
-                    output.as_mut_ptr(), output.len());
+                core::ptr::copy_nonoverlapping(
+                    phys_to_virt(page.frame + (offset - base)).as_ptr(),
+                    output.as_mut_ptr(),
+                    output.len(),
+                );
             }
         } else {
             data.copy_initial(offset, output);
@@ -115,36 +227,49 @@ impl SharedPages {
         flags: MappingFlags,
         pt: &mut PageTable,
     ) -> bool {
-        // Key by segment offset, so different virtual addresses can share it.
-        // Hold the lock until the frame is installed so first faults converge.
         let mut data = self.data.lock();
-        if let Some(&frame) = data.frames.get(&offset) {
-            return pt
+        if let Some(stored) = data.frames.get_mut(&offset) {
+            if pt
                 .cursor()
-                .map(page, frame, PageSize::Size4K, flags)
-                .is_ok();
+                .map(page, stored.frame, PageSize::Size4K, flags)
+                .is_err()
+            {
+                return false;
+            }
+            stored.mappings += 1;
+            return true;
         }
-        let Some(frame) = alloc_frame(false) else {
+        let Ok(mut stored) = data.allocate_page(offset) else {
             return false;
         };
-        // Fill the private frame before publishing the PTE or the shared key.
-        let target = unsafe {
-            core::slice::from_raw_parts_mut(phys_to_virt(frame).as_mut_ptr(), PAGE_SIZE_4K)
-        };
-        data.copy_initial(offset, target);
-        if pt.cursor().map(page, frame, PageSize::Size4K, flags).is_err() {
-            dealloc_frame(frame);
+        if pt
+            .cursor()
+            .map(page, stored.frame, PageSize::Size4K, flags)
+            .is_err()
+        {
             return false;
         }
-        data.frames.insert(offset, frame);
+        stored.mappings = 1;
+        data.frames.insert(offset, stored);
         true
     }
-}
 
-impl Drop for SharedPages {
-    fn drop(&mut self) {
-        for &frame in self.data.get_mut().frames.values() {
-            dealloc_frame(frame);
+    pub(super) fn inherit_page(&self, offset: usize) {
+        self.data
+            .lock()
+            .frames
+            .get_mut(&offset)
+            .expect("shared PTE backing")
+            .mappings += 1;
+    }
+
+    pub(super) fn unmap_page(&self, offset: usize) {
+        let mut data = self.data.lock();
+        let beyond_eof = data.file_size.is_some_and(|size| offset >= size);
+        let page = data.frames.get_mut(&offset).expect("shared PTE backing");
+        page.mappings -= 1;
+        if beyond_eof && page.mappings == 0 {
+            data.frames.remove(&offset);
         }
     }
 }

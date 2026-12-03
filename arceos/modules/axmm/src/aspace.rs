@@ -475,7 +475,7 @@ impl AddrSpace {
                     child_cursor
                         .map(page, frame, PageSize::Size4K, child_flags)
                         .map_err(|_| AxError::NoMemory)?;
-                    backend.record_resident(page);
+                    backend.record_inherited_page(page);
                     if !shared {
                         // Account the child PTE even if the next page fails to map.
                         cow::share_frame(frame);

@@ -16,6 +16,7 @@ use axstd::sync::Mutex;
 use axmm::SharedPages;
 use core::fmt::Write;
 use lazyinit::LazyInit;
+use memory_addr::PAGE_SIZE_4K;
 
 pub type Timestamp = (i64, u32);
 
@@ -245,16 +246,6 @@ struct RegularFile {
 }
 
 impl RegularFile {
-    fn ram_data(&mut self) -> AxResult<&mut Vec<u8>> {
-        if let FileData::Ext4(path, _) = &self.data {
-            self.data = FileData::Ram(read_ext4(path).ok_or(AxError::NotFound)?);
-        }
-        let FileData::Ram(data) = &mut self.data else {
-            unreachable!();
-        };
-        Ok(data)
-    }
-
     fn shared_pages(&mut self, may_write: bool) -> AxResult<Arc<SharedPages>> {
         let pages = match &mut self.data {
             FileData::Mapped(pages) => return Ok(pages.clone()),
@@ -275,22 +266,8 @@ impl RegularFile {
         Ok(pages)
     }
 
-    // A regular write or truncate must update pages in existing read-only VMAs too.
-    fn mapped_for_update(&mut self) -> Option<Arc<SharedPages>> {
-        match &self.data {
-            FileData::Mapped(pages) => Some(pages.clone()),
-            FileData::Ext4(_, cache) => {
-                let pages = cache.upgrade()?;
-                self.data = FileData::Mapped(pages.clone());
-                Some(pages)
-            }
-            FileData::Ram(_) => None,
-        }
-    }
-
     fn modified(&mut self, size: usize) {
         self.meta.size = size as u64;
-        self.meta.blocks = self.meta.size.div_ceil(512);
         let now = timestamp();
         self.meta.times.set(None, Some(now), now);
     }
@@ -339,7 +316,14 @@ impl FileHandle {
     }
 
     pub fn metadata(&self) -> Meta {
-        self.0.lock().meta.clone()
+        let file = self.0.lock();
+        let mut meta = file.meta.clone();
+        match &file.data {
+            FileData::Mapped(pages) => meta.blocks = pages.file_blocks(),
+            FileData::Ram(data) => meta.blocks = data.len().div_ceil(PAGE_SIZE_4K) as u64 * (PAGE_SIZE_4K / 512) as u64,
+            FileData::Ext4(_, _) => {}
+        }
+        meta
     }
 
     fn copy_bytes(bytes: &[u8]) -> AxResult<Vec<u8>> {
@@ -379,19 +363,19 @@ impl FileHandle {
         let end = start
             .checked_add(bytes.len())
             .ok_or(AxError::InvalidInput)?;
-        if let Some(pages) = file.mapped_for_update() {
-            let size = pages.write_file(start, bytes)?;
-            file.modified(size);
-            return Ok((bytes.len(), end as u64));
-        }
-        let data = file.ram_data()?;
-        if end > data.len() {
-            data.try_reserve(end - data.len())
-                .map_err(|_| AxError::NoMemory)?;
-            data.resize(end, 0);
-        }
-        data[start..end].copy_from_slice(bytes);
-        let size = data.len();
+        // Keep tiny overlay files in-line. A large or sparse write promotes the
+        // inode to the same page store that backs its shared mappings.
+        let size = match &mut file.data {
+            FileData::Ram(data) if end <= PAGE_SIZE_4K => {
+                if end > data.len() {
+                    data.try_reserve(end - data.len()).map_err(|_| AxError::NoMemory)?;
+                    data.resize(end, 0);
+                }
+                data[start..end].copy_from_slice(bytes);
+                data.len()
+            }
+            _ => file.shared_pages(true)?.write_file(start, bytes)?,
+        };
         file.modified(size);
         Ok((bytes.len(), end as u64))
     }
@@ -402,17 +386,16 @@ impl FileHandle {
         if file.meta.size == len as u64 {
             return Ok(());
         }
-        if let Some(pages) = file.mapped_for_update() {
-            pages.resize_file(len)?;
-            file.modified(len);
-            return Ok(());
+        match &mut file.data {
+            FileData::Ram(data) if len <= data.len() => {
+                data.truncate(len);
+                if len <= data.capacity() / 2 { data.shrink_to_fit(); }
+            }
+            FileData::Ext4(_, cache) if len == 0 && cache.upgrade().is_none() => {
+                file.data = FileData::Ram(Vec::new());
+            }
+            _ => file.shared_pages(true)?.resize_file(len),
         }
-        let data = file.ram_data()?;
-        if len > data.len() {
-            data.try_reserve(len - data.len())
-                .map_err(|_| AxError::NoMemory)?;
-        }
-        data.resize(len, 0);
         file.modified(len);
         Ok(())
     }

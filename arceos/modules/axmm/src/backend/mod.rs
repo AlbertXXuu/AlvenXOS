@@ -107,8 +107,13 @@ impl MappingBackend for Backend {
             Self::Linear { pa_va_offset } => self.unmap_linear(start, size, pt, *pa_va_offset),
             Self::Alloc { .. } => self.unmap_alloc(start, size, pt),
             Self::Lazy { resident, backing, .. } => {
-                let release = !matches!(backing, LazyBacking::Shared { .. });
-                Self::unmap_lazy(start, size, pt, &mut resident.lock(), release)
+                Self::unmap_lazy(start, size, pt, &mut resident.lock(), |page, frame| {
+                    if let LazyBacking::Shared { frames, base, offset, .. } = backing {
+                        frames.unmap_page(offset + (page - *base));
+                    } else {
+                        dealloc_frame(frame);
+                    }
+                })
             }
         }
     }
@@ -226,6 +231,13 @@ impl Backend {
         if let Self::Lazy { resident, .. } = self {
             resident.lock().insert(vaddr.align_down_4k());
         }
+    }
+
+    pub(crate) fn record_inherited_page(&self, page: VirtAddr) {
+        if let Self::Lazy { backing: LazyBacking::Shared { frames, base, offset, .. }, .. } = self {
+            frames.inherit_page(offset + (page - *base));
+        }
+        self.record_resident(page);
     }
 
     pub(crate) fn handle_page_fault(

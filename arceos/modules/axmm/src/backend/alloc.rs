@@ -208,7 +208,7 @@ impl Backend {
         size: usize,
         pt: &mut PageTable,
         resident: &mut BTreeSet<VirtAddr>,
-        release_frames: bool,
+        mut release: impl FnMut(VirtAddr, PhysAddr),
     ) -> bool {
         let end = start + size;
         let mut cursor = pt.cursor();
@@ -217,9 +217,7 @@ impl Backend {
                 return false;
             };
             resident.remove(&page);
-            if release_frames {
-                dealloc_frame(frame);
-            }
+            release(page, frame);
         }
         true
     }
