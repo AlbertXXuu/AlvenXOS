@@ -199,7 +199,6 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
             size: 0,
         });
     }
-    if path == "/proc/sysvipc" { return Some(ProcEntry { is_dir: true, size: 0 }); }
     if path == "/proc/sysvipc/shm" || crate::sysv_shm::is_sysctl(path) {
         return Some(ProcEntry { is_dir: false, size: 0 });
     }
@@ -319,7 +318,6 @@ pub fn entries(
         names.push((String::from("meminfo"), false));
         names.push((String::from("mounts"), false));
         // 阶段 8：设备表（`/proc/devices`）与中断表（`/proc/interrupts`）。
-        names.push((String::from("sysvipc"), true));
         names.push((String::from("sys"), true));
         names.push((String::from("devices"), false));
         names.push((String::from("interrupts"), false));
