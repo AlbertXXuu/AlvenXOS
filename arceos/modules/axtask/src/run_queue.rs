@@ -511,7 +511,12 @@ impl AxRunQueue {
             // TODO: priority
             #[cfg(feature = "smp")]
             task.set_cpu_id(self.cpu_id as _);
-            self.scheduler.lock().put_prev_task(task, preempt);
+            let mut scheduler = self.scheduler.lock();
+            #[cfg(feature = "sched-cfs")]
+            if current_state == TaskState::Blocked {
+                scheduler.place_waking_task(&task);
+            }
+            scheduler.put_prev_task(task, preempt);
             true
         } else {
             false

@@ -124,6 +124,15 @@ impl<T> CFScheduler<T> {
             id_pool: AtomicIsize::new(0_isize),
         }
     }
+    /// Bound a sleeper's virtual-time credit when it rejoins the ready queue.
+    /// Otherwise many tasks waking together can each replay the whole time
+    /// they slept before an already-runnable peer receives another slice.
+    pub(crate) fn place_waking_task(&self, task: &CFSTask<T>) {
+        let tick = axhal::time::NANOS_PER_SEC / axconfig::TICKS_PER_SEC as u64;
+        task.vruntime
+            .fetch_max(self.min_vruntime.saturating_sub(tick), Ordering::AcqRel);
+    }
+
     /// get the name of scheduler
     pub fn scheduler_name() -> &'static str {
         "Completely Fair"
