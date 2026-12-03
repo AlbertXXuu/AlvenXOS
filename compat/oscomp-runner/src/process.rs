@@ -86,9 +86,110 @@ pub fn pipe_soft_pages() -> usize {
         .max(DEFAULT_PIPE_PAGES)
 }
 
+#[derive(Clone, Copy)]
+pub enum PipeWrite {
+    Stream,
+    Packet,
+    File { offset: usize },
+}
+
+struct PipePage {
+    end: usize,
+    unread: usize,
+    source: PipeWrite,
+}
+
+/// Bytes carry payload; page descriptors preserve Linux pipe slot occupancy,
+/// packet boundaries and the mergeable end of the last ordinary write.
+#[derive(Default)]
+pub struct PipeBuffer {
+    bytes: VecDeque<u8>,
+    // Local stream socket pairs use byte capacity and have no pipe pages.
+    pages: Option<VecDeque<PipePage>>,
+}
+
+impl PipeBuffer {
+    pub fn len(&self) -> usize { self.bytes.len() }
+    pub fn is_empty(&self) -> bool { self.bytes.is_empty() }
+
+    pub fn occupied_capacity(&self) -> usize {
+        self.pages.as_ref().map_or(self.len(), |pages| pages.len() * PAGE_SIZE_4K)
+    }
+
+    pub fn write(&mut self, capacity: usize, input: &[u8], source: PipeWrite) -> AxResult<usize> {
+        let Some(pages) = &mut self.pages else {
+            let n = input.len().min(capacity - self.bytes.len());
+            self.bytes.try_reserve(n).map_err(|_| AxError::NoMemory)?;
+            self.bytes.extend(&input[..n]);
+            return Ok(n);
+        };
+
+        // Linux merges only the leading remainder of a write, and only when
+        // it fits wholly after the last ordinary buffer. Bytes removed from
+        // the head of that page never make additional space at its end.
+        let tail = input.len() % PAGE_SIZE_4K;
+        let merged = if !matches!(source, PipeWrite::File { .. }) && pages.back().is_some_and(|p|
+            matches!(p.source, PipeWrite::Stream) && tail <= PAGE_SIZE_4K - p.end)
+        { tail } else { 0 };
+        let mut offset = match source {
+            PipeWrite::File { offset } => offset % PAGE_SIZE_4K,
+            _ => 0,
+        };
+        let free = capacity - pages.len() * PAGE_SIZE_4K;
+        let fresh = (input.len() - merged).min(free.saturating_sub(offset));
+        let count = merged + fresh;
+        if count == 0 { return Ok(0); }
+        self.bytes.try_reserve(count).map_err(|_| AxError::NoMemory)?;
+        if fresh != 0 {
+            pages.try_reserve((offset + fresh).div_ceil(PAGE_SIZE_4K)).map_err(|_| AxError::NoMemory)?;
+        }
+        if merged != 0 {
+            let page = pages.back_mut().unwrap();
+            page.end += merged;
+            page.unread += merged;
+        }
+        let mut remaining = fresh;
+        while remaining != 0 {
+            let n = remaining.min(PAGE_SIZE_4K - offset);
+            pages.push_back(PipePage { end: offset + n, unread: n, source });
+            remaining -= n;
+            offset = 0;
+        }
+        self.bytes.extend(&input[..count]);
+        Ok(count)
+    }
+
+    /// Return whether removing the data makes more write space available to
+    /// a blocked writer or an edge-triggered observer.
+    pub fn read(&mut self, count: usize, capacity: usize) -> AxResult<(Vec<u8>, bool)> {
+        let mut out = Vec::new();
+        let limit = count.min(self.len());
+        out.try_reserve(limit).map_err(|_| AxError::NoMemory)?;
+        let Some(pages) = &mut self.pages else {
+            out.extend(self.bytes.drain(..limit));
+            return Ok((out, limit > 0));
+        };
+        let was_full = pages.len() * PAGE_SIZE_4K == capacity;
+        while out.len() < limit {
+            let page = pages.front_mut().expect("queued pipe bytes have a page");
+            let n = page.unread.min(limit - out.len());
+            out.extend(self.bytes.drain(..n));
+            page.unread -= n;
+            if matches!(page.source, PipeWrite::Packet) {
+                self.bytes.drain(..page.unread);
+                pages.pop_front();
+                break;
+            }
+            if page.unread == 0 { pages.pop_front(); }
+        }
+        let newly_writable = was_full && pages.len() * PAGE_SIZE_4K < capacity;
+        Ok((out, newly_writable))
+    }
+}
+
 pub struct MemPipe {
     pub ino: u64,
-    pub buffer: Mutex<VecDeque<u8>>,
+    pub buffer: Mutex<PipeBuffer>,
     pub readers: AtomicUsize,
     pub writers: AtomicUsize,
     pub reader_opens: AtomicUsize,
@@ -107,7 +208,7 @@ impl MemPipe {
         static NEXT_PIPE_INO: AtomicU64 = AtomicU64::new(1);
         Self {
             ino: NEXT_PIPE_INO.fetch_add(1, Ordering::Relaxed),
-            buffer: Mutex::new(VecDeque::new()),
+            buffer: Mutex::new(PipeBuffer::default()),
             readers: AtomicUsize::new(1),
             writers: AtomicUsize::new(1),
             reader_opens: AtomicUsize::new(0),
@@ -132,6 +233,7 @@ impl MemPipe {
         };
         *charged += pages;
         pipe.owner = Some(uid);
+        pipe.buffer.get_mut().pages = Some(VecDeque::new());
         pipe.capacity.store(pages * PAGE_SIZE_4K, Ordering::Relaxed);
         pipe
     }
@@ -154,7 +256,7 @@ impl MemPipe {
             .ok_or(AxError::InvalidInput)?;
         let owner = self.owner.ok_or(AxError::InvalidInput)?;
         let bytes = self.buffer.lock();
-        if capacity < bytes.len() {
+        if capacity < bytes.occupied_capacity() {
             return Err(AxError::ResourceBusy);
         }
         let old = self.capacity();
@@ -417,7 +519,7 @@ pub struct FdEntry {
 impl FdEntry {
     pub fn new(fd: usize, flags: u32, path: String, kind: FdKind) -> Self {
         let shared_status = matches!(kind, FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_) | FdKind::EventFd(_) | FdKind::TimerFd(_))
-            .then(|| Arc::new(AtomicU32::new(flags & (O_NONBLOCK | O_APPEND))));
+            .then(|| Arc::new(AtomicU32::new(flags & SHARED_STATUS_FLAGS)));
         Self {
             fd,
             flags,
@@ -439,7 +541,7 @@ impl FdEntry {
 
     pub fn effective_flags(&self) -> u32 {
         match &self.shared_status {
-            Some(status) => (self.flags & !(O_NONBLOCK | O_APPEND)) | status.load(Ordering::Acquire),
+            Some(status) => (self.flags & !SHARED_STATUS_FLAGS) | status.load(Ordering::Acquire),
             None => self.flags,
         }
     }
@@ -572,6 +674,8 @@ pub const O_CLOEXEC: u32 = 0o2000000;
 pub const O_DIRECTORY: u32 = 0o200000;
 pub const O_EXCL: u32 = 0o200;
 pub const O_APPEND: u32 = 0o2000;
+pub const O_DIRECT: u32 = 0o40000;
+const SHARED_STATUS_FLAGS: u32 = O_NONBLOCK | O_APPEND | O_DIRECT;
 pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_PATH: u32 = 0o10000000;
 pub const AT_FDCWD: isize = -100;
@@ -1048,7 +1152,7 @@ impl FdTable {
     pub fn create_pipe(&mut self, uid: u32, privileged: bool, flags: u32) -> Option<(usize, usize)> {
         let pipe = Arc::new(MemPipe::new_pipe(uid, privileged));
         let r = self.alloc_entry(
-            O_RDONLY | flags, String::from("pipe:[read]"), FdKind::PipeRead(pipe.clone()),
+            O_RDONLY | (flags & !O_DIRECT), String::from("pipe:[read]"), FdKind::PipeRead(pipe.clone()),
         )?;
         let Some(w) = self.alloc_entry(
             O_WRONLY | flags, String::from("pipe:[write]"), FdKind::PipeWrite(pipe),
@@ -1181,10 +1285,12 @@ impl FdTable {
         if fd >= self.table.len() {
             return Err(AxError::BadFileDescriptor);
         }
-        const CHANGEABLE: u32 = O_APPEND | O_NONBLOCK;
         if let Some(entry) = self.table[fd].as_mut() {
-            entry.flags = (entry.flags & !CHANGEABLE) | (flags & CHANGEABLE);
-            if let Some(status) = &entry.shared_status { status.store(flags & CHANGEABLE, Ordering::Release); }
+            let changeable = if matches!(entry.kind, FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_)) {
+                SHARED_STATUS_FLAGS
+            } else { O_APPEND | O_NONBLOCK };
+            entry.flags = (entry.flags & !changeable) | (flags & changeable);
+            if let Some(status) = &entry.shared_status { status.store(flags & changeable, Ordering::Release); }
         } else if let Some(sock) = self.sockets.get_mut(&fd) {
             sock.socket.set_nonblocking(flags & O_NONBLOCK != 0)?;
             sock.flags = (sock.flags & !O_APPEND) | (flags & O_APPEND);
