@@ -339,8 +339,9 @@ pub fn shmget(key: i32, bytes: usize, flags: usize) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
     if flags & SHM_HUGETLB != 0 {
-        // This platform has no hugetlb pool.
-        return Err(if cred.is_root() { AxError::NoMemory } else { LinuxError::EPERM.into() });
+        // No huge-page size is registered on this platform. Linux validates the
+        // requested hstate before charging a pool or checking the caller.
+        return Err(AxError::InvalidInput);
     }
     let pages = bytes.div_ceil(PAGE_SIZE_4K);
     if pages > table.max_pages.saturating_sub(table.reserved_pages) {
