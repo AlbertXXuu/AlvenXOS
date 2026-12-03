@@ -193,7 +193,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
     }
     // 阶段 8：设备表与中断表。两者都是系统级的（不属于任何进程），大小按
     // 伪文件惯例报 0 —— 真正的内容在 `read` 时才生成。
-    if matches!(path, "/proc/cpuinfo" | "/proc/devices" | "/proc/interrupts" | "/proc/mounts") {
+    if matches!(path, "/proc/cpuinfo" | "/proc/devices" | "/proc/interrupts" | "/proc/mounts" | "/proc/sysvipc/msg") {
         return Some(ProcEntry {
             is_dir: false,
             size: 0,
@@ -204,7 +204,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         return Some(ProcEntry { is_dir: false, size: 0 });
     }
     // 维度五：`/proc/sys/kernel` 目录链。
-    if matches!(path, "/proc/sys" | "/proc/sys/kernel" | "/proc/sys/fs") {
+    if matches!(path, "/proc/sys" | "/proc/sys/kernel" | "/proc/sys/fs" | "/proc/sysvipc") {
         return Some(ProcEntry { is_dir: true, size: 512 });
     }
     // 维度五：`/proc/sys/kernel/pid_max`、`/proc/sys/kernel/threads-max`。
@@ -212,6 +212,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
     if path == "/proc/sys/kernel/core_pattern" {
         return Some(ProcEntry { is_dir: false, size: 5 });
     }
+    if msg_limit(path).is_some() { return Some(ProcEntry { is_dir: false, size: 0 }); }
     if matches!(path, "/proc/sys/kernel/pid_max" | "/proc/sys/kernel/threads-max" | "/proc/sys/kernel/hostname" | "/proc/sys/kernel/domainname") {
         return Some(ProcEntry { is_dir: false, size: 6 });
     }
@@ -292,6 +293,15 @@ fn cpuinfo() -> String {
     output
 }
 
+fn msg_limit(path: &str) -> Option<usize> {
+    match path {
+        "/proc/sys/kernel/msgmax" => Some(crate::sysv_msg::MSGMAX),
+        "/proc/sys/kernel/msgmnb" => Some(crate::sysv_msg::MSGMNB),
+        "/proc/sys/kernel/msgmni" => Some(crate::sysv_msg::MSGMNI),
+        _ => None,
+    }
+}
+
 /// Directory listing for the synthetic `/proc` directories.
 pub fn entries(
     guard: &MutexGuard<'_, ProcessControlBlock>,
@@ -300,6 +310,7 @@ pub fn entries(
     if path == "/proc" {
         let mut names = alloc::vec![
             (String::from("self"), true),
+            (String::from("sysvipc"), true),
             (String::from("thread-self"), true),
         ];
         names.extend(crate::process::proc_pids().into_iter().map(|pid| (pid.to_string(), true)));
@@ -328,7 +339,9 @@ pub fn entries(
         }
         return None;
     }
-    if path == "/proc/sysvipc" { return Some(alloc::vec![(String::from("shm"), false)]); }
+    if path == "/proc/sysvipc" {
+        return Some(alloc::vec![(String::from("msg"), false), (String::from("shm"), false)]);
+    }
     if path == "/proc/sys" {
         return Some(alloc::vec![(String::from("kernel"), true), (String::from("fs"), true)]);
     }
@@ -339,6 +352,9 @@ pub fn entries(
         return Some(alloc::vec![
             #[cfg(target_arch = "riscv64")]
             (String::from("core_pattern"), false),
+            (String::from("msgmax"), false),
+            (String::from("msgmnb"), false),
+            (String::from("msgmni"), false),
             (String::from("pid_max"), false),
             (String::from("threads-max"), false),
             (String::from("shmmax"), false),
@@ -417,6 +433,8 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
     if path == "/proc/interrupts" {
         return Some(crate::drivers::irqstat::proc_interrupts().into_bytes());
     }
+    if path == "/proc/sysvipc/msg" { return Some(crate::sysv_msg::proc_queues()); }
+    if let Some(value) = msg_limit(path) { return Some(alloc::format!("{value}\n").into_bytes()); }
     if path == "/proc/sys/fs/pipe-user-pages-soft" {
         return Some(alloc::format!("{}\n", crate::process::pipe_soft_pages()).into_bytes());
     }

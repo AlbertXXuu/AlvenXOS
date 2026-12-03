@@ -49,6 +49,7 @@ mod trap;
 mod process;
 mod record_locks;
 mod file_leases;
+mod sysv_msg;
 mod sysv_shm;
 mod elf_loader;
 mod syscall;

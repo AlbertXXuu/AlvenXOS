@@ -208,6 +208,10 @@ pub const SYS_SYSLOG: usize = 116;
 pub const SYS_SYSINFO: usize = 179;
 
 // System V shared memory
+pub const SYS_MSGGET: usize = 186;
+pub const SYS_MSGCTL: usize = 187;
+pub const SYS_MSGRCV: usize = 188;
+pub const SYS_MSGSND: usize = 189;
 pub const SYS_SHMGET: usize = 194;
 pub const SYS_SHMCTL: usize = 195;
 pub const SYS_SHMAT:  usize = 196;
@@ -381,6 +385,10 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
 
         // Memory
         SYS_BRK        => sys_brk(args[0]),
+        SYS_MSGGET     => crate::sysv_msg::msgget(args[0] as i32, args[1] as u32),
+        SYS_MSGCTL     => crate::sysv_msg::msgctl(args[0] as i32, args[1] as u32, args[2]),
+        SYS_MSGRCV     => crate::sysv_msg::msgrcv(args[0] as i32, args[1], args[2], args[3] as i64, args[4] as u32),
+        SYS_MSGSND     => crate::sysv_msg::msgsnd(args[0] as i32, args[1], args[2], args[3] as u32),
         SYS_SHMGET     => crate::sysv_shm::shmget(args[0] as i32, args[1], args[2]),
         SYS_SHMCTL     => crate::sysv_shm::shmctl(args[0] as i32, args[1], args[2]),
         SYS_SHMAT      => crate::sysv_shm::shmat(args[0] as i32, args[1], args[2]),
