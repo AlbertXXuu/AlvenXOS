@@ -5735,12 +5735,13 @@ fn sys_clock_nanosleep(
     rem_ptr: usize,
 ) -> AxResult<isize> {
     const TIMER_ABSTIME: usize = 1;
-    if flags & !TIMER_ABSTIME != 0 {
-        return Err(AxError::InvalidInput);
-    }
+    // Linux uses bit zero for absolute deadlines on these clocks and ignores
+    // the other flag bits. Recognized clocks without nanosleep reject before
+    // dereferencing the requested timespec.
+    let clockid = clockid as u32 as usize;
     match clockid {
         CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_TAI => {}
-        CLOCK_MONOTONIC_RAW | CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => {
+        CLOCK_THREAD_CPUTIME_ID | CLOCK_MONOTONIC_RAW | CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => {
             return Err(AxError::OperationNotSupported);
         }
         _ => return Err(AxError::InvalidInput),
