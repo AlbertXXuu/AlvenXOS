@@ -414,7 +414,7 @@ fn setup_environment(root: &str) {
     let _ = fs.create_symlink(&busybox, "/busybox");
     for applet in [
         "busybox", "sh", "sleep", "ls", "cp", "sort", "cat", "rm", "touch", "mkdir", "grep", "wc",
-        "awk", "basename",
+        "awk", "basename", "true",
     ] {
         let _ = fs.create_symlink(&busybox, &format!("/bin/{applet}"));
     }
