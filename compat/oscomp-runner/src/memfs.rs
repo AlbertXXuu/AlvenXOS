@@ -700,13 +700,14 @@ pub fn install_glibc_runtime_links() {
     const DIR: &str = "/usr/lib/riscv64-linux-gnu";
     if axstd::fs::metadata(DIR).is_ok_and(|meta| !meta.is_dir()) { return; }
     let Ok(entries) = axstd::fs::read_dir("/glibc/lib") else { return };
-    let mut root = root_fs().lock();
     for entry in entries.flatten() {
         let name = entry.file_name();
         if !name.contains(".so.") { continue; }
         let path = alloc::format!("{DIR}/{name}");
         let target = alloc::format!("/glibc/lib/{name}");
-        if root.symlink_metadata(&path).is_none() && axstd::fs::metadata(&target).is_ok() {
+        let fs = filesystem(&path);
+        if !fs.exists(&path) && fs.symlink_metadata(&path).is_none() && axstd::fs::metadata(&target).is_ok() {
+            let mut root = root_fs().lock();
             root.dirs.insert(DIR.into());
             root.symlinks.insert(path, target);
         }
