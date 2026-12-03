@@ -122,12 +122,9 @@ fn real_timer_worker() {
 }
 
 fn queue_timer_signal(pcb: &process::ProcessControlBlock, signo: i32) {
-    let mut pending = pcb.pending_signals.lock();
-    if !pending.contains(signo) {
-        const SI_KERNEL: i32 = 0x80;
-        pcb.model.rt_pending.lock().push(crate::cred::SigInfo::new(signo, SI_KERNEL, 0, 0, 0));
-        pending.add(signo);
-    }
+    const SI_KERNEL: i32 = 0x80;
+    let info = crate::cred::SigInfo::new(signo, SI_KERNEL, 0, 0, 0);
+    let _ = crate::task::enqueue_private(pcb, info);
 }
 
 pub(crate) fn signal_group_timer(group: &Arc<Mutex<ThreadGroup>>, signo: usize) {

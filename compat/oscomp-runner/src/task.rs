@@ -334,30 +334,92 @@ fn prepare_job_signal(tgid: Pid, signum: usize) -> bool {
 }
 
 pub fn send_signal_to(pid: Pid, signum: usize) -> bool {
-    send_signal_info_to(pid, signum, None)
+    send_signal_info_to(pid, signum, None).is_ok()
 }
 
-pub fn send_signal_info_to(pid: Pid, signum: usize, info: Option<crate::cred::SigInfo>) -> bool {
-    if signum == 0 || signum > 64 { return false; }
-    let pm = process::process_manager().lock();
-    let Some(pcb) = pm.get(pid) else { return false };
-    let tgid = pcb.lock().tgid;
-    drop(pm);
+pub fn pending_limit(pcb: &ProcessControlBlock) -> u64 {
+    pcb.model.rlimits.lock().get(crate::cred::RLIMIT_SIGPENDING).unwrap().cur
+}
 
-    if prepare_job_signal(tgid, signum) { return true; }
+pub fn pending_bits(pcb: &ProcessControlBlock) -> u64 {
+    pcb.pending_signals.lock().bits() | pcb.thread_group.lock().shared_pending.bits()
+}
 
-    let pcb = process::process_manager().lock().get(pid);
-    let Some(pcb) = pcb else { return false };
-    let pcb_guard = pcb.lock();
-    let mut pending = pcb_guard.pending_signals.lock();
-    if let Some(info) = info {
-        if signum >= 32 || !pending.contains(signum as i32) {
-            pcb_guard.model.rt_pending.lock().push(info);
-        }
+pub fn take_pending(pcb: &ProcessControlBlock, wanted: u64) -> Option<crate::cred::SigInfo> {
+    let mut private = pcb.pending_signals.lock();
+    let bits = private.bits() & wanted;
+    if bits != 0 {
+        let signo = bits.trailing_zeros() as i32 + 1;
+        let mut queue = pcb.model.rt_pending.lock();
+        let info = queue.take(signo).unwrap_or_else(|| crate::cred::SigInfo::user(signo, 0, 0));
+        if queue.bits() & signal_to_bit(signo as usize) == 0 { private.remove(signo); }
+        return Some(info);
     }
-    pending.add(signum as i32);
-    axlog::debug!("Signal {} sent to pid {}, pending={:#x}", signum, pid, pending.bits());
-    true
+    let mut group = pcb.thread_group.lock();
+    let bits = group.shared_pending.bits() & wanted;
+    if bits == 0 { return None; }
+    group.shared_pending.take(bits.trailing_zeros() as i32 + 1)
+}
+
+pub(crate) fn enqueue_private(pcb: &ProcessControlBlock, info: crate::cred::SigInfo) -> AxResult<()> {
+    let mut pending = pcb.pending_signals.lock();
+    if info.signo < 32 && pending.contains(info.signo) { return Ok(()); }
+    pcb.model.rt_pending.lock().enqueue(info, pcb.model.cred.uid, pending_limit(pcb))?;
+    pending.add(info.signo);
+    Ok(())
+}
+
+pub fn send_signal_info_to(pid: Pid, signum: usize, info: Option<crate::cred::SigInfo>) -> AxResult<()> {
+    use axerrno::AxError;
+    if signum == 0 || signum > 64 { return Err(AxError::InvalidInput); }
+    let pcb = process::process_manager().lock().get(pid).ok_or(AxError::NoSuchProcess)?;
+    let tgid = pcb.lock().tgid;
+    if prepare_job_signal(tgid, signum) { return Ok(()); }
+    let g = pcb.lock();
+    if g.state == process::ProcessState::Exited { return Err(AxError::NoSuchProcess); }
+    if let Some(info) = info {
+        let handler = g.signal_actions.lock()[signum - 1].handler;
+        if handler == SIG_IGN && !g.signal_mask.lock().contains(signum as i32) { return Ok(()); }
+        enqueue_private(&g, info)?;
+    } else {
+        g.pending_signals.lock().add(signum as i32);
+    }
+    let wait = g.wait_queue.clone();
+    drop(g);
+    wait.notify_all(true);
+    Ok(())
+}
+
+pub fn send_group_info(tgid: Pid, info: crate::cred::SigInfo) -> AxResult<()> {
+    use axerrno::AxError;
+    let members = process::process_manager().lock().threads_of(tgid);
+    let Some((_, leader)) = members.first() else { return Err(AxError::NoSuchProcess); };
+    if prepare_job_signal(tgid, info.signo as usize) { return Ok(()); }
+    let (group, uid, limit, handler) = {
+        let pcb = leader.lock();
+        let handler = pcb.signal_actions.lock()[info.signo as usize - 1].handler;
+        (pcb.thread_group.clone(), pcb.model.cred.uid, pending_limit(&pcb), handler)
+    };
+    let recipient = members.iter().find(|(_, task)| {
+        let pcb = task.lock();
+        pcb.state != process::ProcessState::Exited && !pcb.signal_mask.lock().contains(info.signo)
+    });
+    if handler == SIG_IGN && recipient.is_some() { return Ok(()); }
+    {
+        let mut group = group.lock();
+        if group.threads.is_empty() { return Err(AxError::NoSuchProcess); }
+        group.shared_pending.enqueue(info, uid, limit)?;
+    }
+    // Blocking waits can be interrupted immediately. Synchronous signal
+    // consumers may claim shared pending information from any group member.
+    if let Some((_, task)) = recipient {
+        let pcb = task.lock();
+        pcb.pending_signals.lock().interrupt_io();
+        let wait = pcb.wait_queue.clone();
+        drop(pcb);
+        wait.notify_all(true);
+    }
+    Ok(())
 }
 
 /// Send a signal to every thread of the thread group `tgid` (组播).
@@ -433,7 +495,7 @@ pub fn pending_group_exit_code() -> Option<i32> {
 pub fn check_signals_of_current() -> Option<usize> {
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
-    let pending = pcb_guard.pending_signals.lock();
+    let pending = axtask::SigSet::from_bits(pending_bits(&pcb_guard));
     let mask = pcb_guard.signal_mask.lock();
 
     // Signals that are pending and not blocked
@@ -459,7 +521,7 @@ pub fn check_signals_of_current() -> Option<usize> {
 pub fn check_fatal_signals() -> Option<(usize, i32)> {
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
-    let pending = pcb_guard.pending_signals.lock();
+    let pending = axtask::SigSet::from_bits(pending_bits(&pcb_guard));
     let mask = pcb_guard.signal_mask.lock();
     let actions = pcb_guard.signal_actions.lock();
 
@@ -495,7 +557,7 @@ pub fn current_catches_signal(signum: usize) -> bool {
 pub fn has_interrupting_signal() -> bool {
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let pending = guard.pending_signals.lock();
+    let pending = axtask::SigSet::from_bits(pending_bits(&guard));
     let mask = guard.signal_mask.lock();
     let actions = guard.signal_actions.lock();
     let deliverable = pending.difference(&mask);
@@ -518,83 +580,29 @@ pub fn has_interrupting_signal() -> bool {
 pub fn deliver_signal(trap_cx: &mut TrapContext, restart_wait: Option<(usize, usize)>) -> bool {
     const SA_RESTART: u32 = 0x10000000;
     let pcb = current_pcb();
-    let signum = {
-        let pcb_guard = pcb.lock();
-        let mut pending = pcb_guard.pending_signals.lock();
-        let mask = pcb_guard.signal_mask.lock();
-        let mut deliverable = pending.difference(&mask);
-
-        if deliverable.is_empty() {
-            return false;
-        }
-
-        // 维度二：默认动作既不是"终止"也不是"停机"的信号（`SIGCONT`、
-        // `SIGCHLD`、`SIGURG`、`SIGWINCH`），若没装 handler 就等于忽略。
-        // 必须把位清掉，否则它会永远挂在 pending 位图里，被误当成"有信号
-        // 待处理"，`sigsuspend`/`rt_sigtimedwait` 也会立刻返回。
-        {
-            let actions = pcb_guard.signal_actions.lock();
-            let mut ignored = 0u64;
-            for s in 1..=31usize {
-                if deliverable.contains(s as i32)
-                    && actions[s - 1].handler == SIG_DFL
-                    && !signal_default_terminates(s)
-                    && !signal_stops(s)
-                {
-                    ignored |= signal_to_bit(s);
-                }
-            }
-            if ignored != 0 {
-                let bits = pending.bits() & !ignored;
-                pending.set_bits(bits);
-                deliverable = pending.difference(&mask);
-                if deliverable.is_empty() {
-                    return false;
-                }
-            }
-        }
-
-        let actions = pcb_guard.signal_actions.lock();
-
-        // The trap path handles default-fatal signals before entering here.
-        // Ignore default dispositions when selecting the next user handler.
-        let mut caught = None;
-        for (index, action) in actions.iter().enumerate() {
-            let signum = index + 1;
-            if !deliverable.contains(signum as i32) {
-                continue;
-            }
-            if signal_has_user_handler(action.handler) {
-                caught = Some(signum);
-                break;
-            }
-            if action.handler == SIG_IGN {
-                pending.remove(signum as i32);
-            }
-        }
-        let Some(found) = caught else {
-            return false;
-        };
-        found
-    };
-
-    // Now we have a signal with a user handler
     let mut pcb_guard = pcb.lock();
-
-    let info = {
-        let mut pending = pcb_guard.pending_signals.lock();
-        let mut queue = pcb_guard.model.rt_pending.lock();
-        let signum_bit = signal_to_bit(signum);
-        let info = queue.take(Some(signum as i32), 0)
-            .unwrap_or_else(|| crate::cred::SigInfo::user(signum as i32, 0, 0));
-        if signum < 32 {
-            queue.clear(signum as i32);
+    let available = pending_bits(&pcb_guard) & !pcb_guard.signal_mask.lock().bits();
+    if available == 0 { return false; }
+    let mut caught = 0u64;
+    {
+        let actions = pcb_guard.signal_actions.lock();
+        let mut bits = available;
+        while bits != 0 {
+            let index = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let signo = index + 1;
+            let handler = actions[index].handler;
+            if signal_has_user_handler(handler) {
+                caught |= signal_to_bit(signo);
+            } else if handler == SIG_IGN || (!signal_default_terminates(signo) && !signal_stops(signo)) {
+                pcb_guard.pending_signals.lock().remove(signo as i32);
+                pcb_guard.model.rt_pending.lock().clear(signo as i32);
+                pcb_guard.thread_group.lock().shared_pending.clear(signo as i32);
+            }
         }
-        if queue.peek_signo(!signum_bit).is_none() {
-            pending.remove(signum as i32);
-        }
-        info
-    };
+    }
+    let Some(info) = take_pending(&pcb_guard, caught) else { return false; };
+    let signum = info.signo as usize;
 
     // Get the signal action
     let action = {

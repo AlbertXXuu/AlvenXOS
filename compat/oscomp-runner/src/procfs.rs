@@ -536,7 +536,9 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
             let tracer = guard.model.ptrace.tracer.unwrap_or(0);
             let pending = guard.pending_signals.lock().bits();
             let blocked = guard.signal_mask.lock().bits();
-            let rt_len = guard.model.rt_pending.lock().len();
+            let rt_len = crate::cred::pending_for_uid(c.uid);
+            let rt_limit = crate::task::pending_limit(&guard);
+            let shared = guard.thread_group.lock().shared_pending.bits();
             let fd_limit = guard.fd_table.lock().limit;
             let (sig_ign, sig_cgt) = {
                 let actions = guard.signal_actions.lock();
@@ -571,9 +573,9 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                  VmSize:\t{vsize_kb} kB\n\
                  VmRSS:\t{vsize_kb} kB\n\
                  Threads:\t{threads}\n\
-                 SigQ:\t{rt_len}/256\n\
+                 SigQ:\t{rt_len}/{rt_limit}\n\
                  SigPnd:\t{pending:016x}\n\
-                 ShdPnd:\t{pending:016x}\n\
+                 ShdPnd:\t{shared:016x}\n\
                  SigBlk:\t{blocked:016x}\n\
                  SigIgn:\t{sig_ign:016x}\n\
                  SigCgt:\t{sig_cgt:016x}\n",
@@ -597,6 +599,8 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                 vsize_kb = vsize_kb,
                 threads = threads,
                 rt_len = rt_len,
+                rt_limit = rt_limit,
+                shared = shared,
                 pending = pending,
                 blocked = blocked,
                 sig_ign = sig_ign,

@@ -24,7 +24,7 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use axstd::sync::Mutex;
 
@@ -422,85 +422,76 @@ impl SigInfo {
     }
 }
 
-/// 每个线程的实时信号队列。
-///
-/// 上限 [`RT_QUEUE_MAX`] 对应 `RLIMIT_SIGPENDING` 的默认值：满了就丢**最旧**
-/// 的一条（Linux 在队列满时返回 `EAGAIN`，这里选择丢弃并计数，
-/// 保证发送方不会因为对端不读而死锁）。
-pub const RT_QUEUE_MAX: usize = 256;
+/// One charge belongs to the receiver's real UID at enqueue time. Its
+/// lifetime ends on consumption, disposition change, or task/group exit.
+static SIGNAL_CHARGES: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
 
+pub fn pending_for_uid(uid: u32) -> u64 {
+    SIGNAL_CHARGES.lock().get(&uid).copied().unwrap_or(0)
+}
+
+#[derive(Debug)]
+struct QueuedSignal {
+    info: SigInfo,
+    uid: u32,
+}
+
+impl Drop for QueuedSignal {
+    fn drop(&mut self) {
+        let mut counts = SIGNAL_CHARGES.lock();
+        if let Some(n) = counts.get_mut(&self.uid) {
+            *n -= 1;
+            if *n == 0 { counts.remove(&self.uid); }
+        }
+    }
+}
+
+/// Private (thread-directed) or shared (process-directed) pending signals.
 #[derive(Debug, Default)]
 pub struct RtQueue {
-    entries: VecDeque<SigInfo>,
-    /// 因为队列满而丢掉的信号数（`/proc/<pid>/status` 里的 `SigQ` 会用到）。
-    pub dropped: u64,
+    entries: VecDeque<QueuedSignal>,
+    bits: u64,
 }
 
 impl RtQueue {
     pub const fn new() -> Self {
-        Self { entries: VecDeque::new(), dropped: 0 }
+        Self { entries: VecDeque::new(), bits: 0 }
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
+    pub fn bits(&self) -> u64 { self.bits }
 
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// 入队；队列满时丢最旧的并记一次 `dropped`。
-    pub fn push(&mut self, info: SigInfo) -> bool {
-        if self.entries.len() >= RT_QUEUE_MAX {
-            self.entries.pop_front();
-            self.dropped += 1;
+    pub fn enqueue(&mut self, info: SigInfo, uid: u32, limit: u64) -> axerrno::AxResult<()> {
+        let bit = 1u64 << (info.signo - 1);
+        if info.signo < 32 && self.bits & bit != 0 { return Ok(()); }
+        let mut counts = SIGNAL_CHARGES.lock();
+        let count = counts.get(&uid).copied().unwrap_or(0);
+        if count < limit && self.entries.try_reserve(1).is_ok() {
+            counts.insert(uid, count + 1);
+            self.entries.push_back(QueuedSignal { info, uid });
+        } else if info.signo >= 32 && info.code != SigInfo::SI_USER {
+            return Err(axerrno::AxError::WouldBlock);
         }
-        self.entries.push_back(info);
-        true
+        // kill(2) and standard signals can set the bit without an allocation.
+        self.bits |= bit;
+        Ok(())
     }
 
-    /// 取出一条**未被屏蔽**的信号：`None` 表示任意信号，`Some(n)` 只匹配 `n`。
-    ///
-    /// 返回值同时带下标，方便调用方在"取出来但送不出去"时放回去
-    /// （例如处理函数被屏蔽）。
-    pub fn take(&mut self, want: Option<i32>, blocked: u64) -> Option<SigInfo> {
-        let idx = self.entries.iter().position(|e| {
-            let signo = e.signo;
-            if signo <= 0 || signo > 64 {
-                return false;
-            }
-            let bit = 1u64 << (signo - 1);
-            if blocked & bit != 0 {
-                return false;
-            }
-            match want {
-                Some(w) => signo == w,
-                None => true,
-            }
-        })?;
-        self.entries.remove(idx)
+    pub fn take(&mut self, signo: i32) -> Option<SigInfo> {
+        let bit = 1u64 << (signo - 1);
+        if self.bits & bit == 0 { return None; }
+        let item = self.entries.iter().position(|e| e.info.signo == signo)
+            .and_then(|index| self.entries.remove(index));
+        if !self.entries.iter().any(|e| e.info.signo == signo) {
+            self.bits &= !bit;
+        }
+        Some(item.map(|e| e.info).unwrap_or_else(|| SigInfo::user(signo, 0, 0)))
     }
 
-    /// 只查看、不取出（`rt_sigtimedwait` 先去重再等待时用）。
-    pub fn peek_signo(&self, blocked: u64) -> Option<i32> {
-        self.entries.iter().find_map(|e| {
-            if e.signo <= 0 || e.signo > 64 {
-                return None;
-            }
-            if blocked & (1u64 << (e.signo - 1)) != 0 {
-                return None;
-            }
-            Some(e.signo)
-        })
-    }
-
-    /// 丢弃某个信号的所有实例（`SIG_IGN` / 默认动作已处理时）。
     pub fn clear(&mut self, signo: i32) {
-        self.entries.retain(|e| e.signo != signo);
+        self.entries.retain(|e| e.info.signo != signo);
+        self.bits &= !(1u64 << (signo - 1));
     }
 }
-
-
 
 // ============================================================
 // ptrace 状态

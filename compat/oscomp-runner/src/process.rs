@@ -808,6 +808,7 @@ pub struct ThreadGroup {
     pub cpu_user: u64,
     /// ITIMER_VIRTUAL and ITIMER_PROF, shared by threads and cleared on fork.
     pub cpu_timers: [crate::timer::CpuTimer; 2],
+    pub shared_pending: crate::cred::RtQueue,
     pub cpu_system: u64,
     pub child_user: u64,
     pub child_system: u64,
@@ -838,6 +839,7 @@ impl ThreadGroup {
             parent_tid,
             cpu_user: 0,
             cpu_timers: [crate::timer::CpuTimer::default(); 2],
+            shared_pending: crate::cred::RtQueue::new(),
             cpu_system: 0,
             child_user: 0,
             child_system: 0,
@@ -2140,6 +2142,7 @@ fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signa
             return;
         }
         guard.state = ProcessState::Exited;
+        *guard.model.rt_pending.lock() = crate::cred::RtQueue::new();
         guard.exe_backing = None;
         guard.exit_code = exit_code;
         guard.exit_signal = exit_signal;
@@ -2290,6 +2293,7 @@ pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exi
     let (was_member, remaining, group_tgid) = {
         let mut tg = group.lock();
         let was = tg.remove_thread(pid);
+        if tg.threads.is_empty() { tg.shared_pending = crate::cred::RtQueue::new(); }
         (was, tg.threads.len(), tg.tgid)
     };
     // Sanity: the PCB's `tgid` and its group must agree (阶段 5 invariant).

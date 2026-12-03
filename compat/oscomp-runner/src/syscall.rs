@@ -2999,41 +2999,34 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         }
         // 维度四：signalfd —— 把 pending 信号读成 `signalfd_siginfo`。
         FdKind::SignalFd(sf) => {
-            let info = loop {
-                let pcb = current_pcb();
+            if count < 128 { return Err(AxError::InvalidInput); }
+            let pcb = current_pcb();
+            let mut copied = 0usize;
+            loop {
                 let guard = pcb.lock();
                 let mask = sf.mask.load(Ordering::Acquire);
-                let mut found = None;
-                let bits = guard.pending_signals.lock().bits() & mask;
-                if bits != 0 {
-                    let signo = bits.trailing_zeros() + 1;
-                    guard.pending_signals.lock().remove(signo as i32);
-                    found = Some(crate::cred::SigInfo::user(signo as i32, 0, 0));
-                } else {
-                    let mut rt = guard.model.rt_pending.lock();
-                    for s in 1..=64usize {
-                        if mask & (1u64 << (s - 1)) == 0 {
-                            continue;
-                        }
-                        if let Some(i) = rt.take(Some(s as i32), 0) {
-                            found = Some(i);
-                            break;
-                        }
-                    }
+                if let Some(info) = crate::task::take_pending(&guard, mask) {
+                    let mut raw = [0u8; 128];
+                    raw[0..4].copy_from_slice(&(info.signo as u32).to_le_bytes());
+                    raw[8..12].copy_from_slice(&info.code.to_le_bytes());
+                    raw[12..16].copy_from_slice(&info.pid.to_le_bytes());
+                    raw[16..20].copy_from_slice(&info.uid.to_le_bytes());
+                    raw[44..48].copy_from_slice(&(info.value as u32).to_le_bytes());
+                    raw[48..56].copy_from_slice(&(info.value as u64).to_le_bytes());
+                    let dst = buf_ptr.checked_add(copied).ok_or(AxError::BadAddress)?;
+                    write_user_bytes(&guard, dst, &raw)?;
+                    copied += raw.len();
+                    if count - copied < raw.len() { return Ok(copied as isize); }
+                    continue;
                 }
-                if let Some(i) = found {
-                    break i;
+                drop(guard);
+                if copied > 0 { return Ok(copied as isize); }
+                if entry.flags & process::O_NONBLOCK != 0 { return Err(AxError::WouldBlock); }
+                if crate::task::has_interrupting_signal() || crate::task::pending_group_exit_code().is_some() {
+                    return Err(linux_err(LinuxError::EINTR));
                 }
                 axtask::sleep(core::time::Duration::from_millis(1));
-            };
-            let pcb = current_pcb();
-            let guard = pcb.lock();
-            let mut raw = [0u8; 128];
-            raw[0..4].copy_from_slice(&(info.signo as u32).to_le_bytes());
-            raw[8..12].copy_from_slice(&(info.code as u32).to_le_bytes());
-            raw[16..24].copy_from_slice(&(info.value as u64).to_le_bytes());
-            write_user_bytes(&guard, buf_ptr, &raw)?;
-            Ok(128)
+            }
         }
         FdKind::Epoll(_) => Err(linux_err(LinuxError::EINVAL)),
     }
@@ -6554,6 +6547,18 @@ fn sys_kill(pid: usize, signum: usize) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
 
+    let sender = {
+        let task = current_pcb();
+        let g = task.lock();
+        crate::cred::SigInfo::user(signum as i32, g.tgid as i32, g.model.cred.uid)
+    };
+    let send = |tgid| {
+        if signum >= 32 {
+            crate::task::send_group_info(tgid, sender).is_ok()
+        } else {
+            signum == 0 || crate::task::send_signal_to_group(tgid, signum)
+        }
+    };
     let caller = current_tgid();
     let pid_i = pid as i32;
 
@@ -6579,9 +6584,7 @@ fn sys_kill(pid: usize, signum: usize) -> AxResult<isize> {
         };
         drop(pm);
 
-        return signal_permitted_groups(targets, signum, |tgid| {
-            signum == 0 || crate::task::send_signal_to_group(tgid, signum)
-        });
+        return signal_permitted_groups(targets, signum, send);
     }
 
     // Resolve the target to a thread group. A TID of a worker thread is accepted
@@ -6600,7 +6603,7 @@ fn sys_kill(pid: usize, signum: usize) -> AxResult<isize> {
 
     // Self-signalling works through the same broadcast: any thread of the group
     // (including the caller) may pick it up.
-    if crate::task::send_signal_to_group(tgid, signum) {
+    if send(tgid) {
         Ok(0)
     } else {
         Err(AxError::NoSuchProcess)
@@ -6639,11 +6642,8 @@ fn sys_tgkill(tgid: usize, tid: usize, signum: usize) -> AxResult<isize> {
         (g.tgid as i32, g.model.cred.uid)
     };
     let info = crate::cred::SigInfo::new(signum as i32, crate::cred::SigInfo::SI_TKILL, 0, sender, uid);
-    if crate::task::send_signal_info_to(tid, signum, Some(info)) {
-        Ok(0)
-    } else {
-        Err(AxError::NoSuchProcess)
-    }
+    crate::task::send_signal_info_to(tid, signum, Some(info))?;
+    Ok(0)
 }
 
 /// sys_tkill: Send a signal to a single thread.
@@ -6723,6 +6723,21 @@ fn sys_sigaction(
     }
     if let Some(new_action) = new_action {
         *action = new_action;
+        let ignored = new_action.handler == crate::task::SIG_IGN ||
+            (new_action.handler == crate::task::SIG_DFL && !crate::task::signal_default_terminates(signum)
+                && !crate::task::signal_stops(signum));
+        if ignored {
+            let tgid = pcb_guard.tgid;
+            pcb_guard.thread_group.lock().shared_pending.clear(signum as i32);
+            drop(actions);
+            drop(pcb_guard);
+            let members = process::process_manager().lock().threads_of(tgid);
+            for (_, task) in members {
+                let g = task.lock();
+                g.pending_signals.lock().remove(signum as i32);
+                g.model.rt_pending.lock().clear(signum as i32);
+            }
+        }
     }
 
     Ok(0)
@@ -6800,8 +6815,7 @@ fn sys_sigreturn() -> AxResult<isize> {
 fn sys_sigpending(set_ptr: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
-    let pending = pcb_guard.pending_signals.lock();
-    let pending_u64 = pending.bits();
+    let pending_u64 = crate::task::pending_bits(&pcb_guard) & pcb_guard.signal_mask.lock().bits();
     crate::uaccess::copy_to_user_u64(&mut pcb_guard.aspace.lock(), set_ptr, pending_u64)?;
     Ok(0)
 }
@@ -7081,7 +7095,9 @@ fn read_siginfo(
     let signo = i32::from_le_bytes(raw[0..4].try_into().unwrap());
     let code = i32::from_le_bytes(raw[8..12].try_into().unwrap());
     let value = u64::from_le_bytes(raw[24..32].try_into().unwrap()) as usize;
-    Ok(crate::cred::SigInfo::new(signo, code, value, 0, 0))
+    let pid = i32::from_le_bytes(raw[16..20].try_into().unwrap());
+    let uid = u32::from_le_bytes(raw[20..24].try_into().unwrap());
+    Ok(crate::cred::SigInfo::new(signo, code, value, pid, uid))
 }
 
 /// 写一个 `siginfo_t`（`rt_sigtimedwait` 的返回载荷）。
@@ -7099,89 +7115,36 @@ fn write_siginfo(
     write_user_bytes(guard, ptr, &raw)
 }
 
-/// 把一条信号放进 `tgid` 的实时队列，并唤醒可能睡在 `sigsuspend` 里的线程。
-fn queue_signal_info(tgid: Pid, info: crate::cred::SigInfo) -> bool {
-    let threads = process::process_manager().lock().threads_of(tgid);
-    if threads.is_empty() {
-        return false;
-    }
-    for (_, pcb) in &threads {
-        let g = pcb.lock();
-        g.model.rt_pending.lock().push(info);
-        g.pending_signals.lock().add(info.signo);
-    }
-    if let Some(wq) = process::process_manager().lock().group_wait_queue(tgid) {
-        wq.notify_all(true);
-    }
-    true
+/// Enqueue one process-directed signal with user-supplied information.
+fn sys_rt_sigqueueinfo(pid: i32, signo: usize, uinfo: usize) -> AxResult<isize> {
+    if pid <= 0 { return Err(AxError::NoSuchProcess); }
+    if signo > 64 { return Err(AxError::InvalidInput); }
+    let target = pid as usize;
+    let info = user_queue_info(target, signo, uinfo)?;
+    check_signal_permission(target, signo)?;
+    if signo != 0 { crate::task::send_group_info(target, info)?; }
+    Ok(0)
 }
 
-/// `rt_sigqueueinfo(2)`：发送带载荷的信号。
-fn sys_rt_sigqueueinfo(pid: i32, signo: usize, uinfo: usize) -> AxResult<isize> {
-    if signo == 0 || signo > 64 {
-        return Err(AxError::InvalidInput);
+fn user_queue_info(target_group: usize, signo: usize, uinfo: usize) -> AxResult<crate::cred::SigInfo> {
+    let pcb = current_pcb();
+    let g = pcb.lock();
+    let mut info = read_siginfo(&g, uinfo)?;
+    if target_group != g.tgid && (info.code >= 0 || info.code == crate::cred::SigInfo::SI_TKILL) {
+        return Err(linux_err(LinuxError::EPERM));
     }
-    let (pid, signo, info) = {
-        let pcb = current_pcb();
-        let guard = pcb.lock();
-        let mut info = read_siginfo(&guard, uinfo)?;
-        info.signo = signo as i32;
-        info.pid = guard.tgid as i32;
-        info.uid = guard.model.cred.uid;
-        (pid, signo, info)
-    };
-    let _ = signo;
-
-    let target = if pid > 0 {
-        pid as usize
-    } else if pid == 0 {
-        current_tgid()
-    } else {
-        // 进程组广播：转成逐进程投递。
-        let pgid = (-pid) as usize;
-        let targets = process::process_manager().lock().pids_in_pgroup(pgid);
-        if targets.is_empty() {
-            return Err(AxError::NoSuchProcess);
-        }
-        return signal_permitted_groups(targets, signo, |tgid| queue_signal_info(tgid, info));
-    };
-
-    let target_pcb = process::process_manager().lock().get(target).ok_or(AxError::NoSuchProcess)?;
-    let tgid = target_pcb.lock().tgid;
-    check_signal_permission(tgid, signo)?;
-    if queue_signal_info(tgid, info) {
-        Ok(0)
-    } else {
-        Err(AxError::NoSuchProcess)
-    }
+    info.signo = signo as i32;
+    Ok(info)
 }
 
 /// `rt_tgsigqueueinfo(2)`：把带载荷的信号投给**某一个线程**。
 fn sys_rt_tgsigqueueinfo(tgid: usize, tid: usize, signo: usize, uinfo: usize) -> AxResult<isize> {
-    if signo == 0 || signo > 64 {
-        return Err(AxError::InvalidInput);
-    }
-    let target = process::process_manager()
-        .lock()
-        .get(tid)
-        .ok_or(AxError::NoSuchProcess)?;
+    if tgid == 0 || tid == 0 || signo > 64 { return Err(AxError::InvalidInput); }
+    let info = user_queue_info(tgid, signo, uinfo)?;
+    let target = process::process_manager().lock().get(tid).ok_or(AxError::NoSuchProcess)?;
     if target.lock().tgid != tgid { return Err(AxError::NoSuchProcess); }
     check_signal_permission(tid, signo)?;
-    let info = {
-        let pcb = current_pcb();
-        let guard = pcb.lock();
-        let mut info = read_siginfo(&guard, uinfo)?;
-        info.signo = signo as i32;
-        info.pid = guard.tgid as i32;
-        info.uid = guard.model.cred.uid;
-        info
-    };
-    let g = target.lock();
-    g.model.rt_pending.lock().push(info);
-    g.pending_signals.lock().add(info.signo);
-    let wq = g.wait_queue.clone();
-    drop(g);
-    wq.notify_all(true);
+    if signo != 0 { crate::task::send_signal_info_to(tid, signo, Some(info))?; }
     Ok(0)
 }
 
@@ -7212,35 +7175,7 @@ fn sys_rt_sigtimedwait(
     let timeout = if timeout_ptr == 0 { None } else { Some(read_timespec(timeout_ptr)?) };
     let started = axhal::time::monotonic_time();
     loop {
-        let taken = {
-            let g = pcb.lock();
-            let mut rt = g.model.rt_pending.lock();
-            let mut pending = g.pending_signals.lock();
-            let mut requested = want;
-            let mut found = None;
-            while requested != 0 {
-                let signo = requested.trailing_zeros() as i32 + 1;
-                if let Some(info) = rt.take(Some(signo), 0) {
-                    // For standard signals the bitmap and optional siginfo
-                    // describe one coalesced event. RT payloads remain queued.
-                    if signo < 32 {
-                        rt.clear(signo);
-                    }
-                    if rt.peek_signo(!crate::task::signal_to_bit(signo as usize)).is_none() {
-                        pending.remove(signo);
-                    }
-                    found = Some(info);
-                    break;
-                }
-                if pending.contains(signo) {
-                    pending.remove(signo);
-                    found = Some(crate::cred::SigInfo::user(signo, 0, 0));
-                    break;
-                }
-                requested &= requested - 1;
-            }
-            found
-        };
+        let taken = crate::task::take_pending(&pcb.lock(), want);
         if let Some(info) = taken {
             if info_ptr != 0 {
                 write_siginfo(&pcb.lock(), info_ptr, &info)?;
@@ -7292,14 +7227,7 @@ fn sys_sigsuspend(mask_ptr: usize, sigsetsize: usize) -> AxResult<isize> {
             pcb.lock().suspend_saved_mask = Some(old);
             break;
         }
-        // Queued realtime signals are consumed through rt_sigtimedwait.
-        // Preserve their existing wakeup path when no bitmap handler runs.
-        let queued_rt = {
-            let g = pcb.lock();
-            let blocked = g.signal_mask.lock().bits() | 0x7fff_ffff;
-            g.model.rt_pending.lock().peek_signo(blocked).is_some()
-        };
-        if queued_rt || crate::task::pending_group_exit_code().is_some() {
+        if crate::task::pending_group_exit_code().is_some() {
             pcb.lock().signal_mask.lock().set_bits(old);
             break;
         }
@@ -7846,9 +7774,8 @@ fn readiness_for_pcb(pcb: &ProcessControlBlock, kind: &FdKind, events: i16) -> i
     let mut ready = fd_readiness(kind, events);
     if let FdKind::SignalFd(object) = kind {
         let mask = object.mask.load(Ordering::Acquire);
-        let pending = pcb.pending_signals.lock().bits();
-        let realtime_pending = !pcb.model.rt_pending.lock().is_empty();
-        if events & POLLIN != 0 && (pending & mask != 0 || realtime_pending) {
+        let pending = crate::task::pending_bits(pcb);
+        if events & POLLIN != 0 && pending & mask != 0 {
             ready |= POLLIN;
         }
     }
