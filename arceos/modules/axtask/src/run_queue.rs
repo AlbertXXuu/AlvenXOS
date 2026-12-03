@@ -181,7 +181,7 @@ pub(crate) fn select_run_queue<G: BaseGuard>(task: &AxTaskRef) -> AxRunQueueRef<
 }
 
 #[cfg(feature = "sched-cfs")]
-pub(crate) fn set_task_policy(task: &AxTaskRef, policy: crate::TaskPolicy) {
+pub(crate) fn update_task_schedule(task: &AxTaskRef, update: impl FnOnce(&mut Scheduler) -> bool) {
     let _guard = kernel_guard::NoPreemptIrqSave::new();
     loop {
         #[cfg(feature = "smp")]
@@ -196,7 +196,7 @@ pub(crate) fn set_task_policy(task: &AxTaskRef, policy: crate::TaskPolicy) {
         let mut scheduler = rq.scheduler.lock();
         #[cfg(feature = "smp")]
         if task.cpu_id() as usize != cpu { continue; }
-        let runnable = scheduler.change_policy(task, policy);
+        let runnable = update(&mut scheduler);
         #[cfg(feature = "preempt")]
         if runnable && cpu == this_cpu_id() { crate::current().set_preempt_pending(true); }
         break;

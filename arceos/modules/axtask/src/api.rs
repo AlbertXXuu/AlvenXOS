@@ -189,7 +189,14 @@ pub const RR_INTERVAL_NS: u64 = 100_000_000;
 /// Apply a policy to a particular thread, including when it is runnable.
 #[cfg(feature = "sched-cfs")]
 pub fn set_task_policy(task: &AxTaskRef, policy: TaskPolicy) {
-    crate::run_queue::set_task_policy(task, policy);
+    crate::run_queue::update_task_schedule(task, |s| s.change_policy(task, policy));
+}
+
+/// Update the weight on the run queue that actually owns the target.
+#[cfg(feature = "sched-cfs")]
+pub fn set_task_nice(task: &AxTaskRef, nice: isize) {
+    use axsched::BaseScheduler;
+    crate::run_queue::update_task_schedule(task, |s| s.set_priority(task, nice));
 }
 
 /// Adds the given task to the run queue, returns the task reference.

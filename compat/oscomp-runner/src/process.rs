@@ -1647,6 +1647,11 @@ impl ProcessManager {
             .collect()
     }
 
+    /// Snapshot task references without holding the table lock while inspecting credentials.
+    pub fn task_snapshot(&self) -> Vec<Arc<Mutex<ProcessControlBlock>>> {
+        self.processes.values().cloned().collect()
+    }
+
     /// 阶段 8: every live process (thread-group leader) in the table.
     ///
     /// `kill(-1, sig)` walks this list: it signals every process the caller is

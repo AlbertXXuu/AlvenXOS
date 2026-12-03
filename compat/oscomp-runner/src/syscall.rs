@@ -5977,40 +5977,27 @@ fn write_sched_param(param_ptr: usize, priority: usize) -> AxResult<()> {
     write_user_bytes(&guard, param_ptr, &(priority as i32).to_le_bytes())
 }
 
-/// Target PCB of a `setpriority()`/`getpriority()` call.
-///
-/// Only `PRIO_PROCESS` is resolved by pid; `PRIO_PGRP`/`PRIO_USER` fall back to
-/// the caller, which keeps `nice()`-style callers working without walking the
-/// whole process table. An unknown pid is also mapped to the caller (recording
-/// the value instead of failing keeps buggy but harmless programs running).
-fn priority_target(who: usize) -> Arc<axstd::sync::Mutex<ProcessControlBlock>> {
-    if who == 0 || who == current_pid() {
-        return current_pcb();
+fn priority_targets(which: usize, who: usize) -> AxResult<Vec<Arc<Mutex<ProcessControlBlock>>>> {
+    if which > 2 { return Err(AxError::InvalidInput); }
+    let current = current_pcb();
+    if which == 0 {
+        let target = if who == 0 { current } else {
+            process::process_manager().lock().get(who)
+                .ok_or_else(|| linux_err(LinuxError::ESRCH))?
+        };
+        return Ok(alloc::vec![target]);
     }
-    process::process_manager()
-        .lock()
-        .get(who)
-        .unwrap_or_else(current_pcb)
-}
-
-/// The nice value currently recorded for the calling thread.
-fn current_nice() -> i32 {
-    let pcb = current_pcb();
-    let guard = pcb.lock();
-    guard.model.nice
-}
-
-/// Applies `nice` to the calling task **for real** and records it on its PCB.
-///
-/// `axtask::set_priority()` is the only way to change the weight of a running
-/// task; the preemptive CFS scheduler accepts `-20..=19`. The PCB copy keeps
-/// `getpriority()` and `/proc/<pid>/stat` consistent with the scheduler.
-fn apply_current_nice(nice: isize) -> isize {
-    let nice = nice.clamp(-20, 19);
-    axtask::set_priority(nice);
-    let pcb = current_pcb();
-    pcb.lock().model.nice = nice as i32;
-    nice
+    let id = if who != 0 { who } else {
+        let caller = current.lock();
+        if which == 1 { caller.thread_group.lock().pgid } else { caller.model.cred.uid as usize }
+    };
+    let mut tasks = process::process_manager().lock().task_snapshot();
+    tasks.retain(|pcb| {
+        let p = pcb.lock();
+        if which == 1 { p.thread_group.lock().pgid == id } else { p.model.cred.uid as usize == id }
+    });
+    if tasks.is_empty() { return Err(linux_err(LinuxError::ESRCH)); }
+    Ok(tasks)
 }
 
 const RESET_ON_FORK: usize = 0x4000_0000;
@@ -6109,50 +6096,34 @@ fn sys_sched_rr_get_interval(pid: usize, ts_ptr: usize) -> AxResult<isize> {
     Ok(0)
 }
 
-/// `setpriority(which, who, niceval)`.
-///
-/// The value must be in `-20..=19` (Linux returns `EINVAL` otherwise). When the
-/// target is the calling thread the new weight is pushed into the scheduler
-/// immediately; for another task only the bookkeeping value is recorded, as the
-/// runner has no handle on other threads' `TaskInner` (they pick it up when
-/// their own `setpriority()` call runs).
-fn sys_setpriority(which: usize, who: usize, niceval: isize) -> AxResult<isize> {
-    const PRIO_USER: usize = 2;
-    if which > PRIO_USER {
-        return Err(AxError::InvalidInput);
+fn sys_setpriority(which: usize, who: usize, requested: isize) -> AxResult<isize> {
+    let targets = priority_targets(which, who)?;
+    let nice = (requested as i32).clamp(-20, 19);
+    let euid = current_pcb().lock().model.cred.euid;
+    let mut error = None;
+    for target in targets {
+        let mut task = target.lock();
+        let model = &mut task.model;
+        if euid != 0 && euid != model.cred.uid && euid != model.cred.euid {
+            error = Some(linux_err(LinuxError::EPERM));
+            continue;
+        }
+        if euid != 0 && nice < model.nice && (20 - nice) as u64 > model.rlimits.get(crate::cred::RLIMIT_NICE).unwrap().cur {
+            error = Some(linux_err(LinuxError::EACCES));
+            continue;
+        }
+        if let Some(handle) = model.task_ref.upgrade() {
+            axtask::set_task_nice(&handle, nice as isize);
+        }
+        model.nice = nice;
     }
-    if !(-20..=19).contains(&niceval) {
-        return Err(AxError::InvalidInput);
-    }
-    let current = current_pcb();
-    let target = priority_target(who);
-    if Arc::ptr_eq(&current, &target) {
-        apply_current_nice(niceval);
-    } else {
-        target.lock().model.nice = niceval as i32;
-    }
-    Ok(0)
+    error.map_or(Ok(0), Err)
 }
 
-/// `getpriority(which, who)`.
-///
-/// Returns `20 - nice` (Linux' kernel encoding: 1..=40), so `nice(0)` and
-/// `getpriority()` round-trip through glibc correctly.
 fn sys_getpriority(which: usize, who: usize) -> AxResult<isize> {
-    const PRIO_USER: usize = 2;
-    if which > PRIO_USER {
-        return Err(AxError::InvalidInput);
-    }
-    let nice = priority_target(who).lock().model.nice;
-    Ok((20 - nice) as isize)
-}
-
-/// `nice(inc)`: add `inc` to the calling thread's nice value (the syscall has
-/// no asm-generic number, glibc's `nice()` calls `setpriority()` instead).
-#[allow(dead_code)]
-fn sys_nice(inc: isize) -> AxResult<isize> {
-    let current = current_nice() as isize;
-    Ok(apply_current_nice(current + inc))
+    let targets = priority_targets(which, who)?;
+    let best = targets.iter().map(|p| p.lock().model.nice).min().unwrap();
+    Ok((20 - best) as isize)
 }
 
 /// `getrandom(2)`。
