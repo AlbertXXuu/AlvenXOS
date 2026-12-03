@@ -566,7 +566,11 @@ impl Volume {
         if source == Some(meta.ino) || !open.contains_key(&meta.ino) {
             return Ok(None);
         }
-        let bytes = self.read_all(path).ok_or(AxError::NoMemory)?;
+        let size = usize::try_from(meta.size).map_err(|_| AxError::NoMemory)?;
+        let bytes = self.read_at(path, 0, size)?;
+        if bytes.len() != size {
+            return Err(AxError::Io);
+        }
         meta.nlink = 0;
         Ok(Some((meta.ino, FileHandle::unlinked_fat(meta, bytes))))
     }
@@ -616,13 +620,29 @@ impl Volume {
         let source = root.entry(old).map_err(as_fs_error)?;
         let old_pos = source.position();
         let ino = self.inode(old_pos);
-        if source.is_dir() {
-            let mut src = old.split('/');
-            let mut dst = new.split('/');
-            if src.all(|part| dst.next().is_some_and(|q| part.eq_ignore_ascii_case(q)))
-                && dst.next().is_some()
-            {
-                return Err(AxError::InvalidInput);
+        // FAT entries may be reached through either their 8.3 alias or their
+        // long name. Compare directory entries rather than textual prefixes.
+        let ancestor = |path: &str| {
+            path.match_indices('/').find_map(|(end, _)| {
+                root.entry(&path[..end])
+                    .ok()
+                    .filter(|entry| entry.position() == old_pos)
+                    .map(|_| end)
+            })
+        };
+        if source.is_dir() && ancestor(new).is_some() {
+            return Err(AxError::InvalidInput);
+        }
+        let mut moved = Vec::new();
+        for (&id, state) in open.iter() {
+            if let OpenLocation::Linked(path) = &state.location {
+                if id == ino {
+                    moved.push((id, new.to_string()));
+                } else if source.is_dir() {
+                    if let Some(end) = ancestor(path) {
+                        moved.push((id, alloc::format!("{}{}", new, &path[end..])));
+                    }
+                }
             }
         }
         let dest_pos = match root.entry(new) {
@@ -644,19 +664,8 @@ impl Volume {
         if let Some((id, file)) = saved {
             open.get_mut(&id).unwrap().location = OpenLocation::Unlinked(file);
         }
-        for (&id, entry) in open.iter_mut() {
-            if let OpenLocation::Linked(path) = &mut entry.location {
-                if id == ino {
-                    *path = new.to_string();
-                } else if source.is_dir()
-                    && path
-                        .get(..old.len())
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(old))
-                    && path.as_bytes().get(old.len()) == Some(&b'/')
-                {
-                    path.replace_range(..old.len(), new);
-                }
-            }
+        for (id, path) in moved {
+            open.get_mut(&id).unwrap().location = OpenLocation::Linked(path);
         }
         fs.sync().map_err(as_fs_error)
     }
