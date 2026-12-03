@@ -445,7 +445,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_FLOCK      => sys_flock(args[0], args[1]),
 
         // Time
-        SYS_GETTIMEOFDAY => sys_gettimeofday(args[0]),
+        SYS_GETTIMEOFDAY => sys_gettimeofday(args[0], args[1]),
         SYS_TIMES      => sys_times(args[0]),
         SYS_CLOCK_GETTIME => sys_clock_gettime(args[0], args[1]),
         SYS_CLOCK_GETRES => sys_clock_getres(args[0], args[1]),
@@ -4781,10 +4781,16 @@ fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<isize> 
         let guard = pcb.lock();
         read_user_string(&guard, path_ptr, 4096)?
     };
-    let path = resolve_at_nofollow(dirfd, &path)?;
     if flags & !AT_REMOVEDIR != 0 {
         return Err(AxError::InvalidInput);
     }
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let resolved = resolve_at_nofollow(dirfd, &path)?;
+    if flags & AT_REMOVEDIR != 0 {
+        if last == "." { return Err(AxError::InvalidInput); }
+        if last == ".." { return Err(AxError::DirectoryNotEmpty); }
+    }
+    let path = resolved;
     let cred = pcb.lock().model.cred.clone();
     let _attributes = path.file_system.attribute_lock().lock();
     let is_link = path.file_system.read_link(&path).is_some();
@@ -5173,17 +5179,18 @@ fn sys_flock(fd: usize, operation: usize) -> AxResult<isize> {
 // ============================================================
 
 /// sys_gettimeofday: Get the current time of day.
-fn sys_gettimeofday(tv_ptr: usize) -> AxResult<isize> {
+fn sys_gettimeofday(tv: usize, tz: usize) -> AxResult<isize> {
     let pcb = current_pcb();
-    let pcb_guard = pcb.lock();
-    let time = axhal::time::wall_time();
-    let secs = time.as_secs() as u64;
-    let usecs = time.subsec_micros() as u64;
-    // struct timeval { tv_sec: i64, tv_usec: i64 }
-    let mut buf = [0u8; 16];
-    buf[0..8].copy_from_slice(&secs.to_le_bytes());
-    buf[8..16].copy_from_slice(&usecs.to_le_bytes());
-    crate::uaccess::copy_to_user(&mut pcb_guard.aspace.lock(), tv_ptr, &buf)?;
+    let guard = pcb.lock();
+    if tv != 0 {
+        let time = axhal::time::wall_time();
+        let mut buf = [0u8; 16];
+        buf[..8].copy_from_slice(&time.as_secs().to_le_bytes());
+        buf[8..].copy_from_slice(&(time.subsec_micros() as u64).to_le_bytes());
+        write_user_bytes(&guard, tv, &buf)?;
+    }
+    // The guest's system timezone is UTC without daylight saving.
+    if tz != 0 { write_user_bytes(&guard, tz, &[0; 8])?; }
     Ok(0)
 }
 

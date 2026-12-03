@@ -50,6 +50,25 @@ pub struct Cred {
     pub groups: Arc<alloc::vec::Vec<u32>>,
 }
 
+/// Real IDs may switch to the old real or effective value. Effective IDs may
+/// also use the saved value. The saved ID changes only for an explicit real
+/// ID or for an effective ID different from the previous real ID.
+fn update_real_effective(privileged: bool, old: [u32; 3], real: u32, effective: u32)
+    -> Result<[u32; 3], ()>
+{
+    let [r, e, saved] = old;
+    if !privileged && ((real != u32::MAX && real != r && real != e)
+        || (effective != u32::MAX && !old.contains(&effective))) {
+        return Err(());
+    }
+    let next_r = if real == u32::MAX { r } else { real };
+    let next_e = if effective == u32::MAX { e } else { effective };
+    let next_saved = if real != u32::MAX || (effective != u32::MAX && effective != r) {
+        next_e
+    } else { saved };
+    Ok([next_r, next_e, next_saved])
+}
+
 impl Cred {
     pub fn in_group(&self, gid: u32) -> bool {
         self.fsgid == gid || self.groups.binary_search(&gid).is_ok()
@@ -121,24 +140,11 @@ impl Cred {
     }
 
     pub fn set_reuid(&mut self, ruid: u32, euid: u32) -> Result<(), ()> {
-        let ruid = if ruid == u32::MAX { self.uid } else { ruid };
-        let euid = if euid == u32::MAX { self.euid } else { euid };
-        if self.euid == 0 {
-            self.uid = ruid;
-            self.euid = euid;
-            self.suid = euid;
-            self.fsuid = euid;
-            Ok(())
-        } else if (ruid == self.uid || ruid == self.suid)
-            && (euid == self.uid || euid == self.suid || euid == self.euid)
-        {
-            self.uid = ruid;
-            self.euid = euid;
-            self.fsuid = euid;
-            Ok(())
-        } else {
-            Err(())
-        }
+        [self.uid, self.euid, self.suid] = update_real_effective(
+            self.euid == 0, [self.uid, self.euid, self.suid], ruid, euid,
+        )?;
+        self.fsuid = self.euid;
+        Ok(())
     }
 
     /// `setresuid(2)`：三个 ID 一起设，非 root 的每个新值都必须落在
@@ -188,24 +194,11 @@ impl Cred {
     }
 
     pub fn set_regid(&mut self, rgid: u32, egid: u32) -> Result<(), ()> {
-        let rgid = if rgid == u32::MAX { self.gid } else { rgid };
-        let egid = if egid == u32::MAX { self.egid } else { egid };
-        if self.euid == 0 {
-            self.gid = rgid;
-            self.egid = egid;
-            self.sgid = egid;
-            self.fsgid = egid;
-            Ok(())
-        } else if (rgid == self.gid || rgid == self.sgid)
-            && (egid == self.gid || egid == self.sgid || egid == self.egid)
-        {
-            self.gid = rgid;
-            self.egid = egid;
-            self.fsgid = egid;
-            Ok(())
-        } else {
-            Err(())
-        }
+        [self.gid, self.egid, self.sgid] = update_real_effective(
+            self.euid == 0, [self.gid, self.egid, self.sgid], rgid, egid,
+        )?;
+        self.fsgid = self.egid;
+        Ok(())
     }
 
     pub fn set_resgid(&mut self, rgid: u32, egid: u32, sgid: u32) -> Result<(), ()> {
