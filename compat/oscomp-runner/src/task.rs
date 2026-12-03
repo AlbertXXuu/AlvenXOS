@@ -407,7 +407,9 @@ pub fn send_group_info(tgid: Pid, info: crate::cred::SigInfo) -> AxResult<()> {
     if handler == SIG_IGN && recipient.is_some() { return Ok(()); }
     {
         let mut group = group.lock();
-        if group.threads.is_empty() { return Err(AxError::NoSuchProcess); }
+        // kill is allowed to observe a zombie before wait reaps its PID.
+        // There is no recipient left, so do not allocate queued information.
+        if group.threads.is_empty() { return Ok(()); }
         group.shared_pending.enqueue(info, uid, limit)?;
     }
     // Blocking waits can be interrupted immediately. Synchronous signal
