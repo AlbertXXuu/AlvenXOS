@@ -108,7 +108,11 @@ const DEFAULT_LTP: &str = concat!(
     "clock_nanosleep03:90,clock_nanosleep04:90,fpathconf01:90,pathconf01:90,pathconf02:90,readlink03:90,",
     "getrandom01:90,getrandom02:90,getrandom03:90,posix_fadvise01:90,posix_fadvise02:90,posix_fadvise03:90,",
     "posix_fadvise04:90,sched_rr_get_interval02:90,sched_rr_get_interval03:90,fcntl26:90,signalfd01:90,signalfd4_01:90,",
-    "signalfd4_02:90",
+    "signalfd4_02:90,",
+    // IPC allocation, atomic semop and memory-mapping regressions.
+    "semget01:90,semget02:90,semctl01:90,semctl02:90,semctl03:90,semctl04:90,",
+    "semctl05:90,semctl07:90,semctl08:90,semctl09:90,semop01:90,semop02:90,",
+    "semop03:90,semop04:90,semget05:90,msgget03:90,msync01:90,setpgid03:90",
 );
 #[cfg(not(target_arch = "riscv64"))]
 const DEFAULT_LTP: &str = "fork01:30,getpid01:30,getpid02:30,stat01:30,stat02:30,stat03:30";
