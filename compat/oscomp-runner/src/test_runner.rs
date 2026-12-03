@@ -82,7 +82,18 @@ const DEFAULT_LTP: &str = concat!(
     "setreuid06:60,setreuid07:60,signal01:60,signal02:60,signal03:60,signal04:60,",
     "signal05:60,sigpending02:60,statfs02:60,statfs03:60,statvfs02:60,statx02:60,",
     "statx03:60,symlink04:60,truncate02:60,truncate03:60,timerfd01:60,timerfd_gettime01:60,",
-    "timerfd_settime01:60,fcntl11:60,fcntl19:60,fcntl20:60,fcntl21:60,epoll_wait06:60",
+    "timerfd_settime01:60,fcntl11:60,fcntl19:60,fcntl20:60,fcntl21:60,epoll_wait06:60,",
+    // UTS names, CPU and scheduling queries, interval timers, signals and executable access.
+    "gethostname01:60,gethostname02:60,getdomainname01:60,sethostname01:60,sethostname02:60,sethostname03:60,",
+    "setdomainname01:60,setdomainname02:60,setdomainname03:60,getresuid01:60,getresuid02:60,getresuid03:60,",
+    "getresgid01:60,getresgid02:60,getresgid03:60,getcpu01:60,sysinfo01:60,sysinfo02:60,",
+    "sched_get_priority_max01:60,sched_get_priority_min01:60,sched_getparam03:60,sched_setparam01:60,sched_setparam02:60,sched_setparam03:60,",
+    "sched_setparam04:60,sched_setparam05:60,sched_setscheduler01:60,sched_setscheduler02:60,sched_setscheduler03:60,sched_setscheduler04:60,",
+    "getitimer01:60,getitimer02:60,setitimer01:180,setitimer02:60,nanosleep01:180,nanosleep02:60,",
+    "alarm02:60,alarm03:60,alarm05:60,alarm06:60,alarm07:60,sigaction01:60,",
+    "sigaction02:60,sigsuspend01:60,sigprocmask01:60,tgkill01:60,tgkill02:60,utsname01:60,",
+    "utsname02:60,utsname03:60,utsname04:60,execve02:60,execve03:60,execve04:60,",
+    "execve05:60",
 );
 #[cfg(not(target_arch = "riscv64"))]
 const DEFAULT_LTP: &str = "fork01:30,getpid01:30,getpid02:30,stat01:30,stat02:30,stat03:30";
