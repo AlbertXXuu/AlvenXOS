@@ -5148,6 +5148,8 @@ fn sys_syslog(action: i32, buf: usize, len: i32) -> AxResult<isize> {
 
 const CLOCK_REALTIME: usize = 0;
 const CLOCK_MONOTONIC: usize = 1;
+const CLOCK_PROCESS_CPUTIME_ID: usize = 2;
+const CLOCK_THREAD_CPUTIME_ID: usize = 3;
 const CLOCK_MONOTONIC_RAW: usize = 4;
 const CLOCK_REALTIME_COARSE: usize = 5;
 const CLOCK_MONOTONIC_COARSE: usize = 6;
@@ -5157,6 +5159,21 @@ const CLOCK_TAI: usize = 11;
 fn clock_now(clockid: usize) -> AxResult<axhal::time::TimeValue> {
     match clockid {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_TAI => Ok(axhal::time::wall_time()),
+        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
+            let ticks = if clockid == CLOCK_PROCESS_CPUTIME_ID {
+                let (user, system, _, _) = crate::task::group_cpu_times(current_tgid());
+                user.saturating_add(system)
+            } else {
+                let pcb = current_pcb();
+                let thread = pcb.lock();
+                thread.model.utime_ticks.saturating_add(thread.model.stime_ticks)
+            };
+            let hz = crate::config::TICKS_PER_SEC as u64;
+            Ok(core::time::Duration::new(
+                ticks / hz,
+                ((ticks % hz) * 1_000_000_000 / hz) as u32,
+            ))
+        }
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
             Ok(axhal::time::monotonic_time())
         }
@@ -5184,7 +5201,13 @@ fn sys_clock_getres(clockid: usize, tp_ptr: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
     let mut buf = [0u8; 16];
-    buf[8..16].copy_from_slice(&1_000i64.to_le_bytes()); // 1 microsecond
+    let resolution_ns = match clockid {
+        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
+            1_000_000_000i64 / crate::config::TICKS_PER_SEC as i64
+        }
+        _ => 1_000,
+    };
+    buf[8..16].copy_from_slice(&resolution_ns.to_le_bytes());
     write_user_bytes(&guard, tp_ptr, &buf)?;
     Ok(0)
 }
