@@ -268,7 +268,13 @@ fn root_fs() -> &'static Mutex<MemFs> {
         ] {
             dirs.insert(String::from(d));
         }
-        MEMFS.init_once(Mutex::new(MemFs::new(dirs)));
+        let mut fs = MemFs::new(dirs);
+        // POSIX shared-memory objects live in a writable, shared directory.
+        if matches!(axstd::fs::metadata("/dev/shm"), Err(axstd::io::Error::NotFound)) {
+            fs.dirs.insert("/dev/shm".into());
+            fs.modes.insert("/dev/shm".into(), 0o1777);
+        }
+        MEMFS.init_once(Mutex::new(fs));
     }
     &MEMFS
 }
