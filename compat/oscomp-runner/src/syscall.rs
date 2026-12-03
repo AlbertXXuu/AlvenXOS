@@ -501,7 +501,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_MEMBARRIER | SYS_MLOCK | SYS_MUNLOCK => Ok(0),
         SYS_SET_ROBUST_LIST => sys_set_robust_list(args[0], args[1]),
         SYS_GET_ROBUST_LIST => sys_get_robust_list(args[0] as i32, args[1], args[2]),
-        SYS_FUTEX      => sys_futex(args[0], args[1], args[2]),
+        SYS_FUTEX      => sys_futex(args[0], args[1], args[2], args[3]),
         SYS_SCHED_SETAFFINITY => sys_setaffinity(args[0], args[1], args[2]),
         SYS_SCHED_GETAFFINITY => sys_getaffinity(args[0], args[1], args[2]),
         SYS_SCHED_SETSCHEDULER => sys_setscheduler(args[0], args[1], args[2]),
@@ -5180,9 +5180,9 @@ fn wake_futex_queue(aspace: &Arc<Mutex<AddrSpace>>, addr: usize, count: usize, p
 /// sys_futex: the wait/wake pair the pthread runtime needs.
 ///
 /// WAIT checks the futex word before queueing and returns after a counted wake.
-/// WAKE reports the number of tasks it notified. Timeout and bitset matching
-/// are outside this runtime's current futex support.
-fn sys_futex(uaddr: usize, op: usize, val: usize) -> AxResult<isize> {
+/// WAIT takes a relative monotonic timeout. WAIT_BITSET accepts an absolute
+/// deadline on CLOCK_MONOTONIC or CLOCK_REALTIME. WAKE ignores the timeout.
+fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize) -> AxResult<isize> {
     const FUTEX_WAIT: usize = 0;
     const FUTEX_WAKE: usize = 1;
     const FUTEX_WAIT_BITSET: usize = 9;
@@ -5206,6 +5206,22 @@ fn sys_futex(uaddr: usize, op: usize, val: usize) -> AxResult<isize> {
         return Ok(wake_futex_queue(&aspace, uaddr, val, private) as isize);
     }
 
+    const FUTEX_CLOCK_REALTIME: usize = 256;
+    let clock = if cmd == FUTEX_WAIT_BITSET && op & FUTEX_CLOCK_REALTIME != 0 {
+        CLOCK_REALTIME
+    } else {
+        CLOCK_MONOTONIC
+    };
+    let deadline = if timeout_ptr == 0 {
+        None
+    } else {
+        let value = read_timespec(timeout_ptr)?;
+        Some(if cmd == FUTEX_WAIT {
+            axhal::time::monotonic_time().saturating_add(value)
+        } else {
+            value
+        })
+    };
     let slot = futex_queue(&aspace, uaddr, private, true).ok_or(AxError::BadState)?;
     let interval = core::time::Duration::from_millis(50);
     loop {
@@ -5216,9 +5232,18 @@ fn sys_futex(uaddr: usize, op: usize, val: usize) -> AxResult<isize> {
         if read_futex_word(&aspace, uaddr)? != val as u32 {
             return Err(AxError::WouldBlock);
         }
+        let wait = if let Some(end) = deadline {
+            let remaining = end.saturating_sub(clock_now(clock)?);
+            if remaining.is_zero() {
+                return Err(linux_err(LinuxError::ETIMEDOUT));
+            }
+            interval.min(remaining)
+        } else {
+            interval
+        };
         // The internal retry also lets a running sibling's exit_group
         // request cancel a futex wait which would otherwise be indefinite.
-        if slot.queue.wait_timeout_if(interval, || {
+        if slot.queue.wait_timeout_if(wait, || {
             slot.wake_sequence.load(Ordering::Acquire) == sequence
         }) == Some(false) {
             return Ok(0);
