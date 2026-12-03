@@ -1531,14 +1531,14 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         guard.model = kept;
         #[cfg(target_arch = "riscv64")]
         {
-        let ordinary = match &backing {
-            process::ExecBacking::File(access) => {
-                let mode = access.file.metadata();
-                mode.mode & 0o6000 == 0 && mode.allows(&guard.model.cred, 4)
-            }
-            _ => true,
-        };
-        guard.model.dumpable.store(ordinary, Ordering::Release);
+            let ordinary = match &backing {
+                process::ExecBacking::File(access) => {
+                    let mode = access.file.metadata();
+                    mode.mode & 0o6000 == 0 && mode.allows(&guard.model.cred, 4)
+                }
+                _ => true,
+            };
+            guard.model.dumpable.store(ordinary, Ordering::Release);
         }
         guard.thread_group.lock().has_execed = true;
         // The new image leaves any address space shared by CLONE_VM peers.

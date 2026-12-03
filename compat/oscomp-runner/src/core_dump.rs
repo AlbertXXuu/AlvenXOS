@@ -56,7 +56,7 @@ fn image(
     // only permits a subset. Program headers are emitted in address order.
     let sp = VirtAddr::from_usize(cx.x[2]);
     let pc = VirtAddr::from_usize(cx.sepc);
-    ranges.sort_by_key(|&(start, len, _)| {
+    ranges.sort_unstable_by_key(|&(start, len, _)| {
         let span = start..start + len;
         if span.contains(&sp) {
             0
@@ -80,7 +80,7 @@ fn image(
         loads.push((start, mem_len, size, len, flags));
         size = size.checked_add(len).ok_or(AxError::NoMemory)?;
     }
-    loads.sort_by_key(|row| row.0);
+    loads.sort_unstable_by_key(|row| row.0);
     // A limit smaller than the next alignment boundary still holds all notes.
     let file_size = loads
         .iter()

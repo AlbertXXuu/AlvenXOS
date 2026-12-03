@@ -326,7 +326,6 @@ impl AddrSpace {
         self.map_with_backend(start, size, flags, backend)
     }
 
-    /// Counts resident PTEs without faulting pages into the address space.
     /// Contiguous runs of backed, readable user pages for a postmortem image.
     /// Device and kernel mappings are excluded. Unpopulated holes have no payload.
     pub fn core_ranges(&self) -> AxResult<Vec<(VirtAddr, usize, MappingFlags)>> {
@@ -361,6 +360,7 @@ impl AddrSpace {
         Ok(ranges)
     }
 
+    /// Counts resident PTEs without faulting pages into the address space.
     pub fn mapping_stats(&self) -> AxResult<Vec<MappingStats>> {
         let mut stats = Vec::new();
         for area in self.areas.iter().filter(|a| a.flags().contains(MappingFlags::USER)) {

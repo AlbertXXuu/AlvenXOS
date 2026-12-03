@@ -1401,8 +1401,7 @@ impl FileSystem {
     #[cfg(target_arch = "riscv64")]
     pub fn write_core(&self, path: &str, cred: &crate::cred::Cred, data: Vec<u8>) -> AxResult {
         self.require_overlay_mutation()?;
-        let parent = self.metadata(parent_of(path)).ok_or(AxError::NotFound)?;
-        if !parent.is_dir || !parent.allows(cred, 1) { return Err(AxError::PermissionDenied); }
+        let _mount_writer = self.open_writer()?;
         // Hydrate ordinary lower-layer metadata through the existing inode cache.
         // The final entry is checked again under the overlay lock.
         let base = self.base_metadata(path);
@@ -1411,12 +1410,19 @@ impl FileSystem {
             let _ = self.open_file(path);
         }
         let _attributes = self.attribute_lock().lock();
+        let parent_name = parent_of(path);
+        let directory = self.pin_directory(parent_name).ok_or(AxError::NotADirectory)?;
         let mut fs = self.overlay().lock();
-        if fs.symlinks.contains_key(path) || fs.dirs.contains(path) || fs.special.contains_key(path) {
+        if !fs.dir_flags.get(parent_name).is_some_and(|entry| Arc::ptr_eq(entry, &directory))
+            || fs.symlinks.contains_key(path) || fs.dirs.contains(path) || fs.special.contains_key(path) {
             return Err(AxError::PermissionDenied);
         }
-        if !parent.allows(cred, 3) { return Err(AxError::PermissionDenied); }
-        fs.flags(parent_of(path)).check_write(false)?;
+        let gid = {
+            let parent = directory.lock();
+            if !parent.meta.allows(cred, 3) { return Err(AxError::PermissionDenied); }
+            parent.flags.check_write(false)?;
+            if parent.meta.mode & 0o2000 != 0 { parent.meta.gid } else { cred.fsgid }
+        };
         if let Some(file) = fs.files.get(path).cloned() {
             let inode = file.0.lock();
             let meta = &inode.meta;
@@ -1430,7 +1436,6 @@ impl FileSystem {
         }
         // Install a fresh owner-only inode. Open descriptors or shared mappings
         // of an earlier core cannot observe this process's private memory.
-        let gid = if parent.mode & 0o2000 != 0 { parent.gid } else { cred.fsgid };
         fs.install_regular(path, data, 0o600, cred.fsuid, gid);
         fs.removed.remove(path);
         Ok(())
