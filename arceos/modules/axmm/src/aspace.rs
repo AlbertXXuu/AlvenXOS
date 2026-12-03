@@ -755,7 +755,12 @@ impl AddrSpace {
             }
             let Ok((frame, _, _)) = self.pt.query(page) else {
                 let area = self.areas.find(page).ok_or(AxError::BadAddress)?;
-                if area.backend().page_source().is_none() && !area.backend().is_shared() {
+                // A kernel copy into argv or a signal frame can be the first
+                // write to a demand-paged user stack.
+                if area.backend().page_source().is_none()
+                    && !area.backend().is_shared()
+                    && !area.flags().contains(MappingFlags::WRITE | MappingFlags::USER)
+                {
                     return Err(AxError::BadAddress);
                 }
                 if !area.backend().handle_page_fault(

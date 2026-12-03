@@ -1278,7 +1278,7 @@ pub fn setup_initial_elf(
         stack_base,
         layout::USER_STACK_SIZE,
         MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
-        true,
+        false,
     )?;
 
     let main_type = crate::elf_loader::elf_type(elf_data)?;
@@ -1361,7 +1361,7 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         axhal::paging::MappingFlags::READ
             | axhal::paging::MappingFlags::WRITE
             | axhal::paging::MappingFlags::USER,
-        true,
+        false,
     )?;
 
     let main_type = crate::elf_loader::elf_type(&elf_data)?;
