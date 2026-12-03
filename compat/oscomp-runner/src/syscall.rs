@@ -74,6 +74,8 @@ pub const SYS_PREAD64:    usize = 67;
 pub const SYS_PWRITE64:   usize = 68;
 pub const SYS_PREADV:     usize = 69;
 pub const SYS_PWRITEV:    usize = 70;
+pub const SYS_PREADV2:    usize = 286;
+pub const SYS_PWRITEV2:   usize = 287;
 pub const SYS_OPENAT:     usize = 56;
 pub const SYS_CLOSE:      usize = 57;
 pub const SYS_STATFS:     usize = 43;
@@ -380,6 +382,10 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_PWRITE64   => sys_pwrite64(args[0], args[1], args[2], args[3] as i64),
         SYS_PREADV     => sys_preadv(args[0], args[1], args[2], args[3] as i64),
         SYS_PWRITEV    => sys_pwritev(args[0], args[1], args[2], args[3] as i64),
+        // Native LP64 supplies the complete offset in a3. The raw Linux ABI
+        // reserves a4 for the high word and passes RWF flags in a5.
+        SYS_PREADV2    => sys_preadv2(args[0], args[1], args[2], args[3] as i64, args[5] as u32),
+        SYS_PWRITEV2   => sys_pwritev2(args[0], args[1], args[2], args[3] as i64, args[5] as u32),
         SYS_OPENAT     => sys_openat(args[0], args[1], args[2], args[3]),
         SYS_CLOSE      => sys_close(args[0]),
         SYS_DUP        => sys_dup(args[0]),
@@ -2907,7 +2913,25 @@ fn sys_preadv(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64) -> AxResult
     if offset < 0 {
         return Err(AxError::InvalidInput);
     }
-    let entry = positioned_fd_entry(fd)?;
+    read_file_vectors(positioned_fd_entry(fd)?, iov_ptr, iovcnt, offset)
+}
+
+fn sys_preadv2(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64, flags: u32) -> AxResult<isize> {
+    if flags != 0 {
+        return Err(AxError::OperationNotSupported);
+    }
+    if offset == -1 {
+        return sys_readv(fd, iov_ptr, iovcnt);
+    }
+    sys_preadv(fd, iov_ptr, iovcnt, offset)
+}
+
+fn read_file_vectors(
+    entry: process::FdEntry,
+    iov_ptr: usize,
+    iovcnt: usize,
+    offset: i64,
+) -> AxResult<isize> {
     match entry.kind {
         FdKind::File | FdKind::Block(_) if entry.flags & O_WRONLY != 0 => {
             return Err(AxError::BadFileDescriptor);
@@ -2916,29 +2940,37 @@ fn sys_preadv(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64) -> AxResult
         FdKind::Dir => return Err(AxError::IsADirectory),
         _ => return Err(linux_err(LinuxError::ESPIPE)),
     }
-    let (iovecs, count) = positioned_iovecs(iov_ptr, iovcnt, offset)?;
+    let (iovecs, count) = positioned_iovecs(iov_ptr, iovcnt, offset.max(0))?;
     if count == 0 {
         return Ok(0);
     }
+    let generated = crate::procfs::read_content(&entry.path)?;
     let pcb = current_pcb();
+    let guard = pcb.lock();
+    // Keep one shared open-file cursor for the complete vector. Preadv
+    // uses an explicit position and does not serialize on the cursor.
+    let mut cursor = (offset == -1).then(|| entry.offset.lock());
+    let position = cursor.as_deref().copied().unwrap_or(offset as u64);
+    if position > (i64::MAX as u64).saturating_sub(count as u64) {
+        return Err(AxError::InvalidInput);
+    }
     let data = match entry.kind {
         FdKind::Block(node) => {
             let mut data = Vec::new();
             data.try_reserve_exact(count)
                 .map_err(|_| AxError::NoMemory)?;
             data.resize(count, 0);
-            let n = node.read_at(offset as u64, &mut data)?;
+            let n = node.read_at(position, &mut data)?;
             data.truncate(n);
             data
         }
-        _ => match crate::procfs::read_content(&entry.path)? {
-            Some(contents) => memfs::read_range(&contents, offset as u64, count).to_vec(),
+        _ => match generated {
+            Some(contents) => memfs::read_range(&contents, position, count).to_vec(),
             None => entry
                 .file_system
-                .read_at(&entry.path, offset as u64, count)?,
+                .read_at(&entry.path, position, count)?,
         },
     };
-    let guard = pcb.lock();
     let mut aspace = guard.aspace.lock();
     let read = copy_positioned_iovecs(&iovecs, data.len(), |address, bytes| {
         crate::uaccess::check_user_range(address, bytes.len())?;
@@ -2950,6 +2982,9 @@ fn sys_preadv(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64) -> AxResult
         )?;
         crate::uaccess::copy_to_user(&mut aspace, address, &data[bytes])
     })?;
+    if let Some(cursor) = &mut cursor {
+        **cursor += read as u64;
+    }
     Ok(read as isize)
 }
 
@@ -2957,7 +2992,30 @@ fn sys_pwritev(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64) -> AxResul
     if offset < 0 {
         return Err(AxError::InvalidInput);
     }
-    let entry = positioned_fd_entry(fd)?;
+    write_file_vectors(positioned_fd_entry(fd)?, iov_ptr, iovcnt, offset, false)
+}
+
+fn sys_pwritev2(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64, flags: u32) -> AxResult<isize> {
+    const RWF_APPEND: u32 = 0x10;
+    if flags & !RWF_APPEND != 0 {
+        return Err(AxError::OperationNotSupported);
+    }
+    if offset < -1 {
+        return Err(AxError::InvalidInput);
+    }
+    if flags == 0 && offset == -1 {
+        return sys_writev(fd, iov_ptr, iovcnt);
+    }
+    write_file_vectors(positioned_fd_entry(fd)?, iov_ptr, iovcnt, offset, flags & RWF_APPEND != 0)
+}
+
+fn write_file_vectors(
+    entry: process::FdEntry,
+    iov_ptr: usize,
+    iovcnt: usize,
+    offset: i64,
+    append: bool,
+) -> AxResult<isize> {
     match entry.kind {
         FdKind::File | FdKind::Block(_) if entry.flags & (O_WRONLY | O_RDWR) == 0 => {
             return Err(AxError::BadFileDescriptor);
@@ -2968,7 +3026,7 @@ fn sys_pwritev(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64) -> AxResul
         _ => return Err(linux_err(LinuxError::ESPIPE)),
     }
     entry.file_system.require_writable()?;
-    let (iovecs, count) = positioned_iovecs(iov_ptr, iovcnt, offset)?;
+    let (iovecs, count) = positioned_iovecs(iov_ptr, iovcnt, offset.max(0))?;
     if count == 0 {
         return Ok(0);
     }
@@ -2989,11 +3047,22 @@ fn sys_pwritev(fd: usize, iov_ptr: usize, iovcnt: usize, offset: i64) -> AxResul
                 .map_err(|_| AxError::BadAddress)
         })?
     };
-    // Linux applies O_APPEND to pwritev, without changing the open cursor.
-    let position = (entry.flags & O_APPEND == 0).then_some(offset as u64);
-    let (written, _) = entry
+    let mut cursor = (offset == -1).then(|| entry.offset.lock());
+    let position = if append || entry.flags & O_APPEND != 0 {
+        None
+    } else {
+        let start = cursor.as_deref().copied().unwrap_or(offset as u64);
+        if start > (i64::MAX as u64).saturating_sub(copied as u64) {
+            return Err(AxError::InvalidInput);
+        }
+        Some(start)
+    };
+    let (written, end) = entry
         .file_system
         .write_at(&entry.path, position, &data[..copied])?;
+    if let Some(cursor) = &mut cursor {
+        **cursor = end;
+    }
     Ok(written as isize)
 }
 
@@ -3028,12 +3097,17 @@ fn udp_iovec_buffer(size: usize) -> AxResult<Vec<u8>> {
 }
 
 fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
-    let stdin_flags = fd_entry_of(fd)
-        .ok()
-        .and_then(|entry| matches!(entry.kind, FdKind::Stdin).then_some(entry.flags));
-    if let Some(flags) = stdin_flags {
-        check_stdin_read_access(flags)?;
-    }
+    let (stdin_flags, socket) = match fd_entry_of(fd) {
+        Ok(entry) => match entry.kind {
+            FdKind::File | FdKind::Block(_) => return read_file_vectors(entry, iov_ptr, iovcnt, -1),
+            FdKind::Stdin => {
+                check_stdin_read_access(entry.flags)?;
+                (Some(entry.flags), None)
+            }
+            _ => (None, None),
+        },
+        Err(_) => (None, Some(crate::net::Socket::from_fd(fd)?)),
+    };
     if iovcnt == 0 {
         return Ok(0);
     }
@@ -3050,7 +3124,7 @@ fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
         }
         return Ok(scatter_iovecs(&iovecs, &buffer[..received])? as isize);
     }
-    if let Ok(socket) = crate::net::Socket::from_fd(fd) {
+    if let Some(socket) = socket {
         if let crate::net::Socket::Udp(udp) = socket.as_ref() {
             let capacity = iovecs.iter()
                 .fold(0usize, |sum, &(_, len)| sum.saturating_add(len))
@@ -3184,11 +3258,18 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
 }
 
 fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
+    let socket = match fd_entry_of(fd) {
+        Ok(entry) if matches!(entry.kind, FdKind::File | FdKind::Block(_)) => {
+            return write_file_vectors(entry, iov_ptr, iovcnt, -1, false);
+        }
+        Ok(_) => None,
+        Err(_) => Some(crate::net::Socket::from_fd(fd)?),
+    };
     if iovcnt == 0 {
         return Ok(0);
     }
     let iovecs = read_iovecs(iov_ptr, iovcnt)?;
-    if let Ok(socket) = crate::net::Socket::from_fd(fd) {
+    if let Some(socket) = socket {
         if let crate::net::Socket::Udp(udp) = socket.as_ref() {
             let size = iovecs.iter()
                 .try_fold(0usize, |sum, &(_, len)| sum.checked_add(len))
