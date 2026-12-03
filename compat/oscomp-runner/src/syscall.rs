@@ -3245,7 +3245,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
                 let mut fd_table = pcb_guard.fd_table.lock();
                 fd_table.alloc_entry(flags, path, FdKind::Char(node))
             };
-            return fd.map(|f| f as isize).ok_or(AxError::NoMemory);
+            return fd.map(|f| f as isize).ok_or(AxError::TooManyOpenFiles);
         }
         if let Some(node) = crate::drivers::blockdev::lookup(&path) {
             // The read-only disk rejects writes at the I/O entry points.
@@ -3253,7 +3253,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
                 let mut fd_table = pcb_guard.fd_table.lock();
                 fd_table.alloc_entry(flags, path, FdKind::Block(node))
             };
-            return fd.map(|f| f as isize).ok_or(AxError::NoMemory);
+            return fd.map(|f| f as isize).ok_or(AxError::TooManyOpenFiles);
         }
     }
 
@@ -3263,7 +3263,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
             let mut fd_table = pcb_guard.fd_table.lock();
             fd_table.alloc_entry(flags, path, kind)
         };
-        return fd.map(|f| f as isize).ok_or(AxError::NoMemory);
+        return fd.map(|f| f as isize).ok_or(AxError::TooManyOpenFiles);
     }
 
     // 阶段 8: synthetic procfs. `/proc/self/...` is not a real file, so it has to
@@ -3283,7 +3283,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
                 let mut fd_table = pcb_guard.fd_table.lock();
                 fd_table.alloc_entry(flags, path, FdKind::Dir)
             };
-            return fd.map(|f| f as isize).ok_or(AxError::NoMemory);
+            return fd.map(|f| f as isize).ok_or(AxError::TooManyOpenFiles);
         }
         if flags & O_DIRECTORY != 0 {
             return Err(AxError::NotADirectory);
@@ -3292,9 +3292,12 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
             let mut fd_table = pcb_guard.fd_table.lock();
             fd_table.alloc_entry(flags, path, FdKind::File)
         };
-        return fd.map(|f| f as isize).ok_or(AxError::NoMemory);
+        return fd.map(|f| f as isize).ok_or(AxError::TooManyOpenFiles);
     }
 
+    // Keep the slot available until install so EMFILE cannot create or truncate a file.
+    let mut fd_table = pcb_guard.fd_table.lock();
+    fd_table.free_fd_at_least(0).ok_or(AxError::TooManyOpenFiles)?;
     let existed = file_system.exists(&path);
     if flags & (O_WRONLY | O_RDWR | O_TRUNC) != 0 || !existed && flags & O_CREAT != 0 {
         file_system.require_writable()?;
@@ -3320,9 +3323,9 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
         if flags & (O_WRONLY | O_RDWR) != 0 {
             return Err(AxError::IsADirectory);
         }
-        let fd = pcb_guard.fd_table.lock()
+        let fd = fd_table
             .alloc_fs_entry(flags, path, FdKind::Dir, file_system)
-            .ok_or(AxError::NoMemory)?;
+            .ok_or(AxError::TooManyOpenFiles)?;
         return Ok(fd as isize);
     }
     if flags & O_DIRECTORY != 0 {
@@ -3332,10 +3335,9 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, _mode: usize) -> AxRe
         file_system.truncate(&path, 0)?;
     }
 
-    let mut fd_table = pcb_guard.fd_table.lock();
     let fd = fd_table
         .alloc_fs_entry(flags, path, FdKind::File, file_system)
-        .ok_or(AxError::NoMemory)?;
+        .ok_or(AxError::TooManyOpenFiles)?;
     if let Some(entry) = fd_table.get_mut(fd) {
         if flags & O_APPEND != 0 {
             *entry.offset.lock() = meta.size;
@@ -3361,7 +3363,8 @@ fn sys_dup(old_fd: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
     let mut fd_table = pcb_guard.fd_table.lock();
-    let new_fd = fd_table.free_fd_at_least(0).ok_or(AxError::NoMemory)?;
+    fd_table.fd_flags(old_fd)?;
+    let new_fd = fd_table.free_fd_at_least(0).ok_or(AxError::TooManyOpenFiles)?;
     fd_table.dup2(old_fd, new_fd, false)?;
     Ok(new_fd as isize)
 }
@@ -3419,10 +3422,11 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
         F_DUPFD | F_DUPFD_CLOEXEC => {
             // Linux reports `EINVAL` (not `ENOMEM`) when `arg` is beyond the open
             // file limit.
-            if arg >= process::MAX_FD {
+            fd_table.fd_flags(fd)?;
+            if arg >= fd_table.limit {
                 return Err(AxError::InvalidInput);
             }
-            let new_fd = fd_table.free_fd_at_least(arg).ok_or(AxError::NoMemory)?;
+            let new_fd = fd_table.free_fd_at_least(arg).ok_or(AxError::TooManyOpenFiles)?;
             fd_table.dup2(fd, new_fd, cmd == F_DUPFD_CLOEXEC)?;
             Ok(new_fd as isize)
         }
@@ -4063,7 +4067,7 @@ fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
     let mut fd_table = guard.fd_table.lock();
-    let (r, w) = fd_table.create_pipe().ok_or(AxError::NoMemory)?;
+    let (r, w) = fd_table.create_pipe().ok_or(AxError::TooManyOpenFiles)?;
     for fd in [r, w] {
         if let Some(e) = fd_table.get_mut(fd) {
             e.flags |= (flags as u32) & (O_CLOEXEC | crate::process::O_NONBLOCK);
@@ -4073,7 +4077,11 @@ fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> AxResult<isize> {
     let mut bytes = [0u8; 8];
     bytes[0..4].copy_from_slice(&pipefds[0].to_le_bytes());
     bytes[4..8].copy_from_slice(&pipefds[1].to_le_bytes());
-    write_user_bytes(&guard, pipefd_ptr, &bytes)?;
+    if let Err(err) = write_user_bytes(&guard, pipefd_ptr, &bytes) {
+        let _ = fd_table.close(r);
+        let _ = fd_table.close(w);
+        return Err(err);
+    }
     Ok(0)
 }
 

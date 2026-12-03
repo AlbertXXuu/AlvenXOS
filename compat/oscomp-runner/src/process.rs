@@ -558,7 +558,7 @@ impl FdTable {
     /// duplicating: if the caller allocated a placeholder first, a failed
     /// duplication would leave that placeholder behind as a bogus descriptor.
     pub fn free_fd_at_least(&self, min_fd: usize) -> Option<usize> {
-        (min_fd..self.table.len()).find(|&i| self.table[i].is_none() && !self.sockets.contains_key(&i))
+        (min_fd..self.limit.min(self.table.len())).find(|&i| self.table[i].is_none() && !self.sockets.contains_key(&i))
     }
 
     /// Allocate a file descriptor for a network socket.
@@ -580,11 +580,6 @@ impl FdTable {
     }
 
     pub fn alloc_entry(&mut self, flags: u32, path: String, kind: FdKind) -> Option<usize> {
-        // 维度三：`RLIMIT_NOFILE` 真正生效（以前是无限分配，直到内存耗尽）。
-        let used = self.table.iter().filter(|e| e.is_some()).count() + self.sockets.len();
-        if used >= self.limit {
-            return None;
-        }
         // Same "lowest free number" rule as `dup()`, and the same guarantee that
         // a socket fd is never handed out twice.
         let fd = self.free_fd_at_least(0)?;
@@ -611,9 +606,12 @@ impl FdTable {
         let r = self.alloc_entry(
             O_RDONLY, String::from("pipe:[read]"), FdKind::PipeRead(pipe.clone()),
         )?;
-        let w = self.alloc_entry(
+        let Some(w) = self.alloc_entry(
             O_WRONLY, String::from("pipe:[write]"), FdKind::PipeWrite(pipe),
-        )?;
+        ) else {
+            let _ = self.close(r);
+            return None;
+        };
         Some((r, w))
     }
 
@@ -653,7 +651,7 @@ impl FdTable {
     /// * sockets can be duplicated like files: both descriptors share one
     ///   `Arc<Socket>`, so they read and write the same connection.
     pub fn dup2(&mut self, old_fd: usize, new_fd: usize, cloexec: bool) -> AxResult<usize> {
-        if old_fd >= self.table.len() || new_fd >= self.table.len() {
+        if old_fd >= self.table.len() || new_fd >= self.limit.min(self.table.len()) {
             return Err(AxError::BadFileDescriptor);
         }
         // Refuse a bogus source before anything at `new_fd` is touched.
