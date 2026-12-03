@@ -311,12 +311,28 @@ impl Suite<'_> {
         }
         for (case, line) in cases {
             let clean = match case {
-                Some(case) if suite == "lmbench"
-                    && line.split_whitespace().eq(["./lmbench_all", "lat_proc", "-P", "1", "exec"])
-                    && !self.prepare_lmbench_exec() =>
-                {
-                    record(&case, "fail", None);
-                    true
+                Some(case) if suite == "lmbench" && matches!(
+                    line.strip_prefix("./lmbench_all lat_proc -P 1 "), Some("exec" | "shell")
+                ) => {
+                    if !self.prepare_lmbench_exec() {
+                        record(&case, "fail", None);
+                        continue;
+                    }
+                    // The timed fork child closes stdout and its parent ignores
+                    // exec errors. Check the same input once with stdout open.
+                    let (code, clean) = crate::test_elf_runner::run_tracked_elf(
+                        self.busybox, "busybox", "setup", &["sh", "-c", "exec /tmp/hello"],
+                        self.root, Duration::from_secs(15),
+                    );
+                    println!("[test_runner] exec /tmp/hello returned {code}");
+                    if !clean {
+                        return false;
+                    }
+                    if code != 0 {
+                        record(&case, "fail", Some(code));
+                        continue;
+                    }
+                    self.shell_case(suite, &case, line, seconds)
                 }
                 Some(case) => self.shell_case(suite, &case, line, seconds),
                 None => {
