@@ -29,10 +29,12 @@ pub trait PageSource: Send + Sync {
 pub enum LazyBacking {
     /// Private anonymous zero-filled pages.
     Anonymous,
-    /// Anonymous pages shared across fork or attached at another address.
+    /// Shared anonymous or file pages attached at any virtual address.
     Shared {
         frames: Arc<SharedPages>,
         base: VirtAddr,
+        offset: usize,
+        may_write: bool,
     },
     /// Private pages initialized by an immutable source shared across fork.
     Image(Arc<dyn PageSource>),
@@ -128,8 +130,8 @@ impl MappingBackend for Backend {
 }
 
 impl Backend {
-    pub(crate) fn new_shared(base: VirtAddr, frames: Arc<SharedPages>) -> Self {
-        Self::new_lazy(LazyBacking::Shared { frames, base })
+    pub(crate) fn new_shared(base: VirtAddr, frames: Arc<SharedPages>, offset: usize, may_write: bool) -> Self {
+        Self::new_lazy(LazyBacking::Shared { frames, base, offset, may_write })
     }
 
     pub(crate) fn fork_lazy(&self) -> Self {
@@ -145,8 +147,8 @@ impl Backend {
 
     pub(crate) fn read_unmapped(&self, start: VirtAddr, output: &mut [u8]) -> bool {
         match self {
-            Self::Lazy { backing: LazyBacking::Shared { frames, base }, .. } => {
-                frames.read(start - *base, output);
+            Self::Lazy { backing: LazyBacking::Shared { frames, base, offset, .. }, .. } => {
+                frames.read(offset + (start - *base), output);
             }
             Self::Lazy { backing: LazyBacking::Image(source), .. } => {
                 output.fill(0);
@@ -205,7 +207,7 @@ impl Backend {
         let page = vaddr.align_down_4k();
         let flags = pte_flags(orig_flags);
         let mapped = match backing {
-            LazyBacking::Shared { frames, base } => frames.map_page(page, page - *base, flags, page_table),
+            LazyBacking::Shared { frames, base, offset, .. } => frames.map_page(page, offset + (page - *base), flags, page_table),
             LazyBacking::Image(source) => {
                 let Some(frame) = alloc_frame(true) else {
                     return false;

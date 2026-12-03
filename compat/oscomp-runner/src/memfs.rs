@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use alloc::vec::Vec;
 use axerrno::{AxError, AxResult, LinuxError};
 use axstd::sync::Mutex;
+use axmm::SharedPages;
 use core::fmt::Write;
 use lazyinit::LazyInit;
 
@@ -231,8 +232,10 @@ impl InodeFlags {
 }
 
 enum FileData {
-    Ext4(String),
+    // A read-only view of unchanged disk data may release its pages at last unmap.
+    Ext4(String, Weak<SharedPages>),
     Ram(Vec<u8>),
+    Mapped(Arc<SharedPages>),
 }
 
 struct RegularFile {
@@ -243,13 +246,46 @@ struct RegularFile {
 
 impl RegularFile {
     fn ram_data(&mut self) -> AxResult<&mut Vec<u8>> {
-        if let FileData::Ext4(path) = &self.data {
+        if let FileData::Ext4(path, _) = &self.data {
             self.data = FileData::Ram(read_ext4(path).ok_or(AxError::NotFound)?);
         }
         let FileData::Ram(data) = &mut self.data else {
             unreachable!();
         };
         Ok(data)
+    }
+
+    fn shared_pages(&mut self, may_write: bool) -> AxResult<Arc<SharedPages>> {
+        let pages = match &mut self.data {
+            FileData::Mapped(pages) => return Ok(pages.clone()),
+            FileData::Ram(bytes) => Arc::new(SharedPages::from_bytes(core::mem::take(bytes))),
+            FileData::Ext4(path, cache) => {
+                let pages = match cache.upgrade() {
+                    Some(pages) => pages,
+                    None => Arc::new(SharedPages::from_bytes(read_ext4(path).ok_or(AxError::NotFound)?)),
+                };
+                if !may_write {
+                    *cache = Arc::downgrade(&pages);
+                    return Ok(pages);
+                }
+                pages
+            }
+        };
+        self.data = FileData::Mapped(pages.clone());
+        Ok(pages)
+    }
+
+    // A regular write or truncate must update pages in existing read-only VMAs too.
+    fn mapped_for_update(&mut self) -> Option<Arc<SharedPages>> {
+        match &self.data {
+            FileData::Mapped(pages) => Some(pages.clone()),
+            FileData::Ext4(_, cache) => {
+                let pages = cache.upgrade()?;
+                self.data = FileData::Mapped(pages.clone());
+                Some(pages)
+            }
+            FileData::Ram(_) => None,
+        }
     }
 
     fn modified(&mut self, size: usize) {
@@ -277,6 +313,10 @@ impl FileHandle {
     }
 
     pub fn flags(&self) -> InodeFlags { self.0.lock().flags }
+
+    pub fn shared_pages(&self, may_write: bool) -> AxResult<Arc<SharedPages>> {
+        self.0.lock().shared_pages(may_write)
+    }
 
     pub fn set_flags(&self, requested: u32, cred: crate::cred::Cred) -> AxResult {
         let mut inode = self.0.lock();
@@ -309,14 +349,16 @@ impl FileHandle {
 
     pub fn read_all(&self) -> Option<Vec<u8>> {
         match &self.0.lock().data {
-            FileData::Ext4(path) => read_ext4(path),
+            FileData::Mapped(pages) => pages.file_bytes(0, usize::MAX).ok(),
+            FileData::Ext4(path, _) => read_ext4(path),
             FileData::Ram(data) => Self::copy_bytes(data).ok(),
         }
     }
 
     pub fn read_at(&self, offset: u64, count: usize) -> AxResult<Vec<u8>> {
         match &self.0.lock().data {
-            FileData::Ext4(path) => {
+            FileData::Mapped(pages) => Ok(pages.file_bytes(usize::try_from(offset).unwrap_or(usize::MAX), count)?),
+            FileData::Ext4(path, _) => {
                 let data = read_ext4(path).ok_or(AxError::NotFound)?;
                 Self::copy_bytes(read_range(&data, offset, count))
             }
@@ -335,6 +377,11 @@ impl FileHandle {
         let end = start
             .checked_add(bytes.len())
             .ok_or(AxError::InvalidInput)?;
+        if let Some(pages) = file.mapped_for_update() {
+            let size = pages.write_file(start, bytes)?;
+            file.modified(size);
+            return Ok((bytes.len(), end as u64));
+        }
         let data = file.ram_data()?;
         if end > data.len() {
             data.try_reserve(end - data.len())
@@ -351,6 +398,11 @@ impl FileHandle {
         let mut file = self.0.lock();
         file.flags.check_write(false)?;
         if file.meta.size == len as u64 {
+            return Ok(());
+        }
+        if let Some(pages) = file.mapped_for_update() {
+            pages.resize_file(len)?;
+            file.modified(len);
             return Ok(());
         }
         let data = file.ram_data()?;
@@ -1076,7 +1128,7 @@ impl FileSystem {
             return None;
         }
         let meta = self.overlay_meta(base, &overlay, &path);
-        let file = FileHandle::new(meta, FileData::Ext4(path.clone()));
+        let file = FileHandle::new(meta, FileData::Ext4(path.clone(), Weak::new()));
         overlay.files.insert(path, file.clone());
         Some(file)
     }

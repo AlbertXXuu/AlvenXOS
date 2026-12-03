@@ -527,7 +527,8 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_SCHED_GET_PRIORITY_MIN => sys_get_priority_min(args[0]),
         SYS_SCHED_RR_GET_INTERVAL => sys_sched_rr_get_interval(args[0], args[1]),
         SYS_MADVISE   => sys_madvise(args[0], args[1], args[2]),
-        SYS_MSYNC | SYS_SYNC | SYS_RISCV_FLUSH_ICACHE => Ok(0),
+        SYS_MSYNC => sys_msync(args[0], args[1], args[2]),
+        SYS_SYNC | SYS_RISCV_FLUSH_ICACHE => Ok(0),
         SYS_GETRANDOM  => sys_getrandom(args[0], args[1]),
         SYS_SOCKETPAIR => crate::net::sys_socketpair(args[0], args[1], args[2], args[3]),
 
@@ -2039,7 +2040,7 @@ fn sys_brk(addr: usize) -> AxResult<isize> {
 /// - MAP_FIXED: map at exact address (unmap existing first)
 /// - MAP_FIXED_NOREPLACE: map at exact address only if vacant
 /// - MAP_SHARED | MAP_ANONYMOUS: share faulted pages across fork
-/// - File mapping via fd (private in-memory copy)
+/// - Private file snapshots and inode-backed shared file mappings
 fn sys_mmap(
     addr: usize,
     length: usize,
@@ -2066,9 +2067,8 @@ fn sys_mmap(
     let mut pcb_guard = pcb.lock();
 
     // Validate and stage the file before replacing any existing mapping.
-    let lazy_file = !is_anonymous && flags & MAP_SHARED != 0
-        && !map_flags.contains(MappingFlags::WRITE) && flags & MAP_POPULATE == 0;
-    let mut file = if is_anonymous {
+    let mut shared_file = None;
+    let file = if is_anonymous {
         None
     } else {
         if offset % PAGE_SIZE_4K != 0 {
@@ -2088,8 +2088,24 @@ fn sys_mmap(
         {
             return Err(AxError::PermissionDenied);
         }
-        if flags & MAP_SHARED != 0 && map_flags.contains(MappingFlags::WRITE) { entry.check_attr_change()?; }
-        Some(entry.read_file_at(offset as u64, aligned_length)?)
+        offset.checked_add(aligned_length).ok_or(LinuxError::EOVERFLOW)?;
+        if flags & MAP_SHARED == 0 {
+            Some(entry.read_file_at(offset as u64, aligned_length)?)
+        } else {
+            let write_check = entry.check_attr_change();
+            if map_flags.contains(MappingFlags::WRITE) { write_check?; }
+            let may_write = entry.flags & O_RDWR != 0 && write_check.is_ok();
+            match &entry.file {
+                Some(inode) => shared_file = Some((inode.shared_pages(may_write)?, offset, may_write)),
+                // Devices without a mapping backend cannot accept shared file writes.
+                None if map_flags.contains(MappingFlags::WRITE) => return Err(LinuxError::ENODEV.into()),
+                None => {
+                    let bytes = entry.read_file_at(offset as u64, aligned_length)?;
+                    shared_file = Some((Arc::new(axmm::SharedPages::from_bytes(bytes)), 0, false));
+                }
+            }
+            None
+        }
     };
 
     let mut attachments = pcb_guard.shm_attachments.lock();
@@ -2136,11 +2152,11 @@ fn sys_mmap(
             .ok_or(AxError::NoMemory)?
     };
 
-    // Read-only shared file pages are instantiated on first access. Their
-    // backing survives fork and remains available to reads made by the kernel.
-    if lazy_file {
-        let pages = axmm::SharedPages::from_bytes(file.take().ok_or(AxError::BadState)?);
-        aspace.map_shared_pages(start, aligned_length, map_flags, Arc::new(pages))?;
+    if let Some((pages, file_offset, may_write)) = shared_file {
+        aspace.map_shared_range(start, aligned_length, map_flags, pages, file_offset, may_write)?;
+        if flags & MAP_POPULATE != 0 && map_flags != MappingFlags::USER {
+            aspace.prefault_shared(start, aligned_length);
+        }
     } else if flags & MAP_SHARED != 0 {
         aspace.map_shared(start, aligned_length, map_flags)?;
     } else {
@@ -2210,6 +2226,29 @@ fn sys_mprotect(addr: usize, length: usize, prot: usize) -> AxResult<isize> {
         start.as_usize(), aligned_length, prot, map_flags
     );
 
+    Ok(0)
+}
+
+fn sys_msync(addr: usize, length: usize, flags: usize) -> AxResult<isize> {
+    const MS_ASYNC: usize = 1;
+    const MS_INVALIDATE: usize = 2;
+    const MS_SYNC: usize = 4;
+    if addr % PAGE_SIZE_4K != 0 || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+        || flags & MS_ASYNC != 0 && flags & MS_SYNC != 0
+    {
+        return Err(AxError::InvalidInput);
+    }
+    if length == 0 { return Ok(0); }
+    let size = length.checked_add(PAGE_SIZE_4K - 1).ok_or(AxError::NoMemory)? & !(PAGE_SIZE_4K - 1);
+    let start = VirtAddr::from_usize(addr);
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let aspace = guard.aspace.lock();
+    // Regular files in the writable overlay use the same physical pages as
+    // their VMAs. All stores are already visible to filesystem reads.
+    if !aspace.contains_range(start, size) || !aspace.can_access_range(start, size, MappingFlags::USER) {
+        return Err(AxError::NoMemory);
+    }
     Ok(0)
 }
 

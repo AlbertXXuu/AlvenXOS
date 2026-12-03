@@ -69,8 +69,8 @@ impl AddrSpace {
     /// Identifies a word inside an object shared by multiple address spaces.
     pub fn shared_location(&self, addr: VirtAddr) -> Option<(Arc<SharedPages>, usize)> {
         match self.areas.find(addr)?.backend() {
-            Backend::Lazy { backing: LazyBacking::Shared { frames, base }, .. } => {
-                Some((frames.clone(), addr - *base))
+            Backend::Lazy { backing: LazyBacking::Shared { frames, base, offset, .. }, .. } => {
+                Some((frames.clone(), offset + (addr - *base)))
             }
             _ => None,
         }
@@ -260,7 +260,33 @@ impl AddrSpace {
         flags: MappingFlags,
         frames: Arc<SharedPages>,
     ) -> AxResult {
-        self.map_with_backend(start, size, flags, Backend::new_shared(start, frames))
+        self.map_shared_range(start, size, flags, frames, 0, true)
+    }
+
+    /// Maps an offset within a shared object, retaining the original write ceiling.
+    pub fn map_shared_range(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+        frames: Arc<SharedPages>,
+        offset: usize,
+        may_write: bool,
+    ) -> AxResult {
+        if !is_aligned_4k(offset) || offset.checked_add(size).is_none() {
+            return Err(AxError::InvalidInput);
+        }
+        self.map_with_backend(start, size, flags, Backend::new_shared(start, frames, offset, may_write))
+    }
+
+    /// Tries to prefault newly installed shared pages for MAP_POPULATE.
+    pub fn prefault_shared(&mut self, start: VirtAddr, size: usize) {
+        let Some(area) = self.areas.find(start) else { return };
+        for page in PageIter4K::new(start, start + size).into_iter().flatten() {
+            if !area.backend().handle_page_fault(page, area.flags(), MappingFlags::empty(), &mut self.pt) {
+                break;
+            }
+        }
     }
 
     /// Reserves private pages initialized from `source` on first access.
@@ -806,7 +832,14 @@ impl AddrSpace {
             return ax_err!(InvalidInput, "address not aligned");
         }
 
-        // A writable PTE must point at a private frame.
+        if flags.contains(MappingFlags::WRITE) && self.areas.iter().any(|area|
+            area.start() < start + size && area.end() > start && matches!(area.backend(),
+                Backend::Lazy { backing: LazyBacking::Shared { may_write: false, .. }, .. }))
+        {
+            return Err(AxError::PermissionDenied);
+        }
+
+        // Break any private COW frames before granting write access.
         if flags.contains(MappingFlags::WRITE) && !self.break_cow_range(start, size) {
             return ax_err!(NoMemory, "cannot break COW for mprotect");
         }
