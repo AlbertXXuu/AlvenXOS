@@ -151,7 +151,7 @@ fn image(
 
 fn dump(pcb: &Arc<Mutex<process::ProcessControlBlock>>, sig: usize) -> AxResult {
     let cx = task::current_trap_cx();
-    let (space, cwd, cred, id, limit) = {
+    let (space, context, cred, id, limit) = {
         let task = pcb.lock();
         let cred = &task.model.cred;
         if !task.model.dumpable.load(Ordering::Acquire)
@@ -187,13 +187,13 @@ fn dump(pcb: &Arc<Mutex<process::ProcessControlBlock>>, sig: usize) -> AxResult 
         };
         (
             task.aspace.clone(),
-            task.fs_context.lock().cwd.resolved()?,
+            task.fs_context.lock().clone(),
             cred.clone(),
             id,
             limit as usize,
         )
     };
-    let path = memfs::resolve_from(&cwd.name, &cwd.file_system, "core", false, |fs, path| {
+    let path = memfs::resolve_from(&context.root.resolved()?, &context.cwd.resolved()?, "core", false, |fs, path| {
         let m = fs.metadata(path).ok_or(AxError::NotFound)?;
         if !m.is_dir || !m.allows(&cred, 1) {
             return Err(AxError::PermissionDenied);
