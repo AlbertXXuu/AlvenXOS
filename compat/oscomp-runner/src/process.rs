@@ -362,6 +362,7 @@ pub struct SignalFdObj {
 
 /// File descriptor table for a process.
 pub struct FdTable {
+    pub(super) lock_owner: Option<usize>,
     table: Vec<Option<FdEntry>>,
     /// Socket file descriptors (fd -> socket + descriptor flags).
     ///
@@ -445,6 +446,12 @@ impl FdEntry {
         if let Some(file) = &self.file { return file.check_attr_change(); }
         if let Some(flags) = &self.directory_flags { return flags.lock().flags.check_write(false); }
         Ok(())
+    }
+
+    /// The open descriptor pins this inode even through unlink or rename.
+    pub fn record_inode(&self) -> Option<usize> {
+        self.file.as_ref().map(|f| f.identity())
+            .or_else(|| self.directory_flags.as_ref().map(|d| Arc::as_ptr(d) as usize))
     }
 
     pub fn file_metadata(&self) -> Option<crate::memfs::Meta> {
@@ -907,12 +914,12 @@ impl FdTable {
         table[2] = Some(FdEntry::new(
             2, O_WRONLY, String::from("/dev/stderr"), FdKind::StdErr,
         ));
-        Self { table, sockets: BTreeMap::new(), limit: MAX_FD }
+        Self { table, sockets: BTreeMap::new(), limit: MAX_FD, lock_owner: None }
     }
 
     /// Keeps the zombie's recorded limit without retaining any open descriptors.
     fn detached(limit: usize) -> Self {
-        Self { table: Vec::new(), sockets: BTreeMap::new(), limit }
+        Self { table: Vec::new(), sockets: BTreeMap::new(), limit, lock_owner: None }
     }
 
     /// The lowest free descriptor number, at or above `min_fd`.
@@ -1018,9 +1025,17 @@ impl FdTable {
         if fd < self.table.len() { self.table[fd].as_mut() } else { None }
     }
 
+    pub fn record_owner(&mut self) -> usize {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        *self.lock_owner.get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
     pub fn close(&mut self, fd: usize) -> AxResult {
         if fd < self.table.len() {
             if let Some(entry) = self.table[fd].take() {
+                if let (Some(owner), Some(inode)) = (self.lock_owner, entry.record_inode()) {
+                    crate::record_locks::close_file(owner, inode);
+                }
                 entry.release_handle();
                 Ok(())
             } else if self.sockets.remove(&fd).is_some() {
@@ -1058,10 +1073,7 @@ impl FdTable {
         }
 
         // Close what `new_fd` referred to (file or socket).
-        if let Some(old) = self.table[new_fd].take() {
-            old.release_handle();
-        }
-        self.sockets.remove(&new_fd);
+        let _ = self.close(new_fd);
 
         if let Some(entry) = self.table[old_fd].as_ref() {
             let mut copy = entry.dup_handle(new_fd);
@@ -1214,6 +1226,7 @@ impl FdTable {
             })
             .collect();
         Self {
+            lock_owner: None,
             table: new_table,
             sockets: new_sockets,
             limit: self.limit,
@@ -1223,6 +1236,7 @@ impl FdTable {
 
 impl Drop for FdTable {
     fn drop(&mut self) {
+        if let Some(owner) = self.lock_owner { crate::record_locks::close_owner(owner); }
         for entry in self.table.iter().flatten() {
             entry.release_handle();
         }

@@ -2186,7 +2186,7 @@ fn prepare_user_buffer(
 ///
 /// Validates the numeric user range before faulting in readable pages and
 /// allocating the kernel buffer.
-fn read_user_vec(
+pub(super) fn read_user_vec(
     pcb_guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
     ptr: usize,
     len: usize,
@@ -2205,7 +2205,7 @@ fn read_user_vec(
     Ok(buf)
 }
 
-fn write_user_bytes(
+pub(super) fn write_user_bytes(
     pcb_guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
     ptr: usize,
     data: &[u8],
@@ -2589,7 +2589,7 @@ fn read_console_input(flags: u32, buffer: &mut [u8]) -> AxResult<usize> {
 
 /// Sleep until an I/O object changes state. The sequence closes the race
 /// between testing the buffer and enqueuing, and the timed wake checks signals.
-fn wait_for_io(queue: &axtask::WaitQueue, generation: &AtomicUsize, observed: usize) -> AxResult<()> {
+pub(super) fn wait_for_io(queue: &axtask::WaitQueue, generation: &AtomicUsize, observed: usize) -> AxResult<()> {
     if crate::task::pending_group_exit_code().is_some() || crate::task::has_interrupting_signal() {
         return Err(linux_err(LinuxError::EINTR));
     }
@@ -3832,8 +3832,7 @@ fn sys_dup3(old_fd: usize, new_fd: usize, flags: usize) -> AxResult<isize> {
 ///   `O_NONBLOCK`; every other bit is read-only after `open()` and ignored,
 ///   like Linux does.
 ///
-/// Byte-range locks (`F_GETLK` / `F_SETLK` / `F_SETLKW`) are not implemented:
-/// nothing in this kernel would enforce them, and `flock()` is its own syscall.
+/// Record locks apply to byte ranges on the underlying inode.
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
     const F_DUPFD: usize = 0;
     const F_GETFD: usize = 1;
@@ -3844,6 +3843,10 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
     const F_SETPIPE_SZ: usize = 1031;
     const F_GETPIPE_SZ: usize = 1032;
     const FD_CLOEXEC: u32 = 1;
+
+    if matches!(cmd, crate::record_locks::GET | crate::record_locks::SET | crate::record_locks::SET_WAIT) {
+        return crate::record_locks::fcntl(fd, cmd, arg);
+    }
 
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
@@ -3919,7 +3922,10 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
             }
             Ok(0)
         }
-        _ => Err(AxError::Unsupported),
+        _ => {
+            fd_table.fd_flags(fd)?;
+            Err(AxError::InvalidInput)
+        }
     }
 }
 
