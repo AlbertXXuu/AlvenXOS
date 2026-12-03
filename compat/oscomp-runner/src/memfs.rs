@@ -620,6 +620,44 @@ pub fn install_glibc_unwinder() {
     root.install_regular(PATH, unwind.to_vec(), 0o755, 0, 0);
 }
 
+/// Install glibc's standard UTF-8 locale on a minimal guest root image.
+#[cfg(target_arch = "riscv64")]
+pub fn install_glibc_locale() {
+    const PREFIX: &str = "/usr/lib/locale";
+    if axstd::fs::metadata("/glibc/lib/libc.so.6").is_err()
+        || axstd::fs::metadata("/usr/lib/locale/locale-archive").is_ok()
+        || ["/usr/lib/locale/C.utf8", "/usr/lib/locale/C.UTF-8"].iter().any(|path| {
+            axstd::fs::read_dir(path).is_ok() || axstd::fs::metadata(path).is_ok()
+        })
+    {
+        return;
+    }
+    let prefix_on_disk = axstd::fs::read_dir(PREFIX).is_ok();
+    if !prefix_on_disk && !matches!(axstd::fs::metadata(PREFIX), Err(axstd::io::Error::NotFound)) {
+        return;
+    }
+    macro_rules! categories {
+        ($($name:literal),* $(,)?) => { &[$((
+            concat!("/usr/lib/locale/C.utf8/", $name),
+            include_bytes!(concat!("../../vendor/glibc-locale/C.utf8/", $name)).as_slice(),
+        )),*] };
+    }
+    let mut root = root_fs().lock();
+    if !prefix_on_disk {
+        root.dirs.insert(PREFIX.into());
+    }
+    for path in ["/usr/lib/locale/C.utf8", "/usr/lib/locale/C.utf8/LC_MESSAGES"] {
+        root.dirs.insert(path.into());
+    }
+    for &(path, data) in categories!(
+        "LC_CTYPE", "LC_COLLATE", "LC_TIME", "LC_NUMERIC", "LC_MONETARY",
+        "LC_MESSAGES/SYS_LC_MESSAGES", "LC_PAPER", "LC_NAME", "LC_ADDRESS",
+        "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION",
+    ) {
+        root.install_regular(path, data.to_vec(), 0o644, 0, 0);
+    }
+}
+
 fn root_fs() -> &'static Mutex<MemFs> {
     if !MEMFS.is_inited() {
         let mut dirs = BTreeSet::new();

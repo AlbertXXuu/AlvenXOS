@@ -1,0 +1,5 @@
+# RV64 glibc C.UTF-8 locale data
+
+These twelve locale categories come from Ubuntu Jammy's RISC-V `libc-bin` package, version `2.35-0ubuntu3`, matching the glibc version on the competition image. The guest looks up the compiled directory under the normalized name `C.utf8`. The kernel exposes the files for a glibc root image that lacks both a locale archive and a C.UTF-8 locale directory. The files carry no executable code. Ubuntu's notices are in COPYRIGHT and the LGPL text is in COPYING.LIB.
+
+To reproduce the directory, download [the Ubuntu RV64 package](https://ports.ubuntu.com/ubuntu-ports/pool/main/g/glibc/libc-bin_2.35-0ubuntu3_riscv64.deb), verify its SHA-256 `9f85509dd3cbe830e80e814bf3edac751688789895657017fc2af66ddabbcef6` against the signed Jammy release's `main/binary-riscv64/Packages.xz` index, and extract it with `dpkg-deb -x`. Use `usr/lib/locale/C.utf8` from that extraction. The matching source and packaging are available from [Ubuntu glibc 2.35-0ubuntu3](https://launchpad.net/ubuntu/+source/glibc/2.35-0ubuntu3).

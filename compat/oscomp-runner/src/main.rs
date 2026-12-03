@@ -249,7 +249,10 @@ fn main() {
     println!("Filesystem ready (ext4 read-only via ext4_view).");
 
     #[cfg(target_arch = "riscv64")]
-    crate::memfs::install_musl_loaders();
+    {
+        crate::memfs::install_musl_loaders();
+        crate::memfs::install_glibc_locale();
+    }
     #[cfg(rv64_glibc_unwinder)]
     crate::memfs::install_glibc_unwinder();
 
