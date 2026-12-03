@@ -2230,10 +2230,12 @@ fn read_user_vec(
         return Ok(Vec::new());
     }
     crate::uaccess::check_user_range(ptr, len)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| AxError::NoMemory)?;
+    buf.resize(len, 0);
     let mut aspace = pcb_guard.aspace.lock();
     let start = VirtAddr::from_usize(ptr);
     prepare_user_buffer(&mut aspace, start, len, MappingFlags::READ)?;
-    let mut buf = alloc::vec![0u8; len];
     aspace.read(start, &mut buf)?;
     Ok(buf)
 }

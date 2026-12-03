@@ -158,10 +158,17 @@ impl FileHandle {
         self.0.lock().meta.clone()
     }
 
+    fn copy_bytes(bytes: &[u8]) -> AxResult<Vec<u8>> {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(bytes.len()).map_err(|_| AxError::NoMemory)?;
+        copy.extend_from_slice(bytes);
+        Ok(copy)
+    }
+
     pub fn read_all(&self) -> Option<Vec<u8>> {
         match &self.0.lock().data {
             FileData::Ext4(path) => read_ext4(path),
-            FileData::Ram(data) => Some(data.clone()),
+            FileData::Ram(data) => Self::copy_bytes(data).ok(),
         }
     }
 
@@ -169,9 +176,9 @@ impl FileHandle {
         match &self.0.lock().data {
             FileData::Ext4(path) => {
                 let data = read_ext4(path).ok_or(AxError::NotFound)?;
-                Ok(read_range(&data, offset, count).to_vec())
+                Self::copy_bytes(read_range(&data, offset, count))
             }
-            FileData::Ram(data) => Ok(read_range(data, offset, count).to_vec()),
+            FileData::Ram(data) => Self::copy_bytes(read_range(data, offset, count)),
         }
     }
 
