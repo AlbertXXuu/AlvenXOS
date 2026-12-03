@@ -598,6 +598,11 @@ impl FdEntry {
     }
 
     pub fn write_file_at(&self, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
+        if crate::sysv_shm::is_sysctl(&self.path) {
+            if offset.unwrap_or(0) != 0 { return Err(AxError::InvalidInput); }
+            if !data.is_empty() { crate::sysv_shm::write_sysctl(&self.path, data)?; }
+            return Ok((data.len(), data.len() as u64));
+        }
         if let Some(file) = &self.fat_file { return file.write_at(offset,data); }
         match &self.file {
             Some(file) => file.write_at(offset, data),

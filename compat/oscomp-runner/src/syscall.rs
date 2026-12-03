@@ -3475,13 +3475,6 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             if entry.flags & O_WRONLY as u32 == 0 && entry.flags & O_RDWR as u32 == 0 {
                 return Err(AxError::BadFileDescriptor);
             }
-            if crate::sysv_shm::is_sysctl(&entry.path) {
-                let mut offset = entry.offset.lock();
-                if *offset != 0 { return Err(AxError::InvalidInput); }
-                crate::sysv_shm::write_sysctl(&entry.path, &buf)?;
-                *offset += buf.len() as u64;
-                return Ok(buf.len() as isize);
-            }
             entry.file_system.require_writable()?;
             drop(pcb_guard);
             let mut offset = entry.offset.lock();
