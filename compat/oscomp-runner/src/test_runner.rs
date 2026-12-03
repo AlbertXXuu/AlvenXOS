@@ -314,12 +314,16 @@ impl Suite<'_> {
             };
             if case.is_some() {
                 index += 1;
-            } else if suite != "lmbench"
-                || !line.starts_with("./busybox mkdir ")
-                    && !line.starts_with("./busybox touch ")
-                    && line != "cp hello /tmp"
-            {
-                continue;
+            } else {
+                let heading = (line.starts_with("echo ") || line.starts_with("./busybox echo "))
+                    && !line.contains("#### OS COMP TEST GROUP ");
+                let setup = suite == "lmbench"
+                    && (line.starts_with("./busybox mkdir ")
+                        || line.starts_with("./busybox touch ")
+                        || line == "cp hello /tmp");
+                if !heading && !setup {
+                    continue;
+                }
             }
             cases.push((case, line));
         }

@@ -875,7 +875,7 @@ fn read_ext4(path: &str) -> Option<Vec<u8>> {
     if meta.is_dir() {
         return None;
     }
-    axlog::warn!("[dbg] read_ext4: {} ({} bytes)", path, meta.len());
+    axlog::debug!("[dbg] read_ext4: {} ({} bytes)", path, meta.len());
     axstd::fs::read(path).ok()
 }
 

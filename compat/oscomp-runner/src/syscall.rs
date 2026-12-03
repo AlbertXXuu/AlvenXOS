@@ -570,7 +570,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
             val as isize
         }
         Err(e) => {
-            axlog::warn!("SYSCALL EXIT: sys_num={}, result=Err({:?})", sys_num, e);
+            axlog::debug!("SYSCALL EXIT: sys_num={}, result=Err({:?})", sys_num, e);
             // 阶段 8 修正：`AxError::code()` 返回的是 ArceOS **内部**的
             // `AxErrorKind` 判别值（1..=25），不是 Linux errno —— 例如
             // `NoSuchProcess` 会变成 25(ENOTTY)、`PermissionDenied` 变成 5。
