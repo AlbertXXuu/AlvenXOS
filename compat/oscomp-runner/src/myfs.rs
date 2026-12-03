@@ -105,6 +105,11 @@ pub fn root_read_link(path: &str) -> Option<alloc::string::String> {
     root.read_link(path)
 }
 
+pub fn advise_root_file(path: &str, size: u64, offset: u64, len: u64, advice: u32) {
+    let volume = EXT4_ROOT.lock().as_ref().map(|(_, root)| root.clone());
+    if let Some(volume) = volume { volume.advise(path, size, offset, len, advice); }
+}
+
 pub fn root_metadata(path: &str) -> Option<ext4_view::Metadata> {
     let root = EXT4_ROOT.lock().as_ref()?.1.clone();
     root.metadata(path)

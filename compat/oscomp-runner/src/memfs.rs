@@ -397,6 +397,13 @@ impl FileHandle {
         update.apply(&mut file.meta, flags, cred)
     }
 
+    pub fn advise(&self, offset: u64, len: u64, advice: u32) {
+        let file = self.0.lock();
+        if let FileData::Ext4(path, _) = &file.data {
+            crate::myfs::advise_root_file(path, file.meta.size, offset, len, advice);
+        }
+    }
+
     pub fn identity(&self) -> usize { Arc::as_ptr(&self.0) as usize }
 
     fn same_file(&self, other: &Self) -> bool {

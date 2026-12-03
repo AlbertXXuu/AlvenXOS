@@ -216,6 +216,7 @@ pub const SYS_SEMGET: usize = 190;
 pub const SYS_SEMCTL: usize = 191;
 pub const SYS_SEMTIMEDOP: usize = 192;
 pub const SYS_SEMOP: usize = 193;
+pub const SYS_FADVISE64: usize = 223;
 pub const SYS_SHMGET: usize = 194;
 pub const SYS_SHMCTL: usize = 195;
 pub const SYS_SHMAT:  usize = 196;
@@ -396,6 +397,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_SEMGET => crate::sysv_sem::semget(args[0] as i32,args[1] as i32,args[2]),
         SYS_SEMCTL => crate::sysv_sem::semctl(args[0] as i32,args[1] as i32,args[2],args[3]),
         SYS_SEMOP | SYS_SEMTIMEDOP => crate::sysv_sem::semop(args[0] as i32,args[1],args[2],if sys_num == SYS_SEMTIMEDOP { args[3] } else { 0 }),
+        SYS_FADVISE64  => sys_fadvise64(args[0], args[1] as i64, args[2] as i64, args[3] as u32),
         SYS_SHMGET     => crate::sysv_shm::shmget(args[0] as i32, args[1], args[2]),
         SYS_SHMCTL     => crate::sysv_shm::shmctl(args[0] as i32, args[1], args[2]),
         SYS_SHMAT      => crate::sysv_shm::shmat(args[0] as i32, args[1], args[2]),
@@ -3142,6 +3144,27 @@ fn read_iovecs(iov_ptr: usize, iovcnt: usize) -> AxResult<Vec<(usize, usize)>> {
             (base, len)
         })
         .collect())
+}
+
+fn sys_fadvise64(fd: usize, offset: i64, len: i64, advice: u32) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let table = guard.fd_table.lock();
+    let entry = table.get(fd).cloned();
+    if entry.is_none() && table.get_socket(fd).is_none() { return Err(AxError::BadFileDescriptor); }
+    drop(table);
+    drop(guard);
+    if let Some(entry) = &entry {
+        if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
+        if matches!(entry.kind, FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_)) {
+            return Err(linux_err(LinuxError::ESPIPE));
+        }
+    }
+    if len < 0 || advice > 5 { return Err(AxError::InvalidInput); }
+    if let Some(file) = entry.and_then(|e| e.file) {
+        if matches!(advice, 3 | 4) { file.advise(offset as u64, len as u64, advice); }
+    }
+    Ok(0)
 }
 
 fn positioned_fd_entry(fd: usize) -> AxResult<process::FdEntry> {

@@ -72,6 +72,21 @@ pub struct Ext4FileSystem {
 }
 
 impl Ext4FileSystem {
+    pub fn advise(&self, path: &str, size: u64, offset: u64, len: u64, advice: u32) {
+        if offset >= size { return; }
+        let mut volume = self.root_dir.volume.lock();
+        match advice {
+            // The volume caches whole immutable files in this size class.
+            3 if (32 * 1024..=4 * 1024 * 1024).contains(&size) => {
+                let _ = volume.contents(path);
+            }
+            4 if offset == 0 && (len == 0 || len >= size) => {
+                volume.recent.retain(|(cached, _)| cached != path);
+            }
+            _ => {}
+        }
+    }
+
     pub fn read_link(&self, path: &str) -> Option<String> {
         let mut volume = self.root_dir.volume.lock();
         if let Some(target) = volume.symlink_targets.get(path) { return target.clone(); }
