@@ -11,7 +11,7 @@ use axhal::trap::PageFaultFlags;
 use memory_addr::{
     MemoryAddr, PAGE_SIZE_4K, PageIter4K, PhysAddr, VirtAddr, VirtAddrRange, is_aligned_4k,
 };
-use memory_set::{MemoryArea, MemorySet};
+use memory_set::{MappingBackend, MemoryArea, MemorySet};
 
 use crate::backend::compressed::{self, CompressedPages};
 use crate::backend::{
@@ -524,6 +524,54 @@ impl AddrSpace {
                 gaps.next();
             }
         }
+        Ok(())
+    }
+
+    /// Reports resident pages without faulting anything into the address space.
+    pub fn mincore(&self, range: VirtAddrRange) -> AxResult<Vec<u8>> {
+        let size = range.size();
+        if !self.contains_range(range.start, size)
+            || !self.can_access_range(range.start, size, MappingFlags::USER)
+        {
+            return Err(AxError::NoMemory);
+        }
+        let mut resident = Vec::new();
+        resident.try_reserve_exact(size / PAGE_SIZE_4K).map_err(|_| AxError::NoMemory)?;
+        let pages = PageIter4K::new(range.start, range.end).ok_or(AxError::InvalidInput)?;
+        for page in pages {
+            let shared_resident = || {
+                self.shared_location(page).is_some_and(|(frames, offset)| frames.resident_at(offset))
+            };
+            resident.push(u8::from(self.pt.query(page).is_ok() || shared_resident()));
+        }
+        Ok(resident)
+    }
+
+    /// Drops resident pages from faultable mappings while leaving their
+    /// address ranges, protections and backing objects in place.
+    pub fn discard_advised_pages(&mut self, range: VirtAddrRange) -> AxResult {
+        if !self.contains_range(range.start, range.size())
+            || !self.can_access_range(range.start, range.size(), MappingFlags::USER)
+        {
+            return Err(AxError::NoMemory);
+        }
+        let overlaps = |area: &MemoryArea<Backend>| area.start() < range.end && area.end() > range.start;
+        if self.areas.iter().filter(|area| overlaps(area))
+            .any(|area| !matches!(area.backend(), Backend::Lazy { .. }))
+        {
+            // Eager mappings have no backing object to reconstruct their pages.
+            return Err(AxError::InvalidInput);
+        }
+        for area in self.areas.iter().filter(|area| overlaps(area)) {
+            let start = range.start.max(area.start());
+            let len = range.end.min(area.end()) - start;
+            if !area.backend().unmap(start, len, &mut self.pt) {
+                return Err(AxError::BadState);
+            }
+        }
+        self.forget_cow_range(range.start, range.size());
+        self.compressed_pages.remove_range(range);
+        self.compressed_read_next = None;
         Ok(())
     }
 

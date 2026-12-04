@@ -293,6 +293,7 @@ pub const SYS_SCHED_GETPARAM: usize = 121;
 pub const SYS_SCHED_GET_PRIORITY_MAX: usize = 125;
 pub const SYS_SCHED_GET_PRIORITY_MIN: usize = 126;
 pub const SYS_SCHED_RR_GET_INTERVAL: usize = 127;
+pub const SYS_MINCORE:    usize = 232;
 pub const SYS_MADVISE:    usize = 233;
 pub const SYS_MSYNC:      usize = 227;
 pub const SYS_MLOCK:      usize = 228;
@@ -563,6 +564,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_SCHED_GET_PRIORITY_MAX => sys_get_priority_max(args[0]),
         SYS_SCHED_GET_PRIORITY_MIN => sys_get_priority_min(args[0]),
         SYS_SCHED_RR_GET_INTERVAL => sys_sched_rr_get_interval(args[0], args[1]),
+        SYS_MINCORE   => sys_mincore(args[0], args[1], args[2]),
         SYS_MADVISE   => sys_madvise(args[0], args[1], args[2]),
         SYS_MSYNC => sys_msync(args[0], args[1], args[2]),
         SYS_SYNC | SYS_RISCV_FLUSH_ICACHE => Ok(0),
@@ -2247,14 +2249,41 @@ fn sys_msync(addr: usize, length: usize, flags: usize) -> AxResult<isize> {
     Ok(0)
 }
 
-fn sys_madvise(addr: usize, length: usize, advice: usize) -> AxResult<isize> {
-    const MADV_PAGEOUT: usize = 21;
-    if advice != MADV_PAGEOUT || length == 0 {
-        return Ok(0);
+fn sys_mincore(addr: usize, length: usize, output: usize) -> AxResult<isize> {
+    if addr % PAGE_SIZE_4K != 0 {
+        return Err(AxError::InvalidInput);
     }
-    let range = user_mapping_range(addr, mapping_length(length)?)?;
+    if length == 0 { return Ok(0); }
+    let length = mapping_length(length).map_err(|_| AxError::NoMemory)?;
+    let range = user_mapping_range(addr, length).map_err(|_| AxError::NoMemory)?;
     let pcb = current_pcb();
-    pcb.lock().aspace.lock().page_out(range)?;
+    let guard = pcb.lock();
+    let resident = guard.aspace.lock().mincore(range)?;
+    write_user_bytes(&guard, output, &resident)?;
+    Ok(0)
+}
+
+fn sys_madvise(addr: usize, length: usize, advice: usize) -> AxResult<isize> {
+    const MADV_DONTNEED: usize = 4;
+    const MADV_PAGEOUT: usize = 21;
+    if addr % PAGE_SIZE_4K != 0 { return Err(AxError::InvalidInput); }
+    if length == 0 { return Ok(0); }
+    let len = mapping_length(length)?;
+    let range = user_mapping_range(addr, len).map_err(|_| AxError::NoMemory)?;
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let mut aspace = guard.aspace.lock();
+    match advice {
+        MADV_DONTNEED => aspace.discard_advised_pages(range)?,
+        MADV_PAGEOUT => aspace.page_out(range)?,
+        // Access-pattern, prefetch and no-hugepage hints may have no effect.
+        0..=3 | 15 => {
+            if !aspace.can_access_range(range.start, len, MappingFlags::USER) {
+                return Err(AxError::NoMemory);
+            }
+        }
+        _ => return Err(AxError::InvalidInput),
+    }
     Ok(0)
 }
 

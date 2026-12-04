@@ -181,6 +181,13 @@ impl SharedPages {
         }) }
     }
 
+    /// Whether a page's data is already resident in this shared backing.
+    pub(crate) fn resident_at(&self, offset: usize) -> bool {
+        let data = self.data.lock();
+        !data.file_size.is_some_and(|size| offset >= size)
+            && (offset < data.initial.len() || data.frames.contains_key(&offset))
+    }
+
     /// Number of physical pages currently held by this backing.
     pub fn resident_pages(&self) -> usize {
         self.data.lock().frames.len()
