@@ -11,6 +11,7 @@ import argparse
 from collections import Counter
 from itertools import islice
 import json
+import math
 from pathlib import Path
 import re
 
@@ -63,6 +64,8 @@ IOZONE_COMMAND = re.compile(r"Command line used:\s+(\S.*)")
 IOZONE_UNAVAILABLE = "Selected test not available on the version."
 IOZONE_COMPLETE = "iozone test complete."
 UNIXBENCH = re.compile(r"\bUnixbench ([A-Z0-9_]+) test\(([^)]+)\):\s*(\d+(?:\.\d+)?)\b")
+LMBENCH_EXEC_MEASUREMENT = re.compile(r"^Process fork\+execve: (\d+(?:\.\d+)?) microseconds$")
+LMBENCH_EXEC_PREFLIGHT = "[test_runner] exec /tmp/hello returned 0"
 LIBCTEST = re.compile(r"=+ (START|END) (?:\S*/)?entry-(static|dynamic)\.exe (\S+) =+")
 LIBCTEST_FAIL = re.compile(r"^\s*FAIL (\S+) \[([^]]+)\]")
 LIBCBENCH_LABEL = re.compile(r"^\s*(b_\w+) \((.*)\)\s*$")
@@ -266,6 +269,8 @@ def collect_run(directory, libc, groups, run_id, multi_abi=False):
     depth = 0
     inflight = None
     applets = []
+    lmbench_exec_ready = False
+    lmbench_exec_measurement = None
     iozone_commands = {
         tuple(case["inventory"]["command"].split()): name
         for name, case in groups[f"iozone-{libc}"]["cases"].items()
@@ -311,6 +316,8 @@ def collect_run(directory, libc, groups, run_id, multi_abi=False):
                             active = group
                             inflight = None
                             libctest_frame = None
+                            lmbench_exec_ready = False
+                            lmbench_exec_measurement = None
                     elif active == group:
                         depth -= 1
                         if depth == 0:
@@ -323,11 +330,19 @@ def collect_run(directory, libc, groups, run_id, multi_abi=False):
             elif group is not None and (match := CASE_START.match(line)):
                 inflight = match[1]
                 libctest_frame = None
+                lmbench_exec_measurement = None
                 record_case(group, inflight)["started"].append(where)
             elif group is not None and (match := CASE.match(line)):
                 case, status, exit_text = match.groups()
                 exit_code = None if exit_text == "-" else int(exit_text)
                 add_result(group, case, status, exit_code, where, line)
+                if active == f"lmbench-{libc}":
+                    if case == inflight == "cmd-13" and status == "reported" and exit_code == 0 and lmbench_exec_measurement:
+                        group["raw_markers"].append(lmbench_exec_measurement)
+                        result_at = {k: lmbench_exec_measurement[k] for k in ("run", "line")}
+                        add_result(group, case, "pass", 0, result_at, RAW_OUTCOME)
+                    lmbench_exec_ready = False
+                    lmbench_exec_measurement = None
                 if case == inflight:
                     inflight = None
                     libctest_frame = None
@@ -399,6 +414,13 @@ def collect_run(directory, libc, groups, run_id, multi_abi=False):
                 incomplete = case in ("SHELL1", "SHELL8", "SHELL16") or float(value) == 0
                 status = "reported" if incomplete else "pass"
                 add_result(group, case, status, None, where, RAW_OUTCOME)
+            elif active == f"lmbench-{libc}":
+                if line == LMBENCH_EXEC_PREFLIGHT and inflight is None:
+                    lmbench_exec_ready = True
+                elif lmbench_exec_ready and inflight == "cmd-13" and (match := LMBENCH_EXEC_MEASUREMENT.fullmatch(line)):
+                    value = float(match[1])
+                    if value > 0 and math.isfinite(value):
+                        lmbench_exec_measurement = {**where, "case": inflight, "value": value, "unit": "microseconds"}
             elif active == f"libcbench-{libc}":
                 if match := LIBCBENCH_LABEL.match(line):
                     libcbench_case = f"{match[1]}({match[2]})"
