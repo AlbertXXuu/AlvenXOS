@@ -265,6 +265,7 @@ pub const SYS_FCHMODAT:   usize = 53;
 pub const SYS_FCHMOD:     usize = 52;
 pub const SYS_FCHOWNAT:   usize = 54;
 pub const SYS_FCHOWN:     usize = 55;
+pub const SYS_FALLOCATE: usize = 47;
 pub const SYS_TRUNCATE:   usize = 45;
 pub const SYS_FTRUNCATE:  usize = 46;
 pub const SYS_FSYNC:      usize = 82;
@@ -469,6 +470,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_FCHOWNAT   => sys_fchownat(args[0], args[1], args[2], args[3], args[4]),
         SYS_FCHOWN     => sys_fchown(args[0], args[1], args[2]),
         SYS_TRUNCATE   => sys_truncate(args[0], args[1]),
+        SYS_FALLOCATE  => sys_fallocate(args[0], args[1], args[2] as i64, args[3] as i64),
         SYS_FTRUNCATE  => sys_ftruncate(args[0], args[1]),
         SYS_FSYNC      => sys_fsync(args[0]),
         SYS_FDATASYNC  => sys_fdatasync(args[0]),
@@ -5595,6 +5597,38 @@ fn sys_truncate(path_ptr: usize, length: usize) -> AxResult<isize> {
 }
 
 /// sys_ftruncate: Truncate a file to a specified length by fd.
+fn sys_fallocate(fd: usize, mode: usize, offset: i64, len: i64) -> AxResult<isize> {
+    const KEEP_SIZE: usize = 1;
+    if offset < 0 || len <= 0 { return Err(AxError::InvalidInput); }
+    let end = offset.checked_add(len).ok_or_else(|| AxError::from(LinuxError::EFBIG))? as usize;
+    let entry = fd_entry_of(fd)?;
+    if entry.flags & process::O_PATH != 0 || entry.flags & (O_WRONLY | O_RDWR) == 0 {
+        return Err(AxError::BadFileDescriptor);
+    }
+    if mode & !KEEP_SIZE != 0 { return Err(LinuxError::EOPNOTSUPP.into()); }
+    if !matches!(entry.kind, FdKind::File) { return Err(LinuxError::ENODEV.into()); }
+    entry.file_system.require_writable()?;
+    let file = entry.file.as_ref().ok_or_else(|| AxError::from(LinuxError::EOPNOTSUPP))?;
+    let keep_size = mode & KEEP_SIZE != 0;
+    let (pid, limit) = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let limit = guard.model.rlimits.lock().get(crate::cred::RLIMIT_FSIZE).unwrap().cur;
+        (guard.pid, limit)
+    };
+    let mut over_limit = false;
+    let result = file.allocate_range(offset as usize, end, keep_size, |size| {
+        if !keep_size && end as u64 > size && end as u64 > limit {
+            over_limit = true;
+            return Err(LinuxError::EFBIG.into());
+        }
+        Ok(())
+    });
+    if over_limit { crate::task::send_signal_to(pid, crate::task::SIGXFSZ); }
+    result?;
+    Ok(0)
+}
+
 fn sys_ftruncate(fd: usize, length: usize) -> AxResult<isize> {
     if (length as isize) < 0 {
         return Err(AxError::InvalidInput);

@@ -50,6 +50,7 @@ struct Page {
     quota: Option<Arc<PageQuota>>,
     // Truncating a file must not free a frame still installed in a page table.
     mappings: usize,
+    reserved: bool,
 }
 
 impl Drop for Page {
@@ -88,7 +89,7 @@ impl PageData {
             core::slice::from_raw_parts_mut(phys_to_virt(frame).as_mut_ptr(), PAGE_SIZE_4K)
         };
         self.copy_initial(offset, target);
-        Ok(Page { frame, mappings: 0, quota: self.quota.clone() })
+        Ok(Page { frame, mappings: 0, reserved: false, quota: self.quota.clone() })
     }
 
     fn resident(&self, start: usize, end: usize, mut visit: impl FnMut(usize, PhysAddr, usize)) {
@@ -106,6 +107,9 @@ impl PageData {
     fn resize(&mut self, size: usize) {
         let old = self.file_size.expect("regular file backing");
         if size < old {
+            for (_, page) in self.frames.range_mut(size..) {
+                page.reserved = false;
+            }
             self.initial.truncate(size);
             if self.initial.len() <= self.initial.capacity() / 2 {
                 self.initial.shrink_to_fit();
@@ -212,7 +216,8 @@ impl SharedPages {
                     - data.frames.range(size..).count()
             }
         };
-        (dense + extra) as u64 * (PAGE_SIZE_4K / 512) as u64
+        let reserved = data.frames.range(size..).filter(|(_, page)| page.reserved).count();
+        (dense + extra + reserved) as u64 * (PAGE_SIZE_4K / 512) as u64
     }
 
     /// Reads the current file contents, including bytes dirtied through any mapping.
@@ -238,6 +243,32 @@ impl SharedPages {
             );
         });
         Ok(output)
+    }
+
+    /// Reserves real page backing atomically. An error drops the uncommitted
+    /// frames and returns their quota without changing the file length.
+    pub fn preallocate_file(&self, start: usize, end: usize, keep_size: bool) -> AxResult<usize> {
+        let mut data = self.data.lock();
+        let old_size = data.file_size.expect("regular file backing");
+        let first = start.max(data.initial.len()) / PAGE_SIZE_4K * PAGE_SIZE_4K;
+        let dense_end = data.initial.len().div_ceil(PAGE_SIZE_4K) * PAGE_SIZE_4K;
+        let mut staged = Vec::new();
+        for offset in (first.max(dense_end)..end).step_by(PAGE_SIZE_4K) {
+            if data.frames.contains_key(&offset) { continue; }
+            staged.try_reserve(1).map_err(|_| AxError::NoMemory)?;
+            staged.push((offset, data.allocate_page(offset)?));
+        }
+        data.frames.extend(staged);
+        let size = if keep_size { old_size } else { end.max(old_size) };
+        if size > old_size {
+            data.resize(size);
+        }
+        if end > size {
+            for (_, page) in data.frames.range_mut(size..end) {
+                page.reserved = true;
+            }
+        }
+        Ok(size)
     }
 
     /// Writes file bytes and keeps installed user pages immediately coherent.
@@ -290,7 +321,7 @@ impl SharedPages {
         data.invalidations -= 1;
         if data.invalidations == 0 {
             let size = data.file_size.unwrap();
-            data.frames.retain(|&offset, p| offset < size || p.mappings != 0);
+            data.frames.retain(|&offset, p| offset < size || p.mappings != 0 || p.reserved);
         }
     }
 
@@ -368,7 +399,7 @@ impl SharedPages {
         let beyond_eof = data.invalidations == 0 && data.file_size.is_some_and(|size| offset >= size);
         let page = data.frames.get_mut(&offset).expect("shared PTE backing");
         page.mappings -= 1;
-        if beyond_eof && page.mappings == 0 {
+        if beyond_eof && page.mappings == 0 && !page.reserved {
             data.frames.remove(&offset);
         }
     }

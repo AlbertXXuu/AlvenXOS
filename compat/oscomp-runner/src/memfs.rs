@@ -506,6 +506,19 @@ impl FileHandle {
         Ok((written, offset + written as u64))
     }
 
+    pub fn allocate_range(&self, start: usize, end: usize, keep_size: bool,
+                          check_growth: impl FnOnce(u64) -> AxResult) -> AxResult {
+        let mut file = self.0.lock();
+        if file.executors != 0 { return Err(LinuxError::ETXTBSY.into()); }
+        file.flags.check_write(true)?;
+        let old_size = file.meta.size;
+        check_growth(old_size)?;
+        let size = file.shared_pages(true)?.preallocate_file(start, end, keep_size)?;
+        if size as u64 != old_size { file.modified(size); }
+        else { file.meta.times.change = timestamp(); }
+        Ok(())
+    }
+
     pub fn truncate_checked(&self, len: usize, check_growth: impl FnOnce(u64) -> AxResult) -> AxResult {
         let mut file = self.0.lock();
         if file.executors != 0 { return Err(LinuxError::ETXTBSY.into()); }
