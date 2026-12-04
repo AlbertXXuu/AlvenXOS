@@ -287,6 +287,7 @@ pub const SYS_SETRLIMIT: usize = 164;
 pub const SYS_PRLIMIT64:  usize = 261;
 pub const SYS_RSEQ:       usize = 293;
 pub const SYS_MEMBARRIER: usize = 283;
+pub const SYS_MEMFD_CREATE: usize = 279;
 pub const SYS_GETRANDOM:  usize = 278;
 pub const SYS_SET_ROBUST_LIST: usize = 99;
 pub const SYS_GET_ROBUST_LIST: usize = 100;
@@ -585,6 +586,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_MADVISE   => sys_madvise(args[0], args[1], args[2]),
         SYS_MSYNC => sys_msync(args[0], args[1], args[2]),
         SYS_SYNC | SYS_RISCV_FLUSH_ICACHE => Ok(0),
+        SYS_MEMFD_CREATE => sys_memfd_create(args[0], args[1] as u32),
         SYS_GETRANDOM  => sys_getrandom(args[0], args[1]),
         SYS_SOCKETPAIR => crate::net::sys_socketpair(args[0], args[1], args[2], args[3]),
 
@@ -2081,6 +2083,7 @@ fn sys_mmap(
     };
 
     // Validate and stage the file before replacing any existing mapping.
+    let mut mapping_write = None;
     let mut shared_file = None;
     let mut mapped_file = None;
     let mut file = None;
@@ -2104,7 +2107,11 @@ fn sys_mmap(
                 if map_flags.contains(MappingFlags::WRITE) { write_check?; }
                 let may_write = entry.flags & O_RDWR != 0 && write_check.is_ok();
                 match &entry.file {
-                    Some(inode) => shared_file = Some((inode.shared_pages(may_write)?, offset, may_write)),
+                    Some(inode) => {
+                        let (pages, may_write, lease) = inode.shared_mapping(may_write, map_flags.contains(MappingFlags::WRITE))?;
+                        mapping_write = lease;
+                        shared_file = Some((pages, offset, may_write));
+                    }
                     // Devices without a mapping backend cannot accept shared file writes.
                     None if map_flags.contains(MappingFlags::WRITE) => return Err(LinuxError::ENODEV.into()),
                     None => {
@@ -2163,8 +2170,11 @@ fn sys_mmap(
     };
 
     if let Some((device, inode, path, writer)) = mapped_file {
-        let origin = axmm::FileMapping { base: start, offset, device, inode, path,
-            file_lifetime: writer.map(|lease| lease as Arc<dyn Send + Sync>) };
+        let file_lifetime = match mapping_write {
+            Some(lease) => Some(Arc::new((writer, lease)) as Arc<dyn Send + Sync>),
+            None => writer.map(|lease| lease as Arc<dyn Send + Sync>),
+        };
+        let origin = axmm::FileMapping { base: start, offset, device, inode, path, file_lifetime };
         let shared = shared_file.is_some();
         let backend = match shared_file {
             Some((pages, file_offset, may_write)) => axmm::Backend::new_shared(start, pages, file_offset, may_write),
@@ -4081,6 +4091,55 @@ fn open_special_node(node: &memfs::SpecialNode, flags: u32, cred: crate::cred::C
     }
 }
 
+fn sys_memfd_create(name: usize, flags: u32) -> AxResult<isize> {
+    const CLOEXEC: u32 = 1;
+    const ALLOW_SEALING: u32 = 2;
+    const HUGETLB: u32 = 4;
+    let valid = CLOEXEC | ALLOW_SEALING | HUGETLB | if flags & HUGETLB != 0 { 0x3f << 26 } else { 0 };
+    if flags & !valid != 0 { return Err(AxError::InvalidInput); }
+    let pcb = current_pcb();
+    let task = pcb.lock();
+    let name = crate::uaccess::read_c_bytes(&task.aspace.lock(), name, 250)
+        .map_err(|e| if e == linux_err(LinuxError::ENAMETOOLONG) { AxError::InvalidInput } else { e })?;
+    if flags & HUGETLB != 0 { return Err(linux_err(LinuxError::ENODEV)); }
+    let file = memfs::FileHandle::memfd(name, flags & ALLOW_SEALING != 0, &task.model.cred);
+    drop(task);
+    open_memfd(file, O_RDWR | if flags & CLOEXEC != 0 { O_CLOEXEC } else { 0 })
+}
+
+fn open_memfd(file: memfs::FileHandle, flags: u32) -> AxResult<isize> {
+    if flags & O_DIRECTORY != 0 { return Err(AxError::NotADirectory); }
+    let pcb = current_pcb();
+    let fs = memfs::FileSystem::anonymous_shmem();
+    let name = file.memfd_name().ok_or(AxError::InvalidInput)?;
+    let path = alloc::format!("/memfd:{} (deleted)", String::from_utf8_lossy(&name));
+    let path_only = flags & process::O_PATH != 0;
+    let mode = match flags & 3 { O_RDONLY => 4, O_WRONLY => 2, O_RDWR => 6, _ => return Err(AxError::InvalidInput) };
+    let access = if path_only { None } else {
+        let cred = pcb.lock().model.cred.clone();
+        if !file.metadata().allows(&cred, mode) { return Err(AxError::PermissionDenied); }
+        let writable = mode & 2 != 0;
+        let usage = if writable { memfs::FileUse::Write } else { memfs::FileUse::Read };
+        if flags & O_TRUNC != 0 && !file.metadata().allows(&cred, 2) { return Err(AxError::PermissionDenied); }
+        Some(file.acquire(usage, flags & process::O_NONBLOCK != 0)?)
+    };
+    let task = pcb.lock();
+    let mut table = task.fd_table.lock();
+    let limit = task.nofile_limit();
+    if !path_only && flags & O_TRUNC != 0 {
+        // A full shared descriptor table must not truncate an existing inode.
+        table.free_fd_at_least(0, limit).ok_or(AxError::TooManyOpenFiles)?;
+        file.truncate_checked(0, |_| Ok(()))?;
+    }
+    let fd = table.alloc_entry(limit, flags & !(O_CREAT | O_TRUNC | O_EXCL),
+        path, FdKind::File).ok_or(AxError::TooManyOpenFiles)?;
+    let entry = table.get_mut(fd).unwrap();
+    entry.file = Some(file);
+    entry.file_system = fs;
+    entry.file_access = access;
+    Ok(fd as isize)
+}
+
 /// sys_openat: Open a file relative to a directory fd.
 fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxResult<isize> {
     let pcb = current_pcb();
@@ -4093,7 +4152,18 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
     let follow = flags & O_NOFOLLOW == 0 && !exclusive;
     let memfs::ResolvedPath { name: path, file_system } = resolve_at_with(dirfd, &path, follow)?;
-    if let Some(target) = (!follow).then(|| file_system.read_link(&path)).flatten() {
+    let memfd = if path.starts_with("/proc/") {
+        let task = pcb.lock();
+        crate::procfs::fd_number(&task, &path)
+            .and_then(|fd| task.fd_table.lock().get(fd)?.file.clone())
+            .filter(|file| file.memfd_name().is_some())
+    } else { None };
+    if let Some(file) = memfd.as_ref() {
+        if follow { return open_memfd(file.clone(), flags); }
+    }
+    let magic_target = memfd.and_then(|file| file.memfd_name())
+        .map(|name| alloc::format!("/memfd:{} (deleted)", String::from_utf8_lossy(&name)));
+    if let Some(target) = (!follow).then(|| magic_target.or_else(|| file_system.read_link(&path))).flatten() {
         if exclusive { return Err(AxError::AlreadyExists); }
         if flags & process::O_PATH == 0 { return Err(linux_err(LinuxError::ELOOP)); }
         if flags & O_DIRECTORY != 0 { return Err(AxError::NotADirectory); }
@@ -4393,6 +4463,21 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
     const F_GETPIPE_SZ: usize = 1032;
     const FD_CLOEXEC: u32 = 1;
 
+    const ADD_SEALS: usize = 1033;
+    const GET_SEALS: usize = 1034;
+    if matches!(cmd, ADD_SEALS | GET_SEALS) {
+        let pcb = current_pcb();
+        let task = pcb.lock();
+        let table = task.fd_table.lock();
+        if table.get_socket(fd).is_some() { return Err(AxError::InvalidInput); }
+        let entry = table.get(fd).ok_or(AxError::BadFileDescriptor)?;
+        if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
+        if cmd == ADD_SEALS && entry.flags & (O_WRONLY | O_RDWR) == 0 { return Err(linux_err(LinuxError::EPERM)); }
+        let file = entry.file.as_ref().ok_or(AxError::InvalidInput)?;
+        if cmd == GET_SEALS { return Ok(file.seals()? as isize); }
+        file.add_seals(arg as u32)?;
+        return Ok(0);
+    }
     if matches!(cmd, crate::file_leases::SET | crate::file_leases::GET | crate::file_leases::SETSIG | crate::file_leases::GETSIG) {
         let entry = fd_entry_of(fd)?;
         if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
@@ -5718,9 +5803,12 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, bufsiz: usize) 
     let path = resolve_at_nofollow(dirfd, &path)?;
 
     let proc_fd_target = crate::procfs::fd_link(&pcb.lock(), &path);
-    let target = if let Some(target) = proc_fd_target {
-        target
-    } else if crate::procfs::is_self_exe(&pcb.lock(), &path) {
+    if let Some(target) = proc_fd_target {
+        let n = target.len().min(bufsiz);
+        write_user_bytes(&pcb.lock(), buf_ptr, &target[..n])?;
+        return Ok(n as isize);
+    }
+    let target = if crate::procfs::is_self_exe(&pcb.lock(), &path) {
         // `/proc/self/exe` (and `/proc/thread-self/exe`, `/proc/<tgid>/exe`):
         // the magic link that points at the running program. 阶段 8 keeps the
         // procfs knowledge in `crate::procfs`, so this is a predicate rather
@@ -5843,16 +5931,22 @@ fn sys_truncate(path_ptr: usize, length: usize) -> AxResult<isize> {
 /// sys_ftruncate: Truncate a file to a specified length by fd.
 fn sys_fallocate(fd: usize, mode: usize, offset: i64, len: i64) -> AxResult<isize> {
     const KEEP_SIZE: usize = 1;
+    const PUNCH_HOLE: usize = 2;
     if offset < 0 || len <= 0 { return Err(AxError::InvalidInput); }
     let end = offset.checked_add(len).ok_or_else(|| AxError::from(LinuxError::EFBIG))? as usize;
     let entry = fd_entry_of(fd)?;
     if entry.flags & process::O_PATH != 0 || entry.flags & (O_WRONLY | O_RDWR) == 0 {
         return Err(AxError::BadFileDescriptor);
     }
-    if mode & !KEEP_SIZE != 0 { return Err(LinuxError::EOPNOTSUPP.into()); }
+    if mode == PUNCH_HOLE { return Err(LinuxError::EOPNOTSUPP.into()); }
+    if mode & !(KEEP_SIZE | PUNCH_HOLE) != 0 { return Err(LinuxError::EOPNOTSUPP.into()); }
     if !matches!(entry.kind, FdKind::File) { return Err(LinuxError::ENODEV.into()); }
     entry.file_system.require_writable()?;
     let file = entry.file.as_ref().ok_or_else(|| AxError::from(LinuxError::EOPNOTSUPP))?;
+    if mode & PUNCH_HOLE != 0 {
+        file.punch_memfd(offset as usize, end)?;
+        return Ok(0);
+    }
     let keep_size = mode & KEEP_SIZE != 0;
     let (pid, limit) = {
         let pcb = current_pcb();

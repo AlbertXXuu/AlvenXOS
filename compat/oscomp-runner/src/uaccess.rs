@@ -181,6 +181,10 @@ pub fn copy_to_user_u64(aspace: &mut AddrSpace, ptr: usize, val: u64) -> AxResul
 ///   is ASCII, so this only fires on genuinely corrupt input);
 /// * `ENAMETOOLONG` -- no NUL within `max_len` bytes.
 pub fn read_c_string(aspace: &AddrSpace, ptr: usize, max_len: usize) -> AxResult<String> {
+    String::from_utf8(read_c_bytes(aspace, ptr, max_len)?).map_err(|_| AxError::InvalidInput)
+}
+
+pub fn read_c_bytes(aspace: &AddrSpace, ptr: usize, max_len: usize) -> AxResult<Vec<u8>> {
     if ptr == 0 {
         return Err(AxError::BadAddress);
     }
@@ -204,7 +208,7 @@ pub fn read_c_string(aspace: &AddrSpace, ptr: usize, max_len: usize) -> AxResult
         }
         if let Some(pos) = buf.iter().position(|&b| b == 0) {
             out.extend_from_slice(&buf[..pos]);
-            return String::from_utf8(out).map_err(|_| AxError::InvalidInput);
+            return Ok(out);
         }
         out.extend_from_slice(&buf);
         addr += chunk;

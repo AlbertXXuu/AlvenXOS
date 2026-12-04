@@ -275,7 +275,29 @@ enum FileData {
     Mapped(Arc<SharedPages>),
 }
 
+pub const SEAL_SEAL: u32 = 1;
+pub const SEAL_SHRINK: u32 = 2;
+pub const SEAL_GROW: u32 = 4;
+pub const SEAL_WRITE: u32 = 8;
+pub const SEAL_FUTURE_WRITE: u32 = 16;
+const WRITE_SEALS: u32 = SEAL_WRITE | SEAL_FUTURE_WRITE;
+
+struct Memfd {
+    name: Arc<[u8]>,
+    seals: u32,
+    writable_maps: usize,
+}
+
+pub struct WritableMapping { inode: FileHandle }
+
+impl Drop for WritableMapping {
+    fn drop(&mut self) {
+        self.inode.0.lock().memfd.as_mut().unwrap().writable_maps -= 1;
+    }
+}
+
 struct RegularFile {
+    memfd: Option<alloc::boxed::Box<Memfd>>,
     leases: crate::file_leases::Leases,
     readers: usize,
     writers: usize,
@@ -286,6 +308,8 @@ struct RegularFile {
 }
 
 impl RegularFile {
+    fn sealed(&self, bits: u32) -> bool { self.memfd.as_ref().is_some_and(|v| v.seals & bits != 0) }
+
     fn shared_pages(&mut self, may_write: bool) -> AxResult<Arc<SharedPages>> {
         let pages = match &mut self.data {
             FileData::Mapped(pages) => return Ok(pages.clone()),
@@ -380,7 +404,57 @@ impl FileHandle {
     pub(crate) fn unlinked_fat(meta: Meta, bytes: Vec<u8>) -> Self { Self::new(meta,FileData::Ram(bytes)) }
 
     fn new(meta: Meta, data: FileData) -> Self {
-        Self(Arc::new(Mutex::new(RegularFile { meta, data, readers: 0, writers: 0, executors: 0, leases: Default::default(), flags: InodeFlags::default() })))
+        Self(Arc::new(Mutex::new(RegularFile { memfd: None, meta, data, readers: 0, writers: 0, executors: 0, leases: Default::default(), flags: InodeFlags::default() })))
+    }
+
+    pub fn memfd(name: Vec<u8>, allow_sealing: bool, cred: &crate::cred::Cred) -> Self {
+        let meta = Meta { times: FileTimes::created(), size: 0, blocks: 0, is_dir: false,
+            mode: 0o100777, ino: NEXT_RAM_INO.fetch_add(1, Ordering::Relaxed),
+            uid: cred.fsuid, gid: cred.fsgid, nlink: 0 };
+        let fs = FileSystem::anonymous_shmem();
+        let quota = fs.0.as_ref().unwrap().fs.lock().quota.as_ref().unwrap().clone();
+        let file = Self::new(meta, FileData::Mapped(Arc::new(SharedPages::with_quota(quota))));
+        file.0.lock().memfd = Some(alloc::boxed::Box::new(Memfd { name: Arc::from(name),
+            seals: if allow_sealing { 0 } else { SEAL_SEAL }, writable_maps: 0 }));
+        file
+    }
+
+    pub fn memfd_name(&self) -> Option<Arc<[u8]>> {
+        self.0.lock().memfd.as_ref().map(|m| m.name.clone())
+    }
+
+    pub fn seals(&self) -> AxResult<u32> {
+        self.0.lock().memfd.as_ref().map(|m| m.seals).ok_or(AxError::InvalidInput)
+    }
+
+    pub fn add_seals(&self, bits: u32) -> AxResult {
+        if bits & !(SEAL_SEAL | SEAL_GROW | SEAL_SHRINK | WRITE_SEALS) != 0 { return Err(AxError::InvalidInput); }
+        let mut file = self.0.lock();
+        let m = file.memfd.as_mut().ok_or(AxError::InvalidInput)?;
+        if m.seals & SEAL_SEAL != 0 { return Err(LinuxError::EPERM.into()); }
+        if bits & SEAL_WRITE != 0 && m.seals & SEAL_WRITE == 0 && m.writable_maps != 0 {
+            return Err(LinuxError::EBUSY.into());
+        }
+        m.seals |= bits;
+        Ok(())
+    }
+
+    /// Decide VM_MAYWRITE and pin it atomically against F_ADD_SEALS. Splits,
+    /// fork and partial unmap share the mapping's lease until the last VMA drops.
+    pub fn shared_mapping(&self, mut may_write: bool, requested: bool)
+        -> AxResult<(Arc<SharedPages>, bool, Option<WritableMapping>)>
+    {
+        let mut file = self.0.lock();
+        if file.sealed(WRITE_SEALS) {
+            if requested { return Err(LinuxError::EPERM.into()); }
+            may_write = false;
+        }
+        let pages = file.shared_pages(may_write)?;
+        let lease = file.memfd.as_mut().filter(|_| may_write).map(|m| {
+            m.writable_maps += 1;
+            WritableMapping { inode: self.clone() }
+        });
+        Ok((pages, may_write, lease))
     }
 
     pub fn acquire(&self, usage: FileUse, nonblocking: bool) -> AxResult<Arc<FileAccess>> {
@@ -420,10 +494,6 @@ impl FileHandle {
             FileData::Ext2(disk) => Some(disk.directory_entries()),
             _ => None,
         }
-    }
-
-    pub fn shared_pages(&self, may_write: bool) -> AxResult<Arc<SharedPages>> {
-        self.0.lock().shared_pages(may_write)
     }
 
     pub fn set_flags(&self, requested: u32, cred: crate::cred::Cred) -> AxResult {
@@ -509,6 +579,9 @@ impl FileHandle {
         let end = start
             .checked_add(bytes.len())
             .ok_or(AxError::InvalidInput)?;
+        if file.sealed(WRITE_SEALS) || file.sealed(SEAL_GROW) && end as u64 > file.meta.size {
+            return Err(LinuxError::EPERM.into());
+        }
         // Keep tiny overlay files in-line. A large or sparse write promotes the
         // inode to the same page store that backs its shared mappings.
         let (written, size) = match &mut file.data {
@@ -526,12 +599,34 @@ impl FileHandle {
         Ok((written, offset + written as u64))
     }
 
+    pub fn punch_memfd(&self, start: usize, end: usize) -> AxResult {
+        let pages = {
+            let mut file = self.0.lock();
+            if file.memfd.is_none() { return Err(AxError::OperationNotSupported); }
+            if file.sealed(WRITE_SEALS) { return Err(LinuxError::EPERM.into()); }
+            file.shared_pages(true)?
+        };
+        if !crate::shared_file_maps::fence_available() { return Err(AxError::OperationNotSupported); }
+        // Never hold the inode while taking address-space locks. mmap takes
+        // these locks when splitting and dropping file-backed areas.
+        crate::shared_file_maps::evict(&pages, start, end)?;
+        let mut file = self.0.lock();
+        if file.sealed(WRITE_SEALS) { return Err(LinuxError::EPERM.into()); }
+        if file.executors != 0 { return Err(LinuxError::ETXTBSY.into()); }
+        file.flags.check_write(false)?;
+        pages.punch_shmem(start, end);
+        let size = file.meta.size as usize;
+        file.modified(size);
+        Ok(())
+    }
+
     pub fn allocate_range(&self, start: usize, end: usize, keep_size: bool,
                           check_growth: impl FnOnce(u64) -> AxResult) -> AxResult {
         let mut file = self.0.lock();
         if file.executors != 0 { return Err(LinuxError::ETXTBSY.into()); }
         file.flags.check_write(true)?;
         let old_size = file.meta.size;
+        if file.sealed(SEAL_GROW) && end as u64 > old_size { return Err(LinuxError::EPERM.into()); }
         check_growth(old_size)?;
         let size = file.shared_pages(true)?.preallocate_file(start, end, keep_size)?;
         if size as u64 != old_size { file.modified(size); }
@@ -544,6 +639,8 @@ impl FileHandle {
         if file.executors != 0 { return Err(LinuxError::ETXTBSY.into()); }
         file.flags.check_write(false)?;
         if let FileData::Ext2(disk) = &file.data { return disk.truncate(len, check_growth); }
+        if len as u64 > file.meta.size && file.sealed(SEAL_GROW)
+            || (len as u64) < file.meta.size && file.sealed(SEAL_SHRINK) { return Err(LinuxError::EPERM.into()); }
         check_growth(file.meta.size)?;
         if file.meta.size == len as u64 {
             return Ok(());
@@ -653,6 +750,7 @@ impl MemFs {
     }
 }
 
+static NEXT_ANON_MINOR: AtomicU32 = AtomicU32::new(3);
 static MEMFS: LazyInit<Mutex<MemFs>> = LazyInit::new();
 static MOUNTS: Mutex<BTreeMap<String, Arc<Mount>>> = Mutex::new(BTreeMap::new());
 
@@ -740,7 +838,7 @@ fn insert_mount(target: &str, kind: &'static str, readonly: bool, vfat: Option<c
         let pages = limit.unwrap_or_else(|| axalloc::global_allocator().managed_memory().0 / (2 * PAGE_SIZE_4K));
         fs.quota = Some(Arc::new(axmm::PageQuota::new(pages)));
     }
-    static NEXT_ANON_MINOR: AtomicU32 = AtomicU32::new(3);
+
     mounts.insert(
         target.to_string(),
         Arc::new(Mount {
@@ -1254,6 +1352,22 @@ pub fn read_all(path: &str) -> Option<Vec<u8>> {
 }
 
 impl FileSystem {
+    /// The anonymous shmem mount has a device identity but no pathname in the guest.
+    pub fn anonymous_shmem() -> Self {
+        static MOUNT: Mutex<Option<FileSystem>> = Mutex::new(None);
+        MOUNT.lock().get_or_insert_with(|| {
+            let mut fs = MemFs::new(BTreeSet::new());
+            let pages = axalloc::global_allocator().managed_memory().0 / (2 * PAGE_SIZE_4K);
+            fs.quota = Some(Arc::new(axmm::PageQuota::new(pages)));
+            Self(Some(Arc::new(Mount {
+                minor: NEXT_ANON_MINOR.fetch_add(1, Ordering::Relaxed),
+                attr_lock: Mutex::new(()), path: String::new(), fs: Mutex::new(fs),
+                kind: "tmpfs", writers: Arc::new(AtomicIsize::new(0)),
+                vfat: None, ext2: None, ext2_inodes: Mutex::new(BTreeMap::new()),
+            })))
+        }).clone()
+    }
+
     /// Device identity for VMAs. Anonymous mounts get a stable minor until unmount.
     pub fn mapping_device(&self) -> (u32, u32) {
         let (source, fallback) = match &self.0 {

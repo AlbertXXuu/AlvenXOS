@@ -155,12 +155,24 @@ pub fn is_fd_dir(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> boo
     matches!(split(guard, path), Some(("fd", _)))
 }
 
-pub fn fd_link(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option<String> {
+pub fn fd_number(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option<usize> {
     let (name, _) = split(guard, path)?;
     let component = name.strip_prefix("fd/")?;
     let fd = component.parse::<usize>().ok()?;
     if component != fd.to_string() { return None; }
-    guard.fd_table.lock().proc_link(fd)
+    Some(fd)
+}
+
+pub fn fd_link(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option<Vec<u8>> {
+    let fd = fd_number(guard, path)?;
+    let table = guard.fd_table.lock();
+    if let Some(name) = table.get(fd).and_then(|e| e.file.as_ref()).and_then(|f| f.memfd_name()) {
+        let mut target = b"/memfd:".to_vec();
+        target.extend_from_slice(&name);
+        target.extend_from_slice(b" (deleted)");
+        return Some(target);
+    }
+    table.proc_link(fd).map(String::into_bytes)
 }
 
 /// 维度五：解析 `/proc/<pid>/task[/<tid>]` 的后缀。

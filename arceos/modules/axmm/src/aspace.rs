@@ -1368,7 +1368,7 @@ impl AddrSpace {
     }
 
     /// Evict affected resident PTEs while keeping the VMAs and their protections.
-    pub fn invalidate_shared_file(&mut self, file: &Arc<SharedPages>, size: usize) -> AxResult {
+    pub fn invalidate_shared_file(&mut self, file: &Arc<SharedPages>, first: usize, last: usize) -> AxResult {
         for area in self.areas.iter() {
             let Backend::Lazy {
                 backing: LazyBacking::Shared { frames, base, offset, .. },
@@ -1381,13 +1381,16 @@ impl AddrSpace {
                 continue;
             }
             let area_file_offset = offset + (area.start() - *base);
-            let skip = size.saturating_sub(area_file_offset).div_ceil(PAGE_SIZE_4K);
+            let skip = first.saturating_sub(area_file_offset).div_ceil(PAGE_SIZE_4K);
             if skip >= area.size() / PAGE_SIZE_4K {
                 continue;
             }
             let start = area.start() + skip * PAGE_SIZE_4K;
+            let bytes = last.saturating_sub(area_file_offset).min(area.size());
+            let end = area.start() + bytes / PAGE_SIZE_4K * PAGE_SIZE_4K;
+            if start >= end { continue; }
             let mut pages = resident.lock();
-            while let Some(page) = pages.range(start..area.end()).next().copied() {
+            while let Some(page) = pages.range(start..end).next().copied() {
                 self.pt.cursor().unmap(page).map_err(|_| AxError::BadState)?;
                 pages.remove(&page);
                 frames.unmap_page(offset + (page - *base));

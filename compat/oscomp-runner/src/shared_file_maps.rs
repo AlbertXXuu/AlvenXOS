@@ -64,6 +64,13 @@ pub fn fence_available() -> bool {
 }
 
 pub fn invalidate(backing: &Arc<SharedPages>, size: usize) -> AxResult {
+    evict(backing, size, usize::MAX)?;
+    backing.finish_invalidation();
+    Ok(())
+}
+
+/// Evict PTEs for whole pages in a file byte range and fence all active harts.
+pub fn evict(backing: &Arc<SharedPages>, start: usize, end: usize) -> AxResult {
     loop {
         let (generation, owners) = {
             let registry = REGISTRY.lock();
@@ -77,7 +84,7 @@ pub fn invalidate(backing: &Arc<SharedPages>, size: usize) -> AxResult {
             )
         };
         for owner in owners {
-            owner.lock().invalidate_shared_file(backing, size)?;
+            owner.lock().invalidate_shared_file(backing, start, end)?;
         }
         if REGISTRY.lock().generation == generation {
             break;
@@ -96,6 +103,5 @@ pub fn invalidate(backing: &Arc<SharedPages>, size: usize) -> AxResult {
     {
         return Err(AxError::Unsupported);
     }
-    backing.finish_invalidation();
     Ok(())
 }

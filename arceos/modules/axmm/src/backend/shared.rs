@@ -271,6 +271,23 @@ impl SharedPages {
         Ok(size)
     }
 
+    /// Punch an empty-initial-image shmem object after evicting full pages.
+    /// Any mapping fault that raced the sweep retains its frame and sees the
+    /// same zeroed bytes. Unmapped full pages immediately release their quota.
+    pub fn punch_shmem(&self, start: usize, end: usize) {
+        let mut data = self.data.lock();
+        debug_assert!(data.initial.is_empty());
+        data.resident(start, end, |_, frame, len| unsafe {
+            core::ptr::write_bytes(phys_to_virt(frame).as_mut_ptr(), 0, len);
+        });
+        let invalidating = data.invalidations != 0;
+        data.frames.retain(|&offset, page| {
+            if offset < start || end.saturating_sub(offset) < PAGE_SIZE_4K { return true; }
+            page.reserved = false;
+            invalidating || page.mappings != 0
+        });
+    }
+
     /// Writes file bytes and keeps installed user pages immediately coherent.
     pub fn write_file(&self, start: usize, bytes: &[u8]) -> AxResult<(usize, usize)> {
         let mut data = self.data.lock();
