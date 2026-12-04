@@ -497,6 +497,7 @@ pub struct FdTable {
 pub struct SocketFd {
     ino: u64,
     pub socket: Arc<crate::net::Socket>,
+    append: Arc<AtomicU32>,
     /// Flags stored in the descriptor rather than in the shared socket.
     pub flags: u32,
 }
@@ -515,7 +516,7 @@ pub struct FdEntry {
     pub special: Option<Arc<crate::memfs::SpecialNode>>,
     pub mount_writer: Option<Arc<crate::memfs::MountWriter>>,
     pub file_access: Option<Arc<crate::memfs::FileAccess>>,
-    shared_status: Option<Arc<AtomicU32>>,
+    shared_status: Arc<AtomicU32>,
     /// Regular overlay files remain open independently of their names.
     pub file: Option<crate::memfs::FileHandle>,
     pub fat_file: Option<Arc<crate::vfat::FatFile>>,
@@ -529,8 +530,6 @@ pub struct FdEntry {
 
 impl FdEntry {
     pub fn new(fd: usize, flags: u32, path: String, kind: FdKind) -> Self {
-        let shared_status = matches!(kind, FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_) | FdKind::EventFd(_) | FdKind::TimerFd(_) | FdKind::SocketPair { .. })
-            .then(|| Arc::new(AtomicU32::new(flags & SHARED_STATUS_FLAGS)));
         Self {
             fd,
             flags,
@@ -549,15 +548,12 @@ impl FdEntry {
             special: None,
             mount_writer: None,
             file_access: None,
-            shared_status,
+            shared_status: Arc::new(AtomicU32::new(flags & SHARED_STATUS_FLAGS)),
         }
     }
 
     pub fn effective_flags(&self) -> u32 {
-        match &self.shared_status {
-            Some(status) => (self.flags & !SHARED_STATUS_FLAGS) | status.load(Ordering::Acquire),
-            None => self.flags,
-        }
+        (self.flags & !SHARED_STATUS_FLAGS) | self.shared_status.load(Ordering::Acquire)
     }
 
     pub fn check_attr_change(&self) -> AxResult {
@@ -1037,7 +1033,6 @@ pub struct ProcessControlBlock {
     pub robust_list_head: usize,
     pub fd_table: Arc<Mutex<FdTable>>,
     pub fs_context: Arc<Mutex<crate::memfs::FsContext>>,
-    pub umask: Arc<AtomicUsize>,
     /// Path of the currently executing program (`/proc/self/exe`).
     pub exe_path: Arc<Mutex<String>>,
     pub exe_backing: Option<ExecBacking>,
@@ -1154,7 +1149,8 @@ impl FdTable {
         self.sockets.insert(fd, SocketFd {
             ino: NEXT_SOCKET_INO.fetch_add(1, Ordering::Relaxed),
             socket,
-            flags: flags & !O_NONBLOCK,
+            flags: flags & !(O_NONBLOCK | O_APPEND),
+            append: Arc::new(AtomicU32::new(flags & O_APPEND)),
         });
     }
 
@@ -1279,7 +1275,8 @@ impl FdTable {
             };
             let socket = sock.socket.clone();
             let ino = sock.ino;
-            self.sockets.insert(new_fd, SocketFd { socket, flags, ino });
+            let append = sock.append.clone();
+            self.sockets.insert(new_fd, SocketFd { socket, flags, ino, append });
         }
         Ok(new_fd)
     }
@@ -1294,7 +1291,7 @@ impl FdTable {
         }
         if let Some(sock) = self.sockets.get(&fd) {
             let status = if sock.socket.is_nonblocking() { O_NONBLOCK } else { 0 };
-            return Ok(O_RDWR | sock.flags | status);
+            return Ok(O_RDWR | sock.flags | status | sock.append.load(Ordering::Acquire));
         }
         Err(AxError::BadFileDescriptor)
     }
@@ -1331,11 +1328,14 @@ impl FdTable {
             let changeable = if matches!(entry.kind, FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_)) {
                 SHARED_STATUS_FLAGS
             } else { O_APPEND | O_NONBLOCK };
-            entry.flags = (entry.flags & !changeable) | (flags & changeable);
-            if let Some(status) = &entry.shared_status { status.store(flags & changeable, Ordering::Release); }
+            // O_DIRECT is changeable on pipes. Preserve its open-time value on
+            // other file kinds when updating the two shared mutable flags.
+            let _ = entry.shared_status.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                Some((old & !changeable) | (flags & changeable))
+            });
         } else if let Some(sock) = self.sockets.get_mut(&fd) {
             sock.socket.set_nonblocking(flags & O_NONBLOCK != 0)?;
-            sock.flags = (sock.flags & !O_APPEND) | (flags & O_APPEND);
+            sock.append.store(flags & O_APPEND, Ordering::Release);
         } else {
             return Err(AxError::BadFileDescriptor);
         }
@@ -1409,6 +1409,7 @@ impl FdTable {
                     fd,
                     SocketFd {
                         socket: entry.socket.clone(),
+                        append: entry.append.clone(),
                         ino: entry.ino,
                         flags: entry.flags,
                     },
@@ -1453,6 +1454,21 @@ pub fn spawn_user_task(mut task: axtask::TaskInner, pcb: &Arc<Mutex<ProcessContr
 }
 
 impl ProcessControlBlock {
+    pub fn clone_files(&self, share: bool) -> Arc<Mutex<FdTable>> {
+        if share {
+            Arc::clone(&self.fd_table)
+        } else {
+            Arc::new(Mutex::new(self.fd_table.lock().fork()))
+        }
+    }
+
+    pub fn unshare_files(&mut self) {
+        // Retain the lock owner when this task is the table's only owner.
+        if Arc::strong_count(&self.fd_table) > 1 {
+            self.fd_table = self.clone_files(false);
+        }
+    }
+
     /// Final status of a leader whose members have finished exit cleanup.
     pub(crate) fn wait_status(&self) -> Option<(i32, usize)> {
         if self.pid != self.tgid || self.state != ProcessState::Exited {
@@ -2727,7 +2743,6 @@ pub fn create_init_process(
         robust_list_head: 0,
         fd_table: Arc::new(Mutex::new(FdTable::new())),
         fs_context: Arc::new(Mutex::new(crate::memfs::FsContext::new("/"))),
-        umask: Arc::new(AtomicUsize::new(0o022)),
         exe_path: Arc::new(Mutex::new(String::from("/init"))),
         exe_backing: elf_data.map(ExecBacking::embedded),
         argv: Arc::new(Mutex::new(Vec::new())),

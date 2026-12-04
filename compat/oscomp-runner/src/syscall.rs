@@ -250,6 +250,7 @@ pub const SYS_GETTID:     usize = 178;
 const CLONE_PARENT_SETTID: usize = 0x0010_0000;
 const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+const CLONE_NEWNS: usize = 0x0002_0000;
 const CLONE_NEWIPC: usize = 0x0800_0000;
 const CLONE_NEWUTS: usize = 0x0400_0000;
 const SYS_SETHOSTNAME: usize = 161;
@@ -387,7 +388,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_SETNS      => sys_setns(args[0], args[1]),
         SYS_SETPRIORITY => sys_setpriority(args[0], args[1], args[2] as isize),
         SYS_GETPRIORITY => sys_getpriority(args[0], args[1]),
-        SYS_UMASK      => Ok(current_pcb().lock().umask.swap(args[0] & 0o777, Ordering::Relaxed) as isize),
+        SYS_UMASK      => Ok(core::mem::replace(&mut current_pcb().lock().fs_context.lock().umask, args[0] & 0o777) as isize),
         // 阶段 8: process groups / sessions.
         SYS_SETPGID    => sys_setpgid(args[0], args[1]),
         SYS_GETPGID    => sys_getpgid(args[0]),
@@ -798,9 +799,6 @@ fn sys_fork_with_stack(
         write_tid(&mut parent.aspace.lock(), ptid, child_pid as u32)?;
     }
 
-    // Fork the fd table
-    let child_fd_table = parent.fd_table.lock().fork();
-
     // Create child PCB
     let child_pcb = Arc::new(axstd::sync::Mutex::new(ProcessControlBlock {
         pid: child_pid,
@@ -821,9 +819,8 @@ fn sys_fork_with_stack(
         mmap_top: parent.mmap_top,
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
         robust_list_head: 0,
-        fd_table: Arc::new(axstd::sync::Mutex::new(child_fd_table)),
+        fd_table: parent.clone_files(flags & CLONE_FILES as usize != 0),
         fs_context: if share_fs { parent.fs_context.clone() } else { Arc::new(Mutex::new(parent.fs_context.lock().clone())) },
-        umask: if share_fs { parent.umask.clone() } else { Arc::new(AtomicUsize::new(parent.umask.load(Ordering::Relaxed))) },
         exe_path: Arc::new(axstd::sync::Mutex::new(parent.exe_path.lock().clone())),
         exe_backing: parent.exe_backing.clone(),
         argv: Arc::new(axstd::sync::Mutex::new(parent.argv.lock().clone())),
@@ -943,10 +940,14 @@ fn sys_clone(
     // Flags this implementation cannot honour must be rejected instead of being
     // silently dropped: `CLONE_PIDFD` promises a pidfd in the user buffer, and a
     // caller that believes it got one would `close()`/`poll()` garbage.
-    if flags & CLONE_NEWIPC != 0 && flags & CLONE_SYSVSEM as usize != 0 { return Err(AxError::InvalidInput); }
-    if flags & (CLONE_NEWIPC | CLONE_NEWUTS) != 0 && !current_pcb().lock().model.cred.is_root() {
+    if flags & CLONE_NEWIPC != 0 && flags & CLONE_SYSVSEM as usize != 0
+        || flags & CLONE_NEWNS != 0 && flags & CLONE_FS as usize != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    if flags & (CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWNS) != 0 && !current_pcb().lock().model.cred.is_root() {
         return Err(linux_err(LinuxError::EPERM));
     }
+    if flags & CLONE_NEWNS != 0 { return Err(AxError::InvalidInput); }
     if flags & CLONE_PIDFD as usize != 0 {
         return Err(linux_err(LinuxError::EINVAL));
     }
@@ -1072,13 +1073,8 @@ fn sys_clone(
         // `CLONE_FILES` 的 clone 也必须有自己的一份**拷贝**：
         // 否则子进程 `close()` 一个 socket 会把父进程的同一个描述符一起关掉，
         // 子进程 `execve()` 的 CLOEXEC 也会清掉父进程表里的描述符。
-        fd_table: if flags & CLONE_FILES as usize != 0 {
-            parent.fd_table.clone()
-        } else {
-            Arc::new(axstd::sync::Mutex::new(parent.fd_table.lock().fork()))
-        },
+        fd_table: parent.clone_files(flags & CLONE_FILES as usize != 0),
         fs_context: if flags & CLONE_FS as usize != 0 { parent.fs_context.clone() } else { Arc::new(Mutex::new(parent.fs_context.lock().clone())) },
-        umask: if flags & CLONE_FS as usize != 0 { parent.umask.clone() } else { Arc::new(AtomicUsize::new(parent.umask.load(Ordering::Relaxed))) },
         exe_path: parent.exe_path.clone(),
         exe_backing: parent.exe_backing.clone(),
         argv: parent.argv.clone(),
@@ -1640,10 +1636,7 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         guard.argv = Arc::new(Mutex::new(argv));
 
         // An exec unshares a CLONE_FILES table before applying close-on-exec.
-        if Arc::strong_count(&guard.fd_table) > 1 {
-            let private = guard.fd_table.lock().fork();
-            guard.fd_table = Arc::new(Mutex::new(private));
-        }
+        guard.unshare_files();
         guard.fd_table.lock().close_on_exec();
 
         // Install this image's dispositions without changing a CLONE_SIGHAND
@@ -3264,7 +3257,9 @@ fn positioned_fd_entry(fd: usize) -> AxResult<process::FdEntry> {
     if table.get_socket(fd).is_some() {
         return Err(linux_err(LinuxError::ESPIPE));
     }
-    table.get(fd).cloned().ok_or(AxError::BadFileDescriptor)
+    let mut entry = table.get(fd).cloned().ok_or(AxError::BadFileDescriptor)?;
+    entry.flags = entry.effective_flags();
+    Ok(entry)
 }
 
 /// Import the vectors once and cap the whole transfer, not each individual
@@ -3989,7 +3984,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         if !file_system.is_dir(parent) {
             return Err(AxError::NotFound);
         }
-        let mode = mode & !pcb_guard.umask.load(Ordering::Relaxed);
+        let mode = mode & !pcb_guard.fs_context.lock().umask;
         file_system.create_user_node(&path, memfs::CreateKind::Regular, flags & O_EXCL != 0, mode as u32, pcb_guard.model.cred.clone())?;
     } else if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
         return Err(AxError::AlreadyExists);
@@ -5099,7 +5094,8 @@ fn sys_mknodat(dirfd: usize, path_ptr: usize, mode: u32, device: u32) -> AxResul
     let pcb = current_pcb();
     let (name, cred, mask) = {
         let guard = pcb.lock();
-        (read_user_string(&guard, path_ptr, 4096)?, guard.model.cred.clone(), guard.umask.load(Ordering::Relaxed) as u32)
+        let mask = guard.fs_context.lock().umask as u32;
+        (read_user_string(&guard, path_ptr, 4096)?, guard.model.cred.clone(), mask)
     };
     if name.is_empty() { return Err(AxError::NotFound); }
     let path = resolve_at_nofollow(dirfd, &name)?;
@@ -5134,7 +5130,7 @@ fn sys_mkdirat(dirfd: usize, path_ptr: usize, mode: usize) -> AxResult<isize> {
     }
     path.file_system.require_writable()?;
     let guard = pcb.lock();
-    let mode = mode & !guard.umask.load(Ordering::Relaxed);
+    let mode = mode & !guard.fs_context.lock().umask;
     path.file_system.create_user_node(&path, memfs::CreateKind::Directory, true, mode as u32, guard.model.cred.clone())?;
     Ok(0)
 }
@@ -7314,11 +7310,20 @@ fn sys_capset(_header: usize, _data: usize) -> AxResult<isize> {
 fn sys_unshare(flags: usize) -> AxResult<isize> {
     if flags == 0 { return Ok(0); }
     let sem = CLONE_SYSVSEM as usize;
-    if flags & !(CLONE_NEWUTS | CLONE_NEWIPC | sem) != 0 { return Err(AxError::InvalidInput); }
+    let files = CLONE_FILES as usize;
+    let fs = CLONE_FS as usize;
+    if flags & !(CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNS | sem | files | fs) != 0 { return Err(AxError::InvalidInput); }
     let pcb = current_pcb();
     let mut guard = pcb.lock();
-    if flags & (CLONE_NEWUTS | CLONE_NEWIPC) != 0 && !guard.model.cred.is_root() {
+    if flags & (CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNS) != 0 && !guard.model.cred.is_root() {
         return Err(linux_err(LinuxError::EPERM));
+    }
+    // Mounts are still global. Reject this request before changing any resources.
+    if flags & CLONE_NEWNS != 0 { return Err(AxError::InvalidInput); }
+    if flags & files != 0 { guard.unshare_files(); }
+    if flags & fs != 0 && Arc::strong_count(&guard.fs_context) > 1 {
+        let private = guard.fs_context.lock().clone();
+        guard.fs_context = Arc::new(Mutex::new(private));
     }
     if flags & CLONE_NEWUTS != 0 {
         let names = guard.model.uts.lock().clone();

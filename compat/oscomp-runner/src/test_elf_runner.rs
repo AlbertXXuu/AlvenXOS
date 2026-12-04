@@ -228,7 +228,6 @@ fn run_elf_test_inner(
         robust_list_head: 0,
         fd_table: Arc::new(Mutex::new(process::FdTable::new())),
         fs_context: Arc::new(Mutex::new(crate::memfs::FsContext::new(cwd))),
-        umask: Arc::new(core::sync::atomic::AtomicUsize::new(0o022)),
         exe_path: Arc::new(Mutex::new(alloc::format!("/{}", test_name))),
         exe_backing: Some(process::ExecBacking::embedded(elf_data)),
         argv: Arc::new(Mutex::new(argv.clone())),

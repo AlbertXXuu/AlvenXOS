@@ -1068,13 +1068,18 @@ impl DirectoryRef {
 }
 
 #[derive(Clone)]
-pub struct FsContext { pub root: DirectoryRef, pub cwd: DirectoryRef }
+pub struct FsContext {
+    pub root: DirectoryRef,
+    pub cwd: DirectoryRef,
+    pub umask: usize,
+}
 
 impl FsContext {
     pub fn new(cwd: &str) -> Self {
         Self {
             root: DirectoryRef::pin(ResolvedPath::at_root("/")),
             cwd: DirectoryRef::pin(ResolvedPath::at_root(cwd)),
+            umask: 0o022,
         }
     }
 }
