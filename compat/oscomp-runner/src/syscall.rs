@@ -81,6 +81,7 @@ pub const SYS_PREADV2:    usize = 286;
 pub const SYS_PWRITEV2:   usize = 287;
 pub const SYS_OPENAT:     usize = 56;
 pub const SYS_CLOSE:      usize = 57;
+pub const SYS_CLOSE_RANGE: usize = 436;
 pub const SYS_STATFS:     usize = 43;
 pub const SYS_FSTATFS:    usize = 44;
 pub const SYS_FSTAT:      usize = 80;
@@ -434,6 +435,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_PWRITEV2   => sys_pwritev2(args[0], args[1], args[2], args[3] as i64, args[5] as u32),
         SYS_OPENAT     => sys_openat(args[0], args[1], args[2], args[3]),
         SYS_CLOSE      => sys_close(args[0]),
+        SYS_CLOSE_RANGE => sys_close_range(args[0] as u32, args[1] as u32, args[2] as u32),
         SYS_DUP        => sys_dup(args[0]),
         SYS_DUP3       => sys_dup3(args[0], args[1], args[2]),
         SYS_FCNTL      => sys_fcntl(args[0], args[1], args[2]),
@@ -4242,6 +4244,27 @@ fn sys_close(fd: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
     pcb_guard.fd_table.lock().close(fd)?;
+    Ok(0)
+}
+
+fn sys_close_range(first: u32, last: u32, flags: u32) -> AxResult<isize> {
+    const UNSHARE: u32 = 1 << 1;
+    const CLOEXEC: u32 = 1 << 2;
+    if first > last || flags & !(UNSHARE | CLOEXEC) != 0 { return Err(AxError::InvalidInput); }
+
+    let pcb = current_pcb();
+    let mut task = pcb.lock();
+    if flags & UNSHARE != 0 { task.unshare_files(); }
+    let mut files = task.fd_table.lock();
+    // Bound work by the allocated table, including FDs above a lowered rlimit.
+    let end = files.capacity().min((last as usize).saturating_add(1));
+    for fd in first as usize..end {
+        if flags & CLOEXEC != 0 {
+            let _ = files.set_cloexec(fd, true);
+        } else {
+            let _ = files.close(fd);
+        }
+    }
     Ok(0)
 }
 

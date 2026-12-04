@@ -881,9 +881,17 @@ pub fn sys_connect(fd: usize, addr_ptr: usize, addrlen: usize) -> AxResult<isize
 // send / recv families
 // ============================================================
 
+struct UnixDatagram {
+    rx: Arc<MemPipe>,
+    tx: Arc<MemPipe>,
+    status: u32,
+    // A blocked send/receive keeps the open endpoint alive across a concurrent close.
+    _open_status: Arc<crate::process::OpenFileStatus>,
+}
+
 enum MessageSocket {
     Network(Arc<Socket>),
-    Datagram(Arc<MemPipe>, Arc<MemPipe>, u32),
+    Datagram(UnixDatagram),
 }
 
 impl MessageSocket {
@@ -895,22 +903,26 @@ impl MessageSocket {
         let entry = table.get(fd).ok_or(AxError::BadFileDescriptor)?;
         match &entry.kind {
             FdKind::SocketPair { rx, tx } if rx.datagrams.is_some() =>
-                Ok(Self::Datagram(rx.clone(), tx.clone(), entry.effective_flags())),
+                Ok(Self::Datagram(UnixDatagram {
+                    rx: rx.clone(), tx: tx.clone(), status: entry.effective_flags(),
+                    _open_status: entry.open_status.clone(),
+                })),
             _ => Err(linux_err(LinuxError::ENOTSOCK)),
         }
     }
 
     fn check_send_len(&self, len: usize) -> AxResult<()> {
-        if let Self::Datagram(_, tx, _) = self {
+        if let Self::Datagram(pair) = self {
+            let tx = &pair.tx;
             tx.datagrams.as_ref().unwrap().check_send_len(tx.capacity(), len)?;
         }
         Ok(())
     }
 }
 
-fn datagram_pair(fd: usize) -> Option<(Arc<MemPipe>, Arc<MemPipe>, u32)> {
+fn datagram_pair(fd: usize) -> Option<UnixDatagram> {
     match MessageSocket::from_fd(fd).ok()? {
-        MessageSocket::Datagram(rx, tx, status) => Some((rx, tx, status)),
+        MessageSocket::Datagram(pair) => Some(pair),
         MessageSocket::Network(_) => None,
     }
 }
@@ -944,10 +956,11 @@ fn send_bytes(
     }
     let socket = match endpoint {
         MessageSocket::Network(socket) => socket,
-        MessageSocket::Datagram(_, tx, status) => {
+        MessageSocket::Datagram(pair) => {
+            let (tx, status) = (&pair.tx, pair.status);
             if addr_ptr != 0 && addrlen != 0 { return Err(linux_err(LinuxError::EISCONN)); }
             let status = if flags & MSG_DONTWAIT != 0 { status | crate::process::O_NONBLOCK } else { status };
-            return Ok(tx.datagrams.as_ref().unwrap().send(&tx, status, buf)? as isize);
+            return Ok(tx.datagrams.as_ref().unwrap().send(tx, status, buf)? as isize);
         }
     };
     let nonblocking = flags & MSG_DONTWAIT != 0;
@@ -988,9 +1001,10 @@ fn recv_message(
     }
     let socket = match MessageSocket::from_fd(fd)? {
         MessageSocket::Network(socket) => socket,
-        MessageSocket::Datagram(rx, _, status) => {
+        MessageSocket::Datagram(pair) => {
+            let (rx, status) = (&pair.rx, pair.status);
             let status = if flags & MSG_DONTWAIT != 0 { status | crate::process::O_NONBLOCK } else { status };
-            let (bytes, full) = rx.datagrams.as_ref().unwrap().receive(&rx, status, len, flags & MSG_PEEK != 0)?;
+            let (bytes, full) = rx.datagrams.as_ref().unwrap().receive(rx, status, len, flags & MSG_PEEK != 0)?;
             return Ok((bytes, full, None));
         }
     };
@@ -1140,7 +1154,8 @@ pub fn sys_recvmsg(fd: usize, msg_ptr: usize, flags: usize) -> AxResult<isize> {
 
 /// `shutdown(2)`: close one or both directions of a connection.
 pub fn sys_shutdown(fd: usize, how: usize) -> AxResult<isize> {
-    if let Some((rx, tx, _)) = datagram_pair(fd) {
+    if let Some(pair) = datagram_pair(fd) {
+        let (rx, tx) = (&pair.rx, &pair.tx);
         if how > SHUT_RDWR { return Err(AxError::InvalidInput); }
         if how != SHUT_WR { rx.datagrams.as_ref().unwrap().shutdown(&rx, true); }
         if how != SHUT_RD { tx.datagrams.as_ref().unwrap().shutdown(&tx, false); }
@@ -1201,7 +1216,8 @@ pub fn sys_setsockopt(
     optval_ptr: usize,
     optlen: usize,
 ) -> AxResult<isize> {
-    if let Some((rx, tx, _)) = datagram_pair(fd) {
+    if let Some(pair) = datagram_pair(fd) {
+        let (rx, tx) = (&pair.rx, &pair.tx);
         if level != SOL_SOCKET || !matches!(optname, SO_RCVBUF | SO_SNDBUF) {
             return Err(linux_err(LinuxError::ENOPROTOOPT));
         }
@@ -1255,7 +1271,8 @@ pub fn sys_getsockopt(
     optval_ptr: usize,
     optlen_ptr: usize,
 ) -> AxResult<isize> {
-    if let Some((rx, tx, _)) = datagram_pair(fd) {
+    if let Some(pair) = datagram_pair(fd) {
+        let (rx, tx) = (&pair.rx, &pair.tx);
         if level != SOL_SOCKET { return Err(linux_err(LinuxError::ENOPROTOOPT)); }
         let value = match optname {
             SO_TYPE => SOCK_DGRAM, SO_DOMAIN => AF_UNIX, SO_PROTOCOL | SO_ERROR | SO_ACCEPTCONN => 0,

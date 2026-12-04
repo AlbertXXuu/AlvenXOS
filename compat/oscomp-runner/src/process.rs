@@ -573,6 +573,20 @@ pub struct SocketFd {
     pub flags: u32,
 }
 
+/// Duplicated descriptors and in-flight I/O share an open file description.
+/// A pipe only loses its reader/writer when the last such reference goes away.
+#[derive(Debug)]
+pub(super) struct OpenFileStatus {
+    flags: AtomicU32,
+    pipe_endpoint: Option<FdKind>,
+}
+
+impl Drop for OpenFileStatus {
+    fn drop(&mut self) {
+        if let Some(kind) = &self.pipe_endpoint { kind.release_endpoint(); }
+    }
+}
+
 /// A single file descriptor entry.
 #[derive(Debug, Clone)]
 pub struct FdEntry {
@@ -587,7 +601,7 @@ pub struct FdEntry {
     pub special: Option<Arc<crate::memfs::SpecialNode>>,
     pub mount_writer: Option<Arc<crate::memfs::MountWriter>>,
     pub file_access: Option<Arc<crate::memfs::FileAccess>>,
-    shared_status: Arc<AtomicU32>,
+    pub(super) open_status: Arc<OpenFileStatus>,
     /// Regular overlay files remain open independently of their names.
     pub file: Option<crate::memfs::FileHandle>,
     pub fat_file: Option<Arc<crate::vfat::FatFile>>,
@@ -601,6 +615,11 @@ pub struct FdEntry {
 
 impl FdEntry {
     pub fn new(fd: usize, flags: u32, path: String, kind: FdKind) -> Self {
+        let pipe_endpoint = match &kind {
+            FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_)
+                | FdKind::SocketPair { .. } => Some(kind.clone()),
+            _ => None,
+        };
         Self {
             fd,
             flags,
@@ -619,12 +638,12 @@ impl FdEntry {
             special: None,
             mount_writer: None,
             file_access: None,
-            shared_status: Arc::new(AtomicU32::new(flags & SHARED_STATUS_FLAGS)),
+            open_status: Arc::new(OpenFileStatus { flags: AtomicU32::new(flags & SHARED_STATUS_FLAGS), pipe_endpoint }),
         }
     }
 
     pub fn effective_flags(&self) -> u32 {
-        (self.flags & !SHARED_STATUS_FLAGS) | self.shared_status.load(Ordering::Acquire)
+        (self.flags & !SHARED_STATUS_FLAGS) | self.open_status.flags.load(Ordering::Acquire)
     }
 
     pub fn check_attr_change(&self) -> AxResult {
@@ -691,49 +710,9 @@ impl FdEntry {
     }
 
 
-    /// Duplicate this descriptor, bumping pipe endpoint reference counts.
+    /// Assign a new descriptor number to the same open file description.
     pub fn dup_handle(&self, fd: usize) -> Self {
-        match &self.kind {
-            FdKind::PipeRead(p) => {
-                p.readers.fetch_add(1, Ordering::Relaxed);
-            }
-            FdKind::PipeWrite(p) => {
-                p.writers.fetch_add(1, Ordering::Relaxed);
-            }
-            FdKind::PipeReadWrite(p) => {
-                p.readers.fetch_add(1, Ordering::Relaxed);
-                p.writers.fetch_add(1, Ordering::Relaxed);
-            }
-            FdKind::SocketPair { rx, tx } => {
-                rx.readers.fetch_add(1, Ordering::Relaxed);
-                tx.writers.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
-        Self {
-            fd,
-            flags: self.flags,
-            path: self.path.clone(),
-            offset: self.offset.clone(),
-            directory_entries: self.directory_entries.clone(),
-            kind: self.kind.clone(),
-            file_system: self.file_system.clone(),
-            special: self.special.clone(),
-            mount_writer: self.mount_writer.clone(),
-            file_access: self.file_access.clone(),
-            shared_status: self.shared_status.clone(),
-            file: self.file.clone(),
-            fat_file: self.fat_file.clone(),
-            proc_ipc:self.proc_ipc.clone(),
-            proc_snapshot: self.proc_snapshot.clone(),
-            proc_pagemap: self.proc_pagemap.clone(),
-            link_target: self.link_target.clone(),
-            directory_flags: self.directory_flags.clone(),
-        }
-    }
-
-    pub fn release_handle(&self) {
-        self.kind.release_endpoint();
+        Self { fd, ..self.clone() }
     }
 }
 
@@ -1301,7 +1280,6 @@ impl FdTable {
                 if let (Some(owner), Some(inode)) = (self.lock_owner, entry.record_inode()) {
                     crate::record_locks::close_file(owner, inode);
                 }
-                entry.release_handle();
                 Ok(())
             } else if self.sockets.remove(&fd).is_some() {
                 Ok(())
@@ -1411,7 +1389,7 @@ impl FdTable {
             } else { O_APPEND | O_NONBLOCK };
             // O_DIRECT is changeable on pipes. Preserve its open-time value on
             // other file kinds when updating the two shared mutable flags.
-            let _ = entry.shared_status.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            let _ = entry.open_status.flags.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 Some((old & !changeable) | (flags & changeable))
             });
         } else if let Some(sock) = self.sockets.get_mut(&fd) {
@@ -1508,9 +1486,6 @@ impl FdTable {
 impl Drop for FdTable {
     fn drop(&mut self) {
         if let Some(owner) = self.lock_owner { crate::record_locks::close_owner(owner); }
-        for entry in self.table.iter().flatten() {
-            entry.release_handle();
-        }
     }
 }
 
