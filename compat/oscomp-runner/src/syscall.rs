@@ -3695,7 +3695,7 @@ fn resolve_at_as(dirfd: usize, path: &str, follow_final: bool, as_cred: Option<c
     let cred = as_cred.unwrap_or_else(|| guard.model.cred.clone());
     drop(guard);
     memfs::resolve_from(&root, &base, path, follow_final, |fs, name| {
-        if name.starts_with("/proc/") {
+        if name.starts_with("/proc/") || name.starts_with("/sys/") {
             let guard = pcb.lock();
             if let Some(entry) = crate::procfs::lookup(&guard, name) {
                 return if entry.is_dir { Ok(()) } else { Err(AxError::NotADirectory) };
@@ -4563,7 +4563,7 @@ fn sys_statfs(path_ptr: usize, buf_ptr: usize) -> AxResult<isize> {
     let path = read_user_string(&pcb.lock(), path_ptr, 4096)?;
     let path = resolve_at(AT_FDCWD as usize, &path)?;
     let stat = if crate::procfs::lookup(&pcb.lock(), &path).is_some() {
-        memfs::FsStats { magic: 0x9fa0, block_size: 4096, ..Default::default() }
+        memfs::FsStats { magic: if path.name == "/sys" || path.starts_with("/sys/") { 0x62656572 } else { 0x9fa0 }, block_size: 4096, ..Default::default() }
     } else {
         stat_for_path(&pcb.lock(), &path, &path.file_system)?;
         path.file_system.stats()?
@@ -4586,7 +4586,7 @@ fn sys_fstatfs(fd: usize, buf_ptr: usize) -> AxResult<isize> {
                 pseudo(0x09041934), // ANON_INODE_FS_MAGIC
             FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_) if entry.special.is_none() =>
                 pseudo(0x50495045), // PIPEFS_MAGIC
-            _ if crate::procfs::lookup(&pcb.lock(), &entry.path).is_some() => pseudo(0x9fa0),
+            _ if crate::procfs::lookup(&pcb.lock(), &entry.path).is_some() => pseudo(if entry.path == "/sys" || entry.path.starts_with("/sys/") { 0x62656572 } else { 0x9fa0 }),
             _ => entry.file_system.stats()?,
         }
     } else if socket {
@@ -5211,6 +5211,26 @@ fn tmpfs_size(options: &str) -> AxResult<Option<usize>> {
     Ok(Some(if bytes == 0 { usize::MAX } else { bytes.div_ceil(PAGE_SIZE_4K) }))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum MountType { Tmpfs, Ramfs, Vfat }
+
+const FILESYSTEMS: &[(&str, MountType)] = &[
+    ("tmpfs", MountType::Tmpfs),
+    ("ramfs", MountType::Ramfs),
+    ("vfat", MountType::Vfat),
+];
+
+pub(super) fn mountable_filesystems() -> Vec<u8> {
+    let mut text = String::new();
+    for &(name, kind) in FILESYSTEMS {
+        if matches!(kind, MountType::Tmpfs | MountType::Ramfs) { text.push_str("nodev"); }
+        text.push('\t');
+        text.push_str(name);
+        text.push('\n');
+    }
+    text.into_bytes()
+}
+
 fn sys_mount(
     source_ptr: usize,
     target_ptr: usize,
@@ -5241,11 +5261,13 @@ fn sys_mount(
         memfs::remount_memory(&target, flags & MS_RDONLY != 0, tmpfs_size(&options)?)?;
         return Ok(0);
     }
-    if fstype != "tmpfs" && !options.is_empty() { return Err(AxError::InvalidInput); }
-    match fstype.as_str() {
-        "tmpfs" => memfs::mount_memory(&target, "tmpfs", flags & MS_RDONLY != 0, tmpfs_size(&options)?)?,
-        "ramfs" => memfs::mount_memory(&target, "ramfs", flags & MS_RDONLY != 0, None)?,
-        "vfat" => {
+    let kind = FILESYSTEMS.iter().find(|(name, _)| *name == fstype).map(|&(_, kind)| kind)
+        .ok_or_else(|| linux_err(LinuxError::ENODEV))?;
+    if kind != MountType::Tmpfs && !options.is_empty() { return Err(AxError::InvalidInput); }
+    match kind {
+        MountType::Tmpfs => memfs::mount_memory(&target, "tmpfs", flags & MS_RDONLY != 0, tmpfs_size(&options)?)?,
+        MountType::Ramfs => memfs::mount_memory(&target, "ramfs", flags & MS_RDONLY != 0, None)?,
+        MountType::Vfat => {
             let source = resolve_at(AT_FDCWD as usize, &source)?;
             let disk = crate::drivers::blockdev::lookup(&source)
                 .and_then(|node| node.device())
@@ -5253,7 +5275,6 @@ fn sys_mount(
             let volume = crate::vfat::Volume::mount(disk, flags & MS_RDONLY == 0)?;
             memfs::mount_vfat(&target, volume)?;
         }
-        _ => return Err(linux_err(LinuxError::ENODEV)),
     }
     Ok(0)
 }
@@ -5477,7 +5498,12 @@ fn sys_ftruncate(fd: usize, length: usize) -> AxResult<isize> {
 
 /// sys_fsync: Synchronize a file's in-core state with storage.
 fn sys_fsync(fd: usize) -> AxResult<isize> {
-    fd_entry_of(fd)?.file_system.sync()?;
+    let entry = fd_entry_of(fd)?;
+    if let FdKind::Block(node) = entry.kind {
+        node.device().ok_or(LinuxError::ENXIO)?.flush_fat()?;
+    } else {
+        entry.file_system.sync()?;
+    }
     Ok(0)
 }
 

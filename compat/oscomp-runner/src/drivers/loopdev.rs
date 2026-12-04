@@ -11,12 +11,7 @@ pub const MAJOR: u32 = 7;
 const LOOPS: usize = 8;
 macro_rules! node {
     ($n:literal) => {
-        BlockNode {
-            major: MAJOR,
-            minor: $n,
-            name: concat!("loop", stringify!($n)),
-            path: concat!("/dev/loop", stringify!($n)),
-        }
+        BlockNode::new(concat!("loop", stringify!($n)), concat!("/dev/loop", stringify!($n)), MAJOR, $n)
     };
 }
 pub static NODES: [BlockNode; LOOPS] = [
@@ -102,7 +97,7 @@ fn region(
         available.min(status.limit)
     };
     Ok(DiskRegion::file(
-        NODES[n].path,
+        &NODES[n],
         backing.clone(),
         status.offset,
         capacity & !511,

@@ -25,6 +25,8 @@
 extern crate alloc;
 
 pub mod blockdev;
+mod diskstats;
+pub mod block_sysfs;
 pub mod loopdev;
 pub mod chardev;
 pub mod irqstat;

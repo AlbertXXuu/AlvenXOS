@@ -1,6 +1,7 @@
 //! Block device views over the VirtIO disk shared with the EXT4 reader.
 
 use alloc::sync::Arc;
+use super::diskstats::{DiskStats, Operation};
 
 use axerrno::{AxError, AxResult};
 use axstd::os::arceos::api::fs::AxDisk;
@@ -13,7 +14,7 @@ enum Backing { Virtio(Arc<Mutex<AxDisk>>), File(Arc<crate::process::FdEntry>) }
 
 /// An addressable region of a disk, in bytes.
 pub struct DiskRegion {
-    path: &'static str,
+    node: &'static BlockNode,
     disk: Backing,
     start: u64,
     len: u64,
@@ -22,12 +23,12 @@ pub struct DiskRegion {
 }
 
 impl DiskRegion {
-    pub(super) fn file(path: &'static str, fd: Arc<crate::process::FdEntry>, start: u64, len: u64, writable: bool) -> Arc<Self> {
-        Arc::new(Self { path, disk: Backing::File(fd), start, len, fat_writable: writable, mounted: AtomicBool::new(false) })
+    pub(super) fn file(node: &'static BlockNode, fd: Arc<crate::process::FdEntry>, start: u64, len: u64, writable: bool) -> Arc<Self> {
+        Arc::new(Self { node, disk: Backing::File(fd), start, len, fat_writable: writable, mounted: AtomicBool::new(false) })
     }
 
     pub fn path(&self) -> &'static str {
-        self.path
+        self.node.path
     }
 
     pub fn size_bytes(&self) -> u64 {
@@ -39,6 +40,11 @@ impl DiskRegion {
         if length == 0 {
             return Ok(0);
         }
+        self.node.account(Operation::Read, || self.read_backing(offset, &mut buf[..length]))
+    }
+
+    fn read_backing(&self, offset: u64, buf: &mut [u8]) -> AxResult<usize> {
+        let length = buf.len();
         let physical = match &self.disk {
             Backing::File(fd) => {
                 let data = fd.read_file_at(self.start + offset, length)?;
@@ -84,6 +90,11 @@ impl DiskRegion {
         if offset > self.len || (buf.len() as u64) > self.len - offset {
             return Err(AxError::from(axerrno::LinuxError::ENOSPC));
         }
+        if buf.is_empty() { return Ok(0); }
+        self.node.account(Operation::Write, || self.write_backing(offset, buf))
+    }
+
+    fn write_backing(&self, offset: u64, buf: &[u8]) -> AxResult<usize> {
         let physical = match &self.disk {
             Backing::File(fd) => return fd.write_file_at(Some(self.start + offset), buf).map(|(n, _)| n),
             Backing::Virtio(disk) => disk,
@@ -102,10 +113,13 @@ impl DiskRegion {
     }
 
     pub(crate) fn flush_fat(&self) -> AxResult {
-        match &self.disk {
-            Backing::Virtio(disk) => disk.lock().flush().map_err(|_| AxError::Io),
-            Backing::File(_) => Ok(()),
-        }
+        self.node.account(Operation::Flush, || {
+            match &self.disk {
+                Backing::Virtio(disk) => disk.lock().flush().map_err(|_| AxError::Io)?,
+                Backing::File(fd) => fd.file_system.sync()?,
+            }
+            Ok(0)
+        }).map(|_| ())
     }
 }
 
@@ -114,9 +128,34 @@ pub struct BlockNode {
     pub path: &'static str,
     pub major: u32,
     pub minor: u32,
+    stats: DiskStats,
 }
 
 impl BlockNode {
+    pub(super) const fn new(name: &'static str, path: &'static str, major: u32, minor: u32) -> Self {
+        Self { name, path, major, minor, stats: DiskStats::new() }
+    }
+
+    pub(super) fn parent(&self) -> Option<&'static Self> {
+        (self.major == NODES[0].major && self.minor != 0).then(|| &NODES[0])
+    }
+
+    fn account(&self, op: Operation, run: impl FnOnce() -> AxResult<usize>) -> AxResult<usize> {
+        let parent = self.parent().map(|n| (n, n.stats.start()));
+        let started = self.stats.start();
+        let result = run();
+        let bytes = result.as_ref().copied().unwrap_or(0);
+        self.stats.finish(started, op, bytes);
+        if let Some((parent, start)) = parent { parent.stats.finish(start, op, bytes); }
+        result
+    }
+
+    pub(super) fn stats_line(&self) -> alloc::string::String { self.stats.render() }
+
+    pub(super) fn read_only(&self) -> bool {
+        self.device().is_some_and(|d| !d.fat_writable)
+    }
+
     pub const fn rdev(&self) -> u64 {
         ((self.major as u64) << 8) | self.minor as u64
     }
@@ -155,12 +194,7 @@ impl core::fmt::Debug for BlockNode {
 }
 
 const fn disk_node(name: &'static str, path: &'static str, minor: u32) -> BlockNode {
-    BlockNode {
-        name,
-        path,
-        major: 254,
-        minor,
-    }
+    BlockNode::new(name, path, 254, minor)
 }
 
 static NODES: [BlockNode; 5] = [
@@ -228,7 +262,7 @@ pub fn register_root(disk: Arc<Mutex<AxDisk>>) -> Arc<DiskRegion> {
         )
     };
     let root = Arc::new(DiskRegion {
-        path: NODES[0].path,
+        node: &NODES[0],
         disk: Backing::Virtio(disk.clone()),
         start: 0,
         len,
@@ -241,7 +275,7 @@ pub fn register_root(disk: Arc<Mutex<AxDisk>>) -> Arc<DiskRegion> {
         for (index, range) in primary_partitions(&sector, len).into_iter().enumerate() {
             devices[index + 1] = range.map(|(start, len, fat_writable)| {
                 Arc::new(DiskRegion {
-                    path: NODES[index + 1].path,
+                    node: &NODES[index + 1],
                     disk: Backing::Virtio(disk.clone()),
                     start,
                     len,

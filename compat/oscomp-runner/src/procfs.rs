@@ -181,6 +181,9 @@ fn task_rest<'a>(path: &'a str) -> Option<&'a str> {
 /// [`crate::memfs`].
 pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option<ProcEntry> {
     if matches!(path,"/proc/sysvipc/sem" | "/proc/sys/kernel/sem") { return Some(ProcEntry { is_dir:false, size:0 }); }
+    if let Some(is_dir) = crate::drivers::block_sysfs::is_dir(path) {
+        return Some(ProcEntry { is_dir, size: if is_dir { 512 } else { 4096 } });
+    }
     if path == "/proc" {
         return Some(ProcEntry { is_dir: true, size: 512 });
     }
@@ -194,7 +197,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
     }
     // 阶段 8：设备表与中断表。两者都是系统级的（不属于任何进程），大小按
     // 伪文件惯例报 0 —— 真正的内容在 `read` 时才生成。
-    if matches!(path, "/proc/cpuinfo" | "/proc/devices" | "/proc/interrupts" | "/proc/mounts" | "/proc/sysvipc/msg") {
+    if matches!(path, "/proc/filesystems" | "/proc/cpuinfo" | "/proc/devices" | "/proc/interrupts" | "/proc/mounts" | "/proc/sysvipc/msg") {
         return Some(ProcEntry {
             is_dir: false,
             size: 0,
@@ -311,6 +314,7 @@ pub fn entries(
     guard: &MutexGuard<'_, ProcessControlBlock>,
     path: &str,
 ) -> Option<Vec<(String, bool)>> {
+    if let Some(entries) = crate::drivers::block_sysfs::entries(path) { return Some(entries); }
     if path == "/proc" {
         let mut names = alloc::vec![
             (String::from("self"), true),
@@ -321,6 +325,7 @@ pub fn entries(
         // System-wide files live next to the PID entries.
         names.push((String::from("cpuinfo"), false));
         names.push((String::from("meminfo"), false));
+        names.push((String::from("filesystems"), false));
         names.push((String::from("mounts"), false));
         // 阶段 8：设备表（`/proc/devices`）与中断表（`/proc/interrupts`）。
         names.push((String::from("sys"), true));
@@ -395,6 +400,7 @@ pub fn entries(
 /// Drop the caller's PCB before sampling another process. Public job-control
 /// and state fields stay visible even when its address fields are restricted.
 pub fn read_content(path: &str) -> axerrno::AxResult<Option<Vec<u8>>> {
+    if path.starts_with("/sys/") { return Ok(crate::drivers::block_sysfs::content(path)); }
     if !path.starts_with("/proc/") {
         return Ok(None);
     }
@@ -418,6 +424,7 @@ pub fn read_content(path: &str) -> axerrno::AxResult<Option<Vec<u8>>> {
 
 /// Contents of a synthetic `/proc` file.
 fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_addresses: bool) -> Option<Vec<u8>> {
+    if path == "/proc/filesystems" { return Some(crate::syscall::mountable_filesystems()); }
     if let Some(bytes) = crate::sysv_shm::proc_content(path) { return Some(bytes); }
     if path == "/proc/sysvipc/sem" { return Some(crate::sysv_sem::proc_table().into_bytes()); }
     if path == "/proc/sys/kernel/sem" { return Some(crate::sysv_sem::limits_text().into_bytes()); }
