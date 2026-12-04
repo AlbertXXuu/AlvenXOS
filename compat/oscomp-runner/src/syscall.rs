@@ -3043,6 +3043,9 @@ fn copy_file_range_at(
     if source.checked_add(count as u64).is_none() || target.checked_add(count as u64).is_none() {
         return Err(LinuxError::EOVERFLOW.into());
     }
+    if source > i64::MAX as u64 || target > i64::MAX as u64 {
+        return Err(AxError::InvalidInput);
+    }
     let input_meta = input.file_metadata().ok_or(AxError::InvalidInput)?;
     let output_meta = output.file_metadata().ok_or(AxError::InvalidInput)?;
     let available = input_meta.size.saturating_sub(source);
@@ -3090,7 +3093,7 @@ fn sys_copy_file_range(
     };
     let mut source = read_offset(in_offset)?;
     let mut target = read_offset(out_offset)?;
-    if flags != 0 || [source, target].into_iter().flatten().any(|pos| pos > i64::MAX as u64) {
+    if flags != 0 {
         return Err(AxError::InvalidInput);
     }
     if matches!(input.kind, FdKind::Dir) || matches!(output.kind, FdKind::Dir) {
