@@ -112,7 +112,16 @@ const DEFAULT_LTP: &str = concat!(
     // IPC allocation, atomic semop and memory-mapping regressions.
     "semget01:90,semget02:90,semctl01:90,semctl02:90,semctl03:90,semctl04:90,",
     "semctl05:90,semctl07:90,semctl08:90,semctl09:90,semop01:90,semop02:90,",
-    "semop03:90,semop04:90,semget05:90,msgget03:90,msync01:90,setpgid03:90",
+    "semop03:90,semop04:90,semget05:90,msgget03:90,msync01:90,setpgid03:90,",
+    // Official System V IPC namespace invocations, with a stable label per argument set.
+    "shmnstest_none=shmnstest -m none:60,shmnstest_clone=shmnstest -m clone:60,",
+    "shmnstest_unshare=shmnstest -m unshare:60,shmem_2nstest_none=shmem_2nstest -m none:60,",
+    "shmem_2nstest_clone=shmem_2nstest -m clone:60,shmem_2nstest_unshare=shmem_2nstest -m unshare:60,",
+    "shm_comm:60,mesgq_nstest_none=mesgq_nstest -m none:60,",
+    "mesgq_nstest_clone=mesgq_nstest -m clone:60,mesgq_nstest_unshare=mesgq_nstest -m unshare:60,",
+    "msg_comm:60,sem_nstest_none=sem_nstest -m none:60,",
+    "sem_nstest_clone=sem_nstest -m clone:60,sem_nstest_unshare=sem_nstest -m unshare:60,",
+    "sem_comm:60",
 );
 #[cfg(not(target_arch = "riscv64"))]
 const DEFAULT_LTP: &str = "fork01:30,getpid01:30,getpid02:30,stat01:30,stat02:30,stat03:30";
