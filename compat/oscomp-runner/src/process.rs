@@ -1534,6 +1534,8 @@ pub struct ProcessManager {
     processes: BTreeMap<Pid, Arc<Mutex<ProcessControlBlock>>>,
     /// Like the PCB table, group membership persists until reap.
     members: BTreeSet<(Pid, Pid)>,
+    /// All direct parent links, including explicitly parented tasks.
+    children_by_parent: BTreeSet<(Pid, Pid)>,
     next_pid: Pid,
     /// 维度一：会话表（`sid -> Session`）。
     ///
@@ -1647,6 +1649,7 @@ impl ProcessManager {
         Self {
             processes: BTreeMap::new(),
             members: BTreeSet::new(),
+            children_by_parent: BTreeSet::new(),
             next_pid: 1,
             sessions: BTreeMap::new(),
         }
@@ -1797,14 +1800,17 @@ impl ProcessManager {
     }
 
     pub fn add(&mut self, pcb: Arc<Mutex<ProcessControlBlock>>) {
-        let (pid, tgid) = {
+        let (pid, tgid, ppid) = {
             let p = pcb.lock();
-            (p.pid, p.tgid)
+            (p.pid, p.tgid, p.ppid)
         };
         if let Some(old) = self.processes.insert(pid, pcb) {
-            self.members.remove(&(old.lock().tgid, pid));
+            let old = old.lock();
+            self.members.remove(&(old.tgid, pid));
+            self.children_by_parent.remove(&(old.ppid, pid));
         }
         self.members.insert((tgid, pid));
+        self.children_by_parent.insert((ppid, pid));
         if pid == tgid {
             PROC_PIDS.lock().insert(pid);
         }
@@ -1981,6 +1987,7 @@ impl ProcessManager {
             (task.tgid, task.ppid)
         };
         self.members.remove(&(tgid, pid));
+        self.children_by_parent.remove(&(ppid, pid));
         PROC_PIDS.lock().remove(&pid);
         if ppid != pid {
             if let Some(parent) = self.processes.get(&ppid) {
@@ -1999,17 +2006,14 @@ impl ProcessManager {
         // Collect the subtree first: removing entries while walking is messy.
         // `child != pid` also guards against a self-parenting entry
         // (`ppid == pid`), which would otherwise make this walk spin forever.
-        let mut subtree = Vec::new();
+        let mut subtree = BTreeSet::new();
         let mut stack = Vec::new();
         stack.push(root);
         while let Some(pid) = stack.pop() {
-            if !subtree.contains(&pid) {
-                subtree.push(pid);
-            }
-            for (child, pcb) in &self.processes {
-                if *child != pid && !subtree.contains(child) && pcb.lock().ppid == pid {
-                    stack.push(*child);
-                }
+            if subtree.insert(pid) {
+                stack.extend(self.children_by_parent
+                    .range((pid, 0)..=(pid, Pid::MAX))
+                    .map(|&(_, child)| child));
             }
         }
 
@@ -2040,17 +2044,13 @@ impl ProcessManager {
     /// reaped as a whole (`wait4`, [`Self::reap_zombie_tree`]) or when a thread
     /// died before its leader.
     pub fn reap_thread_zombies(&mut self, tgid: Pid, keep: Option<Pid>) -> usize {
-        let victims: Vec<Pid> = self
-            .processes
-            .iter()
-            .filter(|(pid, pcb)| {
-                if Some(**pid) == keep {
-                    return false;
-                }
-                let guard = pcb.lock();
-                guard.tgid == tgid && guard.pid != tgid && guard.state == ProcessState::Exited
+        let victims: Vec<_> = self.members
+            .range((tgid, 0)..=(tgid, Pid::MAX))
+            .filter_map(|&(_, tid)| {
+                if tid == tgid || Some(tid) == keep { return None; }
+                let exited = self.processes.get(&tid)?.lock().state == ProcessState::Exited;
+                exited.then_some(tid)
             })
-            .map(|(pid, _)| *pid)
             .collect();
 
         let mut reaped = 0;
@@ -2085,22 +2085,12 @@ impl ProcessManager {
 
     /// PIDs of the exited children of `ppid`, skipping `keep`.
     ///
-    /// Only the process table is scanned (the `children` list of a PCB is just
-    /// a hint), so children that were adopted or created with `ppid` set
-    /// directly are found as well.
     fn zombie_children(&self, ppid: Pid, keep: Option<Pid>) -> Vec<Pid> {
-        self.processes
-            .iter()
-            .filter(|(pid, pcb)| {
-                if Some(**pid) == keep {
-                    return false;
-                }
-                let guard = pcb.lock();
-                // Only a leader is a child process; an exited *thread* carries
-                // the group's `ppid` as well and must not be collected here.
-                guard.ppid == ppid && guard.wait_status().is_some()
+        self.children_by_parent.range((ppid, 0)..=(ppid, Pid::MAX))
+            .filter_map(|&(_, pid)| {
+                if Some(pid) == keep { return None; }
+                self.processes.get(&pid)?.lock().wait_status().map(|_| pid)
             })
-            .map(|(pid, _)| *pid)
             .collect()
     }
 
@@ -2214,17 +2204,18 @@ fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signa
             guard.children.lock().clone()
         };
         if !children.is_empty() {
-            // Resolve every PCB *first*: the process-table lock is released
-            // before any PCB lock is taken (see `snapshot_pcbs`).
-            //
-            // 维度一：收养者不一定是 init —— 沿父链最近的
-            // `PR_SET_CHILD_SUBREAPER` 进程优先（`systemd --user`、
-            // `containerd-shim` 这类"中间层 reaper"靠的就是它）。
             let adopter = process_manager().lock().find_subreaper(ppid);
             let init = process_manager().lock().get(adopter);
-            for (child_pid, child) in snapshot_pcbs(&children) {
+            for child_pid in children {
+                // Hold the table lock across publication of both the new PPID
+                // and its index, just as insertion and reap do.
                 {
+                    let mut pm = process_manager().lock();
+                    let Some(child) = pm.get(child_pid) else { continue; };
                     let mut child = child.lock();
+                    if child.ppid != pid { continue; }
+                    pm.children_by_parent.remove(&(pid, child_pid));
+                    pm.children_by_parent.insert((adopter, child_pid));
                     child.ppid = adopter;
                     let mut group = child.thread_group.lock();
                     group.parent_tid = adopter;
@@ -2449,19 +2440,6 @@ pub(crate) fn has_vm_peer(tid: Pid, aspace: &Arc<Mutex<AddrSpace>>) -> bool {
         let guard = pcb.lock();
         guard.state != ProcessState::Exited && Arc::ptr_eq(&guard.aspace, aspace)
     })
-}
-
-/// Look up the PCBs of `pids`.
-///
-/// The process-table lock is dropped when this function returns, so callers can
-/// take PCB locks afterwards without holding the table lock (`wait4`,
-/// `wait_until` conditions and the test runner all take PCB locks in their
-/// predicates).
-fn snapshot_pcbs(pids: &[Pid]) -> Vec<(Pid, Arc<Mutex<ProcessControlBlock>>)> {
-    let pm = process_manager().lock();
-    pids.iter()
-        .filter_map(|&pid| pm.get(pid).map(|pcb| (pid, pcb)))
-        .collect()
 }
 
 /// Register `child_pid` on the children list of the thread-group leader `tgid`.
