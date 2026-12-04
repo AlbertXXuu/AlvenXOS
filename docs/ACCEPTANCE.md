@@ -1,8 +1,8 @@
-# RV64 运行验收
+# 双架构运行验收
 
-## 本机整盘复跑
+## 本机启动与整盘复跑
 
-使用干净源码构建 `kernel-rv`，然后通过 `make run-system arch=riscv64` 启动。`FS_IMG` 指定测试主盘，`AUX_IMG` 指定可选的第二块 VirtIO 盘，缺省时沿用根目录的 `disk.img`。内核按 1 GiB 单核 QEMU `virt` 配置构建。
+用干净工作树执行 `make all`，从同一提交构建 `kernel-rv` 与 `kernel-la`。QEMU 的 `virt` 机器使用 1 GiB、单核，RV64 使用 VirtIO MMIO，LoongArch64 使用 VirtIO PCI。`make run-system arch=riscv64` 和 `make run-system arch=loongarch64` 分别启动两架构。`FS_IMG` 指向对应测试盘，`AUX_IMG` 指向可选第二块 VirtIO 盘。验证时使用原盘的临时写层或独立副本。
 
 原版 `pre-20250615` RV64 主盘是裸 EXT4。其 `basic-glibc/mount` 请求将 `/dev/vda2` 以 `vfat` 挂载。本机可以把原 EXT4 原样放入 MBR 第一分区，再添加一块真实 FAT16 第二分区。记录原 EXT4、复合盘和两分区哈希，在复合盘副本上运行。保留原镜像、测试程序及脚本字节。这份复合盘用于本机验收。
 
@@ -10,11 +10,11 @@
 
 [团队集成分支](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/tree/integration/team-20261130)保留早期集成发布记录。每次交付须用实际候选的完整源码 SHA、构建配置、内核和盘的 SHA-256 绑定串口及结果。LoongArch64 和线上正式评测各自登记构建或运行回执。
 
-### RV64 glibc 与 musl
+### glibc 与 musl 原盘目录
 
-默认构建执行原盘 `/glibc` 的 12 个组。设置 `ALVENX_TEST_ABI=musl` 构建另一个内核，从原盘 `/musl` 启动。两种构建各自保存内核和独立镜像副本。排查单组时可用 `ALVENX_TEST_SUITES=basic,ltp` 选择组，变更开关后重新构建并登记新内核散列。原盘 `/musl/basic` 的 ELF 自身使用 glibc 加载器，结果按盘上目录登记。
+正常构建依次访问原盘 `/glibc` 和 `/musl` 的 12 个套件入口。`ALVENX_TEST_ABI=glibc` 或 `musl` 只选择一个目录，`ALVENX_TEST_ABI=both` 明确选择两者。用 `ALVENX_TEST_SUITES=basic,ltp` 可以缩小验证范围。重建后登记实际内核散列，报告中的 glibc 和 musl 后缀以盘上目录为准。若需证明实际链接 ABI，另核对该 ELF 的 `PT_INTERP`。
 
-用清单工具只读扫描原盘。LTP 按盘上的实际名称和测试元数据生成已审普通用例清单。省略 `ALVENX_LTP_CASES` 时，运行器只试原盘的六个基础用例。其余 LTP 文件仍出现在清单和报告中。
+用清单工具只读扫描原盘，按程序名和测试元数据生成 LTP 用例清单。`ALVENX_LTP_CASES` 可指定实跑范围和来宾限时。未设置时，RV64 与 LoongArch64 各自使用源码中的默认选集。只按实际执行、退出状态、子断言和清场结果登记通过，库存中其余程序保留原有待测状态。
 
 ~~~sh
 libc=glibc
