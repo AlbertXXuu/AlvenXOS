@@ -312,6 +312,8 @@ pub fn trap_handler() -> ! {
         crate::task::exit_current_and_run_next(exit_code);
     }
 
+    crate::timer::poll_real_timers();
+
     // Check for fatal signals (default action = terminate, no handler)
     if let Some((signum, _exit_code)) = check_fatal_signals() {
         axlog::warn!("[kernel] Fatal signal {} for pid {}", signum, crate::task::current_pid());

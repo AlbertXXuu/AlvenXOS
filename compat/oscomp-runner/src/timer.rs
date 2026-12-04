@@ -12,7 +12,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use axstd::sync::Mutex;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
 use crate::process::{self, Pid, ProcessState, ThreadGroup};
@@ -50,6 +50,13 @@ struct RealTimer {
 
 static REAL_TIMERS: Mutex<BTreeMap<Pid, RealTimer>> = Mutex::new(BTreeMap::new());
 static REAL_TIMER_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+// The map owns the timers. This hint avoids locking or reading the clock
+// on user return when no real-time alarm is armed.
+static NEXT_REAL_EXPIRY: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn deadline_ns(time: Duration) -> u64 {
+    time.as_nanos().min(u64::MAX as u128) as u64
+}
 
 // Query or replace ITIMER_REAL. Report the previous value before changing it so
 // concurrent callers and failing user copy-outs cannot partially arm a timer.
@@ -77,14 +84,16 @@ pub(crate) fn update_real_timer<E>(
         timers.remove(&tgid);
         return Ok(());
     }
+    let expires = now.saturating_add(value);
     timers.insert(
         tgid,
         RealTimer {
             group: identity,
-            expires: now.saturating_add(value),
+            expires,
             interval,
         },
     );
+    NEXT_REAL_EXPIRY.fetch_min(deadline_ns(expires), Ordering::Release);
     drop(timers);
     if !REAL_TIMER_WORKER_STARTED.swap(true, Ordering::AcqRel) {
         axtask::spawn(real_timer_worker);
@@ -96,28 +105,44 @@ fn real_timer_worker() {
     let tick = Duration::from_nanos(TICK_INTERVAL_NANOS);
     loop {
         axtask::sleep(tick);
+        poll_real_timers();
+    }
+}
+
+// A running user process may repeatedly enter and leave the kernel while
+// the timer worker is runnable. Check the same deadlines before user return
+// so an expired signal is available there. The worker serves sleeping tasks.
+pub fn poll_real_timers() {
+    let deadline = NEXT_REAL_EXPIRY.load(Ordering::Acquire);
+    if deadline == u64::MAX || axhal::time::monotonic_time_nanos() < deadline {
+        return;
+    }
+    let mut expired = Vec::new();
+    {
+        let mut timers = REAL_TIMERS.lock();
         let now = axhal::time::monotonic_time();
-        let mut expired = Vec::new();
-        REAL_TIMERS.lock().retain(|_, timer| {
+        let mut next = u64::MAX;
+        timers.retain(|_, timer| {
             if timer.group.strong_count() == 0 {
                 return false;
             }
-            if timer.expires > now {
-                return true;
+            if timer.expires <= now {
+                expired.push(timer.group.clone());
+                if timer.interval.is_zero() {
+                    return false;
+                }
+                let elapsed = now - timer.expires;
+                let remainder = elapsed.as_micros() % timer.interval.as_micros();
+                timer.expires =
+                    now.saturating_add(timer.interval - Duration::from_micros(remainder as u64));
             }
-            expired.push(timer.group.clone());
-            if timer.interval.is_zero() {
-                return false;
-            }
-            let elapsed = now - timer.expires;
-            let remainder = elapsed.as_micros() % timer.interval.as_micros();
-            timer.expires =
-                now.saturating_add(timer.interval - Duration::from_micros(remainder as u64));
+            next = next.min(deadline_ns(timer.expires));
             true
         });
-        for group in expired.into_iter().filter_map(|group| group.upgrade()) {
-            signal_group_timer(&group, crate::task::SIGALRM);
-        }
+        NEXT_REAL_EXPIRY.store(next, Ordering::Release);
+    }
+    for group in expired.into_iter().filter_map(|group| group.upgrade()) {
+        signal_group_timer(&group, crate::task::SIGALRM);
     }
 }
 
