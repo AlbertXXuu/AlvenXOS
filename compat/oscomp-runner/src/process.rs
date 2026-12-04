@@ -2411,6 +2411,19 @@ fn reap_init_zombies(keep: Option<Pid>) -> usize {
     reaped
 }
 
+/// Linux clears a registered child-TID word only when another task still
+/// uses the address space. PID groups alone miss CLONE_VM without CLONE_THREAD.
+pub(crate) fn has_vm_peer(tid: Pid, aspace: &Arc<Mutex<AddrSpace>>) -> bool {
+    // The current PCB and its exit hook each hold a reference.
+    if Arc::strong_count(aspace) <= 2 { return false; }
+    let peers: Vec<_> = process_manager().lock().processes.iter()
+        .filter(|(id, _)| **id != tid).map(|(_, pcb)| pcb.clone()).collect();
+    peers.into_iter().any(|pcb| {
+        let guard = pcb.lock();
+        guard.state != ProcessState::Exited && Arc::ptr_eq(&guard.aspace, aspace)
+    })
+}
+
 /// Look up the PCBs of `pids`.
 ///
 /// The process-table lock is dropped when this function returns, so callers can

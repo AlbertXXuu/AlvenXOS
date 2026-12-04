@@ -247,6 +247,9 @@ pub const SYS_SOCKETPAIR:  usize = 199;
 
 // Other
 pub const SYS_GETTID:     usize = 178;
+const CLONE_PARENT_SETTID: usize = 0x0010_0000;
+const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 const CLONE_NEWIPC: usize = 0x0800_0000;
 const CLONE_NEWUTS: usize = 0x0400_0000;
 const SYS_SETHOSTNAME: usize = 161;
@@ -675,7 +678,7 @@ fn current_tgid() -> Pid {
 /// file descriptor table, and other resources.
 /// Returns 0 to the child, child's PID to the parent.
 fn sys_fork() -> AxResult<isize> {
-    sys_fork_with_stack(0, crate::task::SIGCHLD, 0, None)
+    sys_fork_with_stack(0, crate::task::SIGCHLD, 0, 0, 0, None)
 }
 
 fn copy_user_pages(
@@ -704,7 +707,7 @@ fn copy_user_pages(
 }
 
 fn sys_fork_with_stack(
-    stack: usize, parent_signal: usize, flags: usize, vfork: Option<Arc<process::VforkCompletion>>,
+    stack: usize, parent_signal: usize, flags: usize, ptid: usize, ctid: usize, vfork: Option<Arc<process::VforkCompletion>>,
 ) -> AxResult<isize> {
     // 阶段 5：孩子属于"进程"，所以子进程的 `ppid` 是父进程的 TGID（从 worker
     // 线程 fork 出来的孩子，父进程仍然是整个线程组）。资源仍然从调用者自己的
@@ -780,6 +783,15 @@ fn sys_fork_with_stack(
 
     let page_table_root = child_space.lock().page_table_root().as_usize() as u64;
 
+    // clone without CLONE_VM has two distinct destinations. NPTL uses the
+    // child's TLS word to record robust mutex ownership after fork.
+    if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
+        write_tid(&mut child_space.lock(), ctid, child_pid as u32)?;
+    }
+    if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
+        write_tid(&mut parent.aspace.lock(), ptid, child_pid as u32)?;
+    }
+
     // Fork the fd table
     let child_fd_table = parent.fd_table.lock().fork();
 
@@ -801,9 +813,7 @@ fn sys_fork_with_stack(
         heap_base: parent.heap_base,
         brk: parent.brk,
         mmap_top: parent.mmap_top,
-        // 阶段 6：a forked child starts with no tid word to clear (Linux resets
-        // `clear_child_tid` in `copy_process()` as well).
-        clear_child_tid: 0,
+        clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
         robust_list_head: 0,
         fd_table: Arc::new(axstd::sync::Mutex::new(child_fd_table)),
         fs_context: if share_fs { parent.fs_context.clone() } else { Arc::new(Mutex::new(parent.fs_context.lock().clone())) },
@@ -902,9 +912,6 @@ fn sys_clone(
     tls: usize,
     ctid: usize,
 ) -> AxResult<isize> {
-    const CLONE_PARENT_SETTID: usize = 0x0010_0000;
-    const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
-    const CLONE_CHILD_SETTID: usize = 0x0100_0000;
     const CLONE_SETTLS: usize = 0x0008_0000;
 
     // 维度三：`RLIMIT_NPROC` 真正生效 —— 没有它，`fork()` 可以无限灌满内存，
@@ -946,7 +953,7 @@ fn sys_clone(
     }
     let vfork = (flags & CLONE_VFORK as usize != 0).then(|| Arc::new(process::VforkCompletion::new()));
     if !is_thread && flags & CLONE_VM as usize == 0 {
-        return sys_fork_with_stack(stack, flags & 0xff, flags, vfork);
+        return sys_fork_with_stack(stack, flags & 0xff, flags, ptid, ctid, vfork);
     }
 
     // Thread-like clone: share the address space, fd table and cwd.
@@ -1016,12 +1023,12 @@ fn sys_clone(
         aspace.write(tc_addr, &ctx_bytes)?;
 
         if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
-            crate::uaccess::copy_to_user(&mut aspace, ptid, &(child_pid as u32).to_le_bytes())?;
+            write_tid(&mut aspace, ptid, child_pid as u32)?;
         }
         // A clear-only address may already hold a userspace synchronization word.
         // Linux writes it only when the child exits unless CHILD_SETTID is set.
         if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
-            crate::uaccess::copy_to_user(&mut aspace, ctid, &(child_pid as u32).to_le_bytes())?;
+            write_tid(&mut aspace, ctid, child_pid as u32)?;
         }
         Ok(())
     })();
@@ -6171,13 +6178,32 @@ fn sys_set_robust_list(head: usize, len: usize) -> AxResult<isize> {
     Ok(0)
 }
 
+pub(crate) fn write_tid(aspace: &mut AddrSpace, addr: usize, tid: u32) -> AxResult {
+    crate::uaccess::check_user_range(addr, 4)?;
+    let va = VirtAddr::from_usize(addr);
+    prepare_user_buffer(aspace, va, 4, MappingFlags::WRITE)?;
+    aspace.write(va, &tid.to_ne_bytes())?;
+    Ok(())
+}
+
 fn sys_get_robust_list(tid: i32, head_ptr: usize, len_ptr: usize) -> AxResult<isize> {
     let pcb = current_pcb();
+    let (self_tid, tgid, reader, own_head) = {
+        let guard = pcb.lock();
+        (guard.pid, guard.tgid, guard.model.cred.clone(), guard.robust_list_head)
+    };
+    let head = if tid == 0 || tid as usize == self_tid { own_head } else {
+        let target = process::process_manager().lock().get(tid as usize).ok_or(LinuxError::ESRCH)?;
+        let target = target.lock();
+        let owner = &target.model.cred;
+        if target.tgid != tgid && !reader.is_root() && !(target.model.dumpable.load(Ordering::Acquire)
+            && [owner.uid, owner.euid, owner.suid].iter().all(|id| *id == reader.uid)
+            && [owner.gid, owner.egid, owner.sgid].iter().all(|id| *id == reader.gid)) {
+            return Err(linux_err(LinuxError::EPERM));
+        }
+        target.robust_list_head
+    };
     let guard = pcb.lock();
-    // This ABI subset exposes the calling thread's registration only.
-    if tid != 0 && tid as usize != guard.pid {
-        return Err(linux_err(LinuxError::EPERM));
-    }
     // Linux publishes the size before the head, including for aliased outputs.
     write_user_bytes(
         &guard,
@@ -6188,7 +6214,7 @@ fn sys_get_robust_list(tid: i32, head_ptr: usize, len_ptr: usize) -> AxResult<is
     write_user_bytes(
         &guard,
         head_ptr,
-        &(guard.robust_list_head as u64).to_le_bytes(),
+        &(head as u64).to_le_bytes(),
     )
     .map_err(|_| AxError::BadAddress)?;
     Ok(0)

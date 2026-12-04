@@ -919,16 +919,13 @@ pub fn clear_child_tid(pcb: &Arc<axstd::sync::Mutex<ProcessControlBlock>>) {
         guard.clear_child_tid = 0;
         (guard.pid, addr, guard.aspace.clone())
     };
-    if addr == 0 {
+    if addr == 0 || !process::has_vm_peer(tid, &aspace) {
         return;
     }
 
     // The word lives in the (shared) address space: write it with the aspace
     // lock only, no PCB lock is held here.
-    let written = aspace
-        .lock()
-        .write(VirtAddr::from_usize(addr), &0u32.to_le_bytes())
-        .is_ok();
+    let written = crate::syscall::write_tid(&mut aspace.lock(), addr, 0).is_ok();
     if !written {
         axlog::warn!(
             "[kernel] tid{} exit: cannot clear child tid word at {:#x}",
