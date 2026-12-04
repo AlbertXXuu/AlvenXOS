@@ -221,6 +221,14 @@ pub fn current_trap_cx() -> &'static mut TrapContext {
     }
 }
 
+/// Borrow the saved register image without reloading it from the trampoline.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn cached_trap_cx_mut() -> &'static mut TrapContext {
+    let ext = current_task_ext_ptr();
+    // Only the running task accesses its own cache.
+    unsafe { &mut (*ext).trap_cx }
+}
+
 /// Return the trap context currently cached by the trap handler.
 ///
 /// Unlike `current_trap_cx()`, this does not re-read the stale user page, so
@@ -342,6 +350,23 @@ pub fn send_signal_to(pid: Pid, signum: usize) -> bool {
 
 pub fn pending_limit(pcb: &ProcessControlBlock) -> u64 {
     pcb.model.rlimits.lock().get(crate::cred::RLIMIT_SIGPENDING).unwrap().cur
+}
+
+/// The ordinary return path can skip signal disposition and job-control work
+/// if neither the task nor the group has an event to handle.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn user_return_work_pending() -> bool {
+    let pcb = current_pcb();
+    let task = pcb.lock();
+    if task.model.stop_signal != 0 || task.model.ptrace.tracer.is_some()
+        || task.model.ptrace.stop != crate::cred::TraceStop::None
+        || matches!(task.state, process::ProcessState::Stopped | process::ProcessState::Traced)
+        || task.pending_signals.lock().bits() != 0
+    {
+        return true;
+    }
+    let group = task.thread_group.lock();
+    group.exit_requested().is_some() || group.shared_pending.bits() != 0
 }
 
 pub fn pending_bits(pcb: &ProcessControlBlock) -> u64 {

@@ -205,13 +205,14 @@ pub fn trap_handler() -> ! {
         let mut writeback_needed = false;
         match code {
             EXC_USER_ECALL => {
-                let mut cx = current_trap_cx();
-                let syscall_pc = cx.sepc;
-                cx.sepc += 4;
+                let (syscall_pc, sys_num, args) = {
+                    let cx = current_trap_cx();
+                    let syscall_pc = cx.sepc;
+                    cx.sepc += 4;
+                    (syscall_pc, cx.x[17], [cx.x[10], cx.x[11], cx.x[12],
+                                            cx.x[13], cx.x[14], cx.x[15]])
+                };
                 enable_supervisor_interrupt();
-                let sys_num = cx.x[17];
-                let args = [cx.x[10], cx.x[11], cx.x[12],
-                            cx.x[13], cx.x[14], cx.x[15]];
 
                 // Check if this is sigreturn before dispatching
                 let is_sigreturn = sys_num == crate::syscall::SYS_SIGRETURN
@@ -226,15 +227,15 @@ pub fn trap_handler() -> ! {
                 }
 
                 if is_sigreturn {
-                    // For sigreturn, do_sigreturn_syscall() wrote the restored
-                    // trap context directly to the user page, so re-read it.
-                    cx = current_trap_cx();
+                    // The signal return syscall restored the trampoline frame.
+                    current_trap_cx();
                 } else {
-                    // Keep the existing cx (with sepc already += 4) and just
-                    // set the return value. Do NOT call current_trap_cx()
-                    // again, as that would re-read from user space and
-                    // overwrite the sepc += 4 we did above!
-                    cx.x[10] = result as usize;
+                    crate::task::cached_trap_cx_mut().x[10] = result as usize;
+                }
+                // CPU accounting may enqueue SIGPROF on this return.
+                crate::task::flush_kernel_ticks();
+                if !crate::task::user_return_work_pending() {
+                    return_with_cached_frame();
                 }
                 writeback_needed = true;
             }
@@ -349,6 +350,13 @@ pub fn trap_handler() -> ! {
 #[unsafe(no_mangle)]
 pub fn trap_return() -> ! {
     disable_supervisor_interrupt();
+    current_trap_cx();
+    return_with_cached_frame();
+}
+
+/// Publish the completed frame once, immediately before restoring userspace.
+fn return_with_cached_frame() -> ! {
+    disable_supervisor_interrupt();
 
     let stack_top = axtask::current()
         .kernel_stack_top()
@@ -360,7 +368,7 @@ pub fn trap_return() -> ! {
         asm!("mv {}, gp", out(reg) current_gp);
     }
     {
-        let cx = crate::task::current_trap_cx();
+        let cx = crate::task::cached_trap_cx_mut();
         // 诊断：sret 只会把 sstatus.SPIE 搬进 SIE，SPIE=0 意味着回到用户态后
         // 中断被永久关闭，系统会"静默卡住"（没有 tick、没有抢占）。
         if !cx.sstatus.spie() {
