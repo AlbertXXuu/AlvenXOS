@@ -18,6 +18,7 @@ build=$(mktemp -d "$work/musl-build.XXXXXX")
 trap 'rm -rf -- "$build"' EXIT
 tar -xzf "$vendor/musl-1.2.5.tar.gz" -C "$build"
 cd "$build/musl-1.2.5"
+GIT_CEILING_DIRECTORIES="$build" git apply "$vendor/scheduler-abi.patch"
 CC="${prefix}gcc" CROSS_COMPILE="$prefix" CFLAGS="-Os -march=rv64gc -mabi=lp64d" \
     ./configure --target=riscv64-linux-musl --disable-static --disable-wrapper
 make -j"${NUM_JOBS:-1}" lib/libc.so

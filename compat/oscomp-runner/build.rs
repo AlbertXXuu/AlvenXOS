@@ -54,6 +54,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=../vendor/musl/build-riscv64.sh");
     println!("cargo:rerun-if-changed=../vendor/musl/musl-1.2.5.tar.gz");
+    println!("cargo:rerun-if-changed=../vendor/musl/scheduler-abi.patch");
     println!("cargo:rerun-if-env-changed=RISCV64_CROSS_COMPILE");
     let status = std::process::Command::new("bash")
         .arg("../vendor/musl/build-riscv64.sh")
