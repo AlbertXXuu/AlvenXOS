@@ -115,6 +115,13 @@ const DEFAULT_LTP: &str = concat!(
     "semop03:90,semop04:90,semget05:90,msgget03:90,msync01:90,setpgid03:90,",
     // Robust ownership hand-off and private wait/wake through the original executables.
     "get_robust_list01:90,set_robust_list01:90,futex_wait01:90,futex_wake01:90,",
+    // Address-space lifecycle, page residency, and memory locking.
+    "brk01:90,brk02:90,mmap01:90,mmap02:90,mmap03:90,mmap04:90,",
+    "mmap05:90,mmap06:90,mmap08:90,mmap09:90,mmap10:90,mmap12:90,",
+    "mmap13:90,mmap17:90,mmap20:90,munmap01:90,munmap03:90,madvise01:90,",
+    "madvise02:90,madvise03:90,mincore02:90,mincore03:90,mincore04:90,mlock01:90,",
+    "mlock02:90,mlock05:90,mlock201:90,mlock202:90,mlock203:90,munlock01:90,",
+    "munlock02:90,",
     // Official System V IPC namespace invocations, with a stable label per argument set.
     "shmnstest_none=shmnstest -m none:60,shmnstest_clone=shmnstest -m clone:60,",
     "shmnstest_unshare=shmnstest -m unshare:60,shmem_2nstest_none=shmem_2nstest -m none:60,",

@@ -521,7 +521,7 @@ pub struct FdEntry {
     pub fat_file: Option<Arc<crate::vfat::FatFile>>,
     pub proc_ipc: Option<Arc<crate::ipc::Namespace>>,
     pub proc_snapshot: Option<Arc<Vec<u8>>>,
-    pub proc_pagemap: Option<Arc<Mutex<AddrSpace>>>,
+    pub proc_pagemap: Option<alloc::sync::Weak<Mutex<AddrSpace>>>,
     /// Immutable contents of a symlink opened with O_PATH | O_NOFOLLOW.
     pub link_target: Option<Arc<str>>,
     pub directory_flags: Option<Arc<Mutex<crate::memfs::DirectoryFlags>>>,
@@ -592,7 +592,8 @@ impl FdEntry {
 
     pub fn read_file_at(&self, offset: u64, count: usize) -> AxResult<Vec<u8>> {
         if let Some(file) = &self.fat_file { return file.read_at(offset,count); }
-        if let Some(aspace) = &self.proc_pagemap {
+        if let Some(mapping) = &self.proc_pagemap {
+            let Some(aspace) = mapping.upgrade() else { return Ok(Vec::new()); };
             return Ok(aspace.lock().read_pagemap(offset, count)?);
         }
         if let Some(snapshot) = &self.proc_snapshot {

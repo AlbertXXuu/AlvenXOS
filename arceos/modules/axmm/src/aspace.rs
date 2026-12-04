@@ -372,6 +372,7 @@ impl AddrSpace {
                 backing: LazyBacking::Anonymous, file: None, .. });
             let range = VirtAddrRange { start: area.start(), end: area.end() };
             let mut resident = 0;
+            let mut locked = 0;
             let mut private_dirty = 0;
             let mut shared_dirty = 0;
             if matches!(backend, Backend::Linear { .. }) {
@@ -381,6 +382,7 @@ impl AddrSpace {
                 let (frame, _, _) = self.pt.query(page).map_err(|_| AxError::BadState)?;
                 if frame != zero_frame() {
                     resident += 1;
+                    locked += usize::from(self.locked_pages.contains(&page));
                     // Private anonymous demand reads use the global zero
                     // frame. A real page is installed for a user or kernel
                     // write, including pages brought back from compression.
@@ -393,7 +395,7 @@ impl AddrSpace {
             })?;
             stats.push(MappingStats { start: range.start, end: range.end, flags: area.flags(),
                 shared: backend.is_shared(), file: backend.file().cloned(), resident,
-                locked: self.locked_pages.range(range.start..range.end).count(),
+                locked,
                 private_dirty: anonymous.then_some(private_dirty),
                 shared_dirty: anonymous.then_some(shared_dirty) });
         }
@@ -576,7 +578,7 @@ impl AddrSpace {
             if let Some(area) = self.areas.find(addr).filter(|area| area.flags().contains(MappingFlags::USER)) {
                 if self.pt.query(addr).is_ok() {
                     entry = PRESENT;
-                    if area.backend().is_shared() || area.backend().file().is_some() { entry |= FILE_OR_SHARED; }
+                    if area.backend().is_shared() { entry |= FILE_OR_SHARED; }
                 } else if self.compressed_pages.get(addr).is_some() { entry = COMPRESSED; }
             }
             bytes.extend_from_slice(&entry.to_ne_bytes());

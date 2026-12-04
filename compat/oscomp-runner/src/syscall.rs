@@ -3954,7 +3954,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
             if let Some(entry) = fd.and_then(|fd| fd_table.get_mut(fd)) {
                 if crate::procfs::belongs_to_ipc(&entry.path) { entry.proc_ipc=Some(pcb_guard.ipc.clone()); }
                 if crate::procfs::is_pagemap(&pcb_guard, &entry.path) {
-                    entry.proc_pagemap = Some(pcb_guard.aspace.clone());
+                    entry.proc_pagemap = Some(Arc::downgrade(&pcb_guard.aspace));
                 }
                 entry.proc_snapshot = snapshot;
             }
