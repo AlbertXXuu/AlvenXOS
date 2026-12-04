@@ -145,6 +145,36 @@ impl Write for Logger {
     }
 }
 
+/// Formatting a single record emits many small string fragments. Group
+/// them into bounded console transfers while preserving every byte.
+struct ConsoleRecord {
+    bytes: [u8; 256],
+    len: usize,
+}
+
+impl ConsoleRecord {
+    fn flush(&mut self) -> fmt::Result {
+        // Each fragment came from write_str and was appended whole.
+        let text = core::str::from_utf8(&self.bytes[..self.len]).map_err(|_| fmt::Error)?;
+        if !text.is_empty() { Logger.write_str(text)?; }
+        self.len = 0;
+        Ok(())
+    }
+}
+
+impl Write for ConsoleRecord {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if text.len() > self.bytes.len() - self.len {
+            self.flush()?;
+        }
+        if text.len() > self.bytes.len() { return Logger.write_str(text); }
+        let end = self.len + text.len();
+        self.bytes[self.len..end].copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
 impl Log for Logger {
     #[inline]
     fn enabled(&self, _metadata: &Metadata) -> bool {
@@ -235,7 +265,9 @@ pub fn print_fmt(args: fmt::Arguments) -> fmt::Result {
     static LOCK: SpinNoIrq<()> = SpinNoIrq::new(());
 
     let _guard = LOCK.lock();
-    Logger.write_fmt(args)
+    let mut output = ConsoleRecord { bytes: [0; 256], len: 0 };
+    output.write_fmt(args)?;
+    output.flush()
 }
 
 #[doc(hidden)]

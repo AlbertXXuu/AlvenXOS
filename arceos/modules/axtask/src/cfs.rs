@@ -360,19 +360,15 @@ impl<T> CFScheduler<T> {
         self.refresh(task.fair_branch.get());
     }
 
-    /// Bound a sleeper's virtual-time credit when it rejoins the ready queue.
-    /// Otherwise many tasks waking together can each replay the whole time
-    /// they slept before an already-runnable peer receives another slice.
+    /// A sleeping branch does not compete for CPU time. On reactivation,
+    /// let it run from the oldest runnable position at each level of the
+    /// hierarchy. Giving every sleeper a whole tick of earlier service
+    /// would let a simultaneous wakeup push an existing peer back by N ticks.
     pub(crate) fn place_waking_task(&self, task: &CFSTask<T>) {
-        let lag = axhal::time::NANOS_PER_SEC / axconfig::TICKS_PER_SEC as u64;
-        task.vruntime.fetch_max(
-            self.floor_of(task.fair_branch.get()).saturating_sub(lag),
-            Ordering::AcqRel,
-        );
+        task.vruntime.fetch_max(self.floor_of(task.fair_branch.get()), Ordering::AcqRel);
         let mut group = task.fair_branch.get();
         while let Some(node) = group {
-            let floor = self.floor_of(node.parent.as_ref()).saturating_sub(lag);
-            node.runtime.fetch_max(floor, Ordering::Relaxed);
+            node.runtime.fetch_max(self.floor_of(node.parent.as_ref()), Ordering::Relaxed);
             group = node.parent.as_ref();
         }
     }
