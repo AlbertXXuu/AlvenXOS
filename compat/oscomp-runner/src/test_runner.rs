@@ -68,6 +68,7 @@ const DEFAULT_LTP: &str = concat!(
     "execve01:60,",
     // Descriptor ranges, pipe data movement, and readiness.
     "close_range02:90,poll01:60,splice01:90,splice02:120,splice03:90,splice04:90,splice05:90,",
+    "tee01:90,tee02:90,memfd_create01:90,memfd_create02:90,",
     // Additional pathname, credential, signal, timer and descriptor regressions.
     "access02:60,access03:60,access04:60,chroot01:60,chroot02:60,chroot03:60,",
     "chroot04:60,creat01:60,creat03:60,creat04:60,creat05:60,creat06:60,",
