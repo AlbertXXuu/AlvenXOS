@@ -36,6 +36,10 @@ use crate::process::ProcessControlBlock;
 
 /// Take a coherent VMA snapshot for one open file description. Generating
 /// it on every short read would move line boundaries under the shared cursor.
+pub fn is_pagemap(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> bool {
+    matches!(split(guard, path), Some(("pagemap", _)))
+}
+
 pub fn mapping_snapshot(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str)
     -> axerrno::AxResult<Option<alloc::sync::Arc<Vec<u8>>>>
 {
@@ -253,7 +257,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         // 也是 0。这里返回 0 而不是真的去生成一份内容来数字节 —— 生成过程会
         // 去读 fd 表、信号掩码等（`FDSize`/`SigBlk`），在 `open` 的调用栈上
         // 持有 PCB 锁时调用很容易变成重入。真正的内容由 `read` 生成。
-        "cmdline" | "comm" | "mounts" | "maps" | "smaps" | "stat" | "status" => Some(ProcEntry {
+        "cmdline" | "comm" | "mounts" | "maps" | "pagemap" | "smaps" | "stat" | "status" => Some(ProcEntry {
             is_dir: false,
             size: 0,
         }),
@@ -417,6 +421,7 @@ pub fn entries(
         (String::from("stat"), false),
         (String::from("status"), false),
         (String::from("maps"), false),
+        (String::from("pagemap"), false),
         (String::from("smaps"), false),
     ])
 }
@@ -634,6 +639,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                  Sid:\t{sid}\n\
                  VmSize:\t{vsize_kb} kB\n\
                  VmRSS:\t{vsize_kb} kB\n\
+                 VmLck:\t{locked_kb} kB\n\
                  Threads:\t{threads}\n\
                  SigQ:\t{rt_len}/{rt_limit}\n\
                  SigPnd:\t{pending:016x}\n\
@@ -659,6 +665,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                 pgrp = pgrp,
                 sid = sid,
                 vsize_kb = vsize_kb,
+                locked_kb = guard.aspace.lock().locked_pages() * 4,
                 threads = threads,
                 rt_len = rt_len,
                 rt_limit = rt_limit,

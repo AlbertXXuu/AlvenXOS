@@ -44,12 +44,20 @@ pub enum LazyBacking {
     Image(Arc<dyn PageSource>),
 }
 
+/// RISC-V requires R on a writable PTE, independent of the requested VMA flags.
+pub(crate) fn arch_access_flags(mut flags: MappingFlags) -> MappingFlags {
+    if cfg!(target_arch = "riscv64") && flags.contains(MappingFlags::WRITE) {
+        flags |= MappingFlags::READ;
+    }
+    flags
+}
+
 /// Keep a PROT_NONE frame mapped for the kernel while denying user access.
 pub(crate) fn pte_flags(flags: MappingFlags) -> MappingFlags {
     if flags == MappingFlags::USER {
         MappingFlags::READ
     } else {
-        flags
+        arch_access_flags(flags)
     }
 }
 
@@ -289,7 +297,7 @@ impl Backend {
                     page,
                     zero_frame(),
                     PageSize::Size4K,
-                    pte_flags(orig_flags - MappingFlags::WRITE),
+                    pte_flags(arch_access_flags(orig_flags) - MappingFlags::WRITE),
                 ).is_ok()
             }
             LazyBacking::Anonymous => alloc::map_zeroed_page(page, flags, page_table).is_some(),

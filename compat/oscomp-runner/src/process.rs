@@ -521,6 +521,7 @@ pub struct FdEntry {
     pub fat_file: Option<Arc<crate::vfat::FatFile>>,
     pub proc_ipc: Option<Arc<crate::ipc::Namespace>>,
     pub proc_snapshot: Option<Arc<Vec<u8>>>,
+    pub proc_pagemap: Option<Arc<Mutex<AddrSpace>>>,
     /// Immutable contents of a symlink opened with O_PATH | O_NOFOLLOW.
     pub link_target: Option<Arc<str>>,
     pub directory_flags: Option<Arc<Mutex<crate::memfs::DirectoryFlags>>>,
@@ -542,6 +543,7 @@ impl FdEntry {
             fat_file: None,
             proc_ipc: None,
             proc_snapshot: None,
+            proc_pagemap: None,
             link_target: None,
             directory_flags: None,
             special: None,
@@ -590,6 +592,9 @@ impl FdEntry {
 
     pub fn read_file_at(&self, offset: u64, count: usize) -> AxResult<Vec<u8>> {
         if let Some(file) = &self.fat_file { return file.read_at(offset,count); }
+        if let Some(aspace) = &self.proc_pagemap {
+            return Ok(aspace.lock().read_pagemap(offset, count)?);
+        }
         if let Some(snapshot) = &self.proc_snapshot {
             return Ok(crate::memfs::read_range(snapshot, offset, count).to_vec());
         }
@@ -648,6 +653,7 @@ impl FdEntry {
             fat_file: self.fat_file.clone(),
             proc_ipc:self.proc_ipc.clone(),
             proc_snapshot: self.proc_snapshot.clone(),
+            proc_pagemap: self.proc_pagemap.clone(),
             link_target: self.link_target.clone(),
             directory_flags: self.directory_flags.clone(),
         }

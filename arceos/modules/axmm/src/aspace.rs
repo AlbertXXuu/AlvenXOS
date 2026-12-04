@@ -15,7 +15,7 @@ use memory_set::{MappingBackend, MemoryArea, MemorySet};
 
 use crate::backend::compressed::{self, CompressedPages};
 use crate::backend::{
-    Backend, LazyBacking, PageSource, SharedPages, alloc_frame, dealloc_frame,
+    Backend, LazyBacking, PageSource, SharedPages, alloc_frame, arch_access_flags, dealloc_frame,
     materialize_zero_page, pte_flags, zero_frame,
 };
 use crate::cow;
@@ -479,7 +479,7 @@ impl AddrSpace {
                 let child_flags = pte_flags(if shared {
                     logical
                 } else {
-                    logical - MappingFlags::WRITE
+                    arch_access_flags(logical) - MappingFlags::WRITE
                 });
                 self.areas
                     .map(
@@ -549,6 +549,39 @@ impl AddrSpace {
             resident.push(u8::from(self.pt.query(page).is_ok() || shared_resident()));
         }
         Ok(resident)
+    }
+
+    /// Counts pages covered by mlock or mlock2 in this address space.
+    pub fn locked_pages(&self) -> usize {
+        self.locked_pages.len()
+    }
+
+    /// Returns pagemap status bits without revealing physical frame numbers.
+    pub fn read_pagemap(&self, offset: u64, count: usize) -> AxResult<Vec<u8>> {
+        const ENTRY_SIZE: usize = 8;
+        const PRESENT: u64 = 1 << 63;
+        const COMPRESSED: u64 = 1 << 62;
+        const FILE_OR_SHARED: u64 = 1 << 61;
+        if offset % ENTRY_SIZE as u64 != 0 || count % ENTRY_SIZE != 0 {
+            return Err(AxError::InvalidInput);
+        }
+        let start = offset / ENTRY_SIZE as u64;
+        let limit = (self.end().as_usize() / PAGE_SIZE_4K) as u64;
+        let entries = limit.saturating_sub(start).min((count / ENTRY_SIZE) as u64) as usize;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(entries * ENTRY_SIZE).map_err(|_| AxError::NoMemory)?;
+        for index in start..start + entries as u64 {
+            let addr = VirtAddr::from_usize(index as usize * PAGE_SIZE_4K);
+            let mut entry = 0u64;
+            if let Some(area) = self.areas.find(addr).filter(|area| area.flags().contains(MappingFlags::USER)) {
+                if self.pt.query(addr).is_ok() {
+                    entry = PRESENT;
+                    if area.backend().is_shared() || area.backend().file().is_some() { entry |= FILE_OR_SHARED; }
+                } else if self.compressed_pages.get(addr).is_some() { entry = COMPRESSED; }
+            }
+            bytes.extend_from_slice(&entry.to_ne_bytes());
+        }
+        Ok(bytes)
     }
 
     /// Locks pages in this address space. A fork's new address space starts
@@ -1093,7 +1126,7 @@ impl AddrSpace {
             }
 
             // This area overlaps with the memory region
-            if !area.flags().contains(access_flags) {
+            if !arch_access_flags(area.flags()).contains(access_flags) {
                 return false;
             }
 
@@ -1161,7 +1194,7 @@ impl AddrSpace {
         if let Some(area) = self.areas.find(vaddr) {
             let orig_flags = area.flags();
             let access_flags = MappingFlags::from_bits_truncate(access_flags.bits());
-            if orig_flags.contains(access_flags) {
+            if arch_access_flags(orig_flags).contains(access_flags) {
                 let page = vaddr.align_down_4k();
                 if self.compressed_pages.get(page).is_some() {
                     return Ok(self.restore_compressed_fault(page, access_flags));

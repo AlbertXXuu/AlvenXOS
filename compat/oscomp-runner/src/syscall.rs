@@ -1935,8 +1935,11 @@ fn user_mapping_flags(prot: usize) -> AxResult<MappingFlags> {
         flags |= MappingFlags::READ;
     }
     if prot & PROT_WRITE != 0 {
-        // RISC-V requires R on a writable PTE.
-        flags |= MappingFlags::READ | MappingFlags::WRITE;
+        flags |= if cfg!(target_arch = "riscv64") {
+            MappingFlags::WRITE
+        } else {
+            MappingFlags::READ | MappingFlags::WRITE
+        };
     }
     if prot & PROT_EXEC != 0 {
         flags |= MappingFlags::EXECUTE;
@@ -3950,6 +3953,9 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
             let fd = fd_table.alloc_entry(flags, path, FdKind::File);
             if let Some(entry) = fd.and_then(|fd| fd_table.get_mut(fd)) {
                 if crate::procfs::belongs_to_ipc(&entry.path) { entry.proc_ipc=Some(pcb_guard.ipc.clone()); }
+                if crate::procfs::is_pagemap(&pcb_guard, &entry.path) {
+                    entry.proc_pagemap = Some(pcb_guard.aspace.clone());
+                }
                 entry.proc_snapshot = snapshot;
             }
             fd
