@@ -3738,13 +3738,31 @@ fn write_regular(entry: &process::FdEntry, iovecs: &[(usize, usize)], count: usi
             limit.allowed(start, count)?
         };
         if count == 0 { return Ok(0); }
-        let data = gather_vector_data(iovecs, count)?;
+        // Small regular writes can gather into a task-local buffer. Keep the
+        // copy ahead of the offset lock, just like the allocating path.
+        #[cfg(target_arch = "riscv64")]
+        let mut inline;
+        #[cfg(target_arch = "riscv64")]
+        let allocated;
+        #[cfg(target_arch = "riscv64")]
+        let data = if count <= PAGE_SIZE_4K {
+            inline = [0u8; PAGE_SIZE_4K];
+            let copied = gather_vector_into(iovecs, &mut inline[..count])?;
+            &inline[..copied]
+        } else {
+            allocated = gather_vector_data(iovecs, count)?;
+            allocated.as_slice()
+        };
+        #[cfg(not(target_arch = "riscv64"))]
+        let allocated = gather_vector_data(iovecs, count)?;
+        #[cfg(not(target_arch = "riscv64"))]
+        let data = allocated.as_slice();
         let mut cursor = explicit.is_none().then(|| entry.offset.lock());
         let position = if append { None } else { explicit.or_else(|| cursor.as_deref().copied()) };
         if position.is_some_and(|start| start > (i64::MAX as u64).saturating_sub(data.len() as u64)) {
             return Err(AxError::InvalidInput);
         }
-        let (n, end) = entry.write_file_limited(position, &data, limit)?;
+        let (n, end) = entry.write_file_limited(position, data, limit)?;
         if let Some(cursor) = &mut cursor { **cursor = end; }
         Ok(n as isize)
     })
@@ -3755,21 +3773,23 @@ fn gather_vector_data(iovecs: &[(usize, usize)], count: usize) -> AxResult<Vec<u
     data.try_reserve_exact(count)
         .map_err(|_| AxError::NoMemory)?;
     data.resize(count, 0);
-    let copied = {
-        let pcb = current_pcb();
-        let guard = pcb.lock();
-        let mut aspace = guard.aspace.lock();
-        copy_positioned_iovecs(iovecs, count, |address, bytes| {
-            crate::uaccess::check_user_range(address, bytes.len())?;
-            let start = VirtAddr::from_usize(address);
-            prepare_user_buffer(&mut aspace, start, bytes.len(), MappingFlags::READ)?;
-            aspace
-                .read(start, &mut data[bytes])
-                .map_err(|_| AxError::BadAddress)
-        })?
-    };
+    let copied = gather_vector_into(iovecs, &mut data)?;
     data.truncate(copied);
     Ok(data)
+}
+
+fn gather_vector_into(iovecs: &[(usize, usize)], data: &mut [u8]) -> AxResult<usize> {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let mut aspace = guard.aspace.lock();
+    copy_positioned_iovecs(iovecs, data.len(), |address, bytes| {
+        crate::uaccess::check_user_range(address, bytes.len())?;
+        let start = VirtAddr::from_usize(address);
+        prepare_user_buffer(&mut aspace, start, bytes.len(), MappingFlags::READ)?;
+        aspace
+            .read(start, &mut data[bytes])
+            .map_err(|_| AxError::BadAddress)
+    })
 }
 
 fn scatter_iovecs(iovecs: &[(usize, usize)], data: &[u8]) -> AxResult<usize> {
