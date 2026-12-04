@@ -568,6 +568,23 @@ impl FileHandle {
         }
     }
 
+    #[cfg(target_arch = "riscv64")]
+    pub fn read_memory_at(&self, offset: u64, output: &mut [u8]) -> Option<usize> {
+        let file = self.0.lock();
+        match &file.data {
+            FileData::Mapped(pages) => {
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                Some(pages.read_file_into(start, output))
+            }
+            FileData::Ram(data) => {
+                let bytes = read_range(data, offset, output.len());
+                output[..bytes.len()].copy_from_slice(bytes);
+                Some(bytes.len())
+            }
+            FileData::Ext2(_) | FileData::Ext4(_, _) => None,
+        }
+    }
+
     pub fn write_at(&self, offset: Option<u64>, bytes: &[u8], limit: &FileSizeLimit) -> AxResult<(usize, u64)> {
         let mut file = self.0.lock();
         if file.executors != 0 { return Err(LinuxError::ETXTBSY.into()); }

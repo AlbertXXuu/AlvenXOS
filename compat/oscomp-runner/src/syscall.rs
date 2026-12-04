@@ -3459,6 +3459,12 @@ fn read_file_into_user(
     if entry.flags & O_WRONLY != 0 {
         return Err(AxError::BadFileDescriptor);
     }
+    #[cfg(target_arch = "riscv64")]
+    if content.is_none() && count <= PAGE_SIZE_4K {
+        if let Some(n) = read_small_memory_file_into_user(entry, pcb, buf_ptr, count, offset)? {
+            return Ok(n);
+        }
+    }
     let generated;
     let stored;
     let data = if let Some(content) = content {
@@ -3472,6 +3478,25 @@ fn read_file_into_user(
         write_user_bytes(pcb, buf_ptr, data)?;
     }
     Ok(data.len())
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(never)]
+fn read_small_memory_file_into_user(
+    entry: &process::FdEntry,
+    pcb: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
+    buf_ptr: usize,
+    count: usize,
+    offset: u64,
+) -> AxResult<Option<usize>> {
+    let mut buffer = [0u8; PAGE_SIZE_4K];
+    let Some(n) = entry.read_memory_file_at(offset, &mut buffer[..count]) else {
+        return Ok(None);
+    };
+    if n != 0 {
+        write_user_bytes(pcb, buf_ptr, &buffer[..n])?;
+    }
+    Ok(Some(n))
 }
 
 /// sys_pread64: Read without changing the file offset.

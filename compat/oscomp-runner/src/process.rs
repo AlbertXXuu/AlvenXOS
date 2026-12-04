@@ -763,6 +763,14 @@ impl FdEntry {
         }
     }
 
+    #[cfg(target_arch = "riscv64")]
+    pub fn read_memory_file_at(&self, offset: u64, output: &mut [u8]) -> Option<usize> {
+        if self.fat_file.is_some() || self.proc_pagemap.is_some() || self.proc_snapshot.is_some() {
+            return None;
+        }
+        self.file.as_ref()?.read_memory_at(offset, output)
+    }
+
     pub fn write_file_at(&self, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
         // Block-device backing writes run on behalf of the filesystem.
         self.write_file_limited(offset, data, &crate::memfs::FileSizeLimit::new(u64::MAX))

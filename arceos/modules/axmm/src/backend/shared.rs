@@ -104,6 +104,24 @@ impl PageData {
         }
     }
 
+    fn file_read_len(&self, start: usize, count: usize) -> usize {
+        count.min(
+            self.file_size
+                .expect("regular file backing")
+                .saturating_sub(start),
+        )
+    }
+
+    fn copy_resident_file_bytes(&self, start: usize, output: &mut [u8]) {
+        self.resident(start, start + output.len(), |from, frame, n| unsafe {
+            core::ptr::copy_nonoverlapping(
+                phys_to_virt(frame).as_ptr(),
+                output.as_mut_ptr().add(from - start),
+                n,
+            );
+        });
+    }
+
     fn resize(&mut self, size: usize) {
         let old = self.file_size.expect("regular file backing");
         if size < old {
@@ -223,11 +241,7 @@ impl SharedPages {
     /// Reads the current file contents, including bytes dirtied through any mapping.
     pub fn file_bytes(&self, start: usize, count: usize) -> AxResult<Vec<u8>> {
         let data = self.data.lock();
-        let len = count.min(
-            data.file_size
-                .expect("regular file backing")
-                .saturating_sub(start),
-        );
+        let len = data.file_read_len(start, count);
         let mut output = Vec::new();
         output
             .try_reserve_exact(len)
@@ -235,14 +249,19 @@ impl SharedPages {
         let original = data.initial.get(start..).unwrap_or_default();
         output.extend_from_slice(&original[..len.min(original.len())]);
         output.resize(len, 0);
-        data.resident(start, start + len, |from, frame, n| unsafe {
-            core::ptr::copy_nonoverlapping(
-                phys_to_virt(frame).as_ptr(),
-                output.as_mut_ptr().add(from - start),
-                n,
-            );
-        });
+        data.copy_resident_file_bytes(start, &mut output);
         Ok(output)
+    }
+
+    /// Reads into a kernel buffer without allocating. The page lock is released
+    /// before the caller can fault on a user mapping of the same file.
+    pub fn read_file_into(&self, start: usize, output: &mut [u8]) -> usize {
+        let data = self.data.lock();
+        let len = data.file_read_len(start, output.len());
+        let output = &mut output[..len];
+        data.copy_initial(start, output);
+        data.copy_resident_file_bytes(start, output);
+        len
     }
 
     /// Reserves real page backing atomically. An error drops the uncommitted
