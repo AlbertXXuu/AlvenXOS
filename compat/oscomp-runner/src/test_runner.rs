@@ -113,6 +113,8 @@ const DEFAULT_LTP: &str = concat!(
     "semget01:90,semget02:90,semctl01:90,semctl02:90,semctl03:90,semctl04:90,",
     "semctl05:90,semctl07:90,semctl08:90,semctl09:90,semop01:90,semop02:90,",
     "semop03:90,semop04:90,semget05:90,msgget03:90,msync01:90,setpgid03:90,",
+    // Robust ownership hand-off and private wait/wake through the original executables.
+    "get_robust_list01:90,set_robust_list01:90,futex_wait01:90,futex_wake01:90,",
     // Official System V IPC namespace invocations, with a stable label per argument set.
     "shmnstest_none=shmnstest -m none:60,shmnstest_clone=shmnstest -m clone:60,",
     "shmnstest_unshare=shmnstest -m unshare:60,shmem_2nstest_none=shmem_2nstest -m none:60,",
