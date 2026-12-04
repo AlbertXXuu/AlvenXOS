@@ -232,8 +232,9 @@ pub fn trap_handler() -> ! {
                 } else {
                     crate::task::cached_trap_cx_mut().x[10] = result as usize;
                 }
-                // CPU accounting may enqueue SIGPROF on this return.
+                // CPU accounting and expired alarms can enqueue signals now.
                 crate::task::flush_kernel_ticks();
+                crate::timer::poll_real_timers();
                 if !crate::task::user_return_work_pending() {
                     return_with_cached_frame();
                 }
