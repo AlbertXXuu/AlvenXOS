@@ -484,12 +484,6 @@ pub struct FdTable {
     /// on purpose: a separate `fd -> flags` map could be left behind when the
     /// descriptor is closed or reused.
     sockets: BTreeMap<usize, SocketFd>,
-    /// 维度三：`RLIMIT_NOFILE` 的软限制。
-    ///
-    /// 放在 fd 表里而不是每次去翻 PCB，是因为 `alloc_entry` 是唯一的分配
-    /// 入口，检查放这里才不会有"漏网的分配路径"。`prlimit64` 改限制时同步
-    /// 写回这里，于是 `RLIMIT_NOFILE=4` 之后第 5 次 `open` 真的返回 `EMFILE`。
-    pub limit: usize,
 }
 
 /// An FD keeps its own close-on-exec bit. Duplicates and inherited FDs share
@@ -1096,12 +1090,12 @@ impl FdTable {
         table[2] = Some(FdEntry::new(
             2, O_WRONLY, String::from("/dev/stderr"), FdKind::StdErr,
         ));
-        Self { table, sockets: BTreeMap::new(), limit: MAX_FD, lock_owner: None }
+        Self { table, sockets: BTreeMap::new(), lock_owner: None }
     }
 
-    /// Keeps the zombie's recorded limit without retaining any open descriptors.
-    fn detached(limit: usize) -> Self {
-        Self { table: Vec::new(), sockets: BTreeMap::new(), limit, lock_owner: None }
+    /// Empty table for an exited task.
+    fn detached() -> Self {
+        Self { table: Vec::new(), sockets: BTreeMap::new(), lock_owner: None }
     }
 
     /// The lowest free descriptor number, at or above `min_fd`.
@@ -1109,9 +1103,11 @@ impl FdTable {
     /// `dup()` and `fcntl(F_DUPFD)` need to know the target number *before*
     /// duplicating: if the caller allocated a placeholder first, a failed
     /// duplication would leave that placeholder behind as a bogus descriptor.
-    pub fn free_fd_at_least(&self, min_fd: usize) -> Option<usize> {
-        (min_fd..self.limit.min(self.table.len())).find(|&i| self.table[i].is_none() && !self.sockets.contains_key(&i))
+    pub fn free_fd_at_least(&self, min_fd: usize, limit: usize) -> Option<usize> {
+        (min_fd..limit.min(self.table.len())).find(|&i| self.table[i].is_none() && !self.sockets.contains_key(&i))
     }
+
+    pub fn capacity(&self) -> usize { self.table.len() }
 
     /// Include descriptors above a subsequently lowered RLIMIT_NOFILE.
     pub fn open_fds(&self) -> impl Iterator<Item = usize> + '_ {
@@ -1139,8 +1135,8 @@ impl FdTable {
     }
 
     /// Allocate a file descriptor for a network socket.
-    pub fn alloc_net_fd(&mut self) -> Option<usize> {
-        self.free_fd_at_least(0)
+    pub fn alloc_net_fd(&mut self, limit: usize) -> Option<usize> {
+        self.free_fd_at_least(0, limit)
     }
 
     /// Install the shared socket and retain the descriptor's own flags.
@@ -1159,10 +1155,10 @@ impl FdTable {
         self.sockets.get(&fd).map(|entry| &entry.socket)
     }
 
-    pub fn alloc_entry(&mut self, flags: u32, path: String, kind: FdKind) -> Option<usize> {
+    pub fn alloc_entry(&mut self, limit: usize, flags: u32, path: String, kind: FdKind) -> Option<usize> {
         // Same "lowest free number" rule as `dup()`, and the same guarantee that
         // a socket fd is never handed out twice.
-        let fd = self.free_fd_at_least(0)?;
+        let fd = self.free_fd_at_least(0, limit)?;
         self.table[fd] = Some(FdEntry::new(fd, flags, path, kind));
         Some(fd)
     }
@@ -1170,12 +1166,13 @@ impl FdTable {
     /// Allocate a descriptor pinned to the filesystem selected by path resolution.
     pub fn alloc_fs_entry(
         &mut self,
+        limit: usize,
         flags: u32,
         path: String,
         kind: FdKind,
         file_system: crate::memfs::FileSystem,
     ) -> Option<usize> {
-        let fd = self.alloc_entry(flags, path, kind)?;
+        let fd = self.alloc_entry(limit, flags, path, kind)?;
         let entry = self.get_mut(fd)?;
         if matches!(entry.kind, FdKind::File) && file_system.read_link(&entry.path).is_none() {
             entry.file = file_system.open_file(&entry.path);
@@ -1187,12 +1184,14 @@ impl FdTable {
     }
 
     /// Create a pipe and return `(read_fd, write_fd)`.
-    pub fn create_pipe(&mut self, uid: u32, privileged: bool, flags: u32) -> Option<(usize, usize)> {
+    pub fn create_pipe(&mut self, limit: usize, uid: u32, privileged: bool, flags: u32) -> Option<(usize, usize)> {
         let pipe = Arc::new(MemPipe::new_pipe(uid, privileged));
         let r = self.alloc_entry(
+            limit,
             O_RDONLY | (flags & !O_DIRECT), String::from("pipe:[read]"), FdKind::PipeRead(pipe.clone()),
         )?;
         let Some(w) = self.alloc_entry(
+            limit,
             O_WRONLY | flags, String::from("pipe:[write]"), FdKind::PipeWrite(pipe),
         ) else {
             let _ = self.close(r);
@@ -1244,8 +1243,8 @@ impl FdTable {
     ///   overwrite (the descriptor would then be both a file and a socket);
     /// * sockets can be duplicated like files: both descriptors share one
     ///   `Arc<Socket>`, so they read and write the same connection.
-    pub fn dup2(&mut self, old_fd: usize, new_fd: usize, cloexec: bool) -> AxResult<usize> {
-        if old_fd >= self.table.len() || new_fd >= self.limit.min(self.table.len()) {
+    pub fn dup2(&mut self, limit: usize, old_fd: usize, new_fd: usize, cloexec: bool) -> AxResult<usize> {
+        if old_fd >= self.table.len() || new_fd >= limit.min(self.table.len()) {
             return Err(AxError::BadFileDescriptor);
         }
         // Refuse a bogus source before anything at `new_fd` is touched.
@@ -1420,7 +1419,6 @@ impl FdTable {
             lock_owner: None,
             table: new_table,
             sockets: new_sockets,
-            limit: self.limit,
         }
     }
 }
@@ -1454,6 +1452,13 @@ pub fn spawn_user_task(mut task: axtask::TaskInner, pcb: &Arc<Mutex<ProcessContr
 }
 
 impl ProcessControlBlock {
+    /// RLIMIT_NOFILE belongs to the calling thread group, independently of
+    /// which tasks share its file table.
+    pub fn nofile_limit(&self) -> usize {
+        self.model.rlimits.lock().get(crate::cred::RLIMIT_NOFILE)
+            .map_or(MAX_FD, |limit| usize::try_from(limit.cur).unwrap_or(usize::MAX))
+    }
+
     pub fn clone_files(&self, share: bool) -> Arc<Mutex<FdTable>> {
         if share {
             Arc::clone(&self.fd_table)
@@ -2321,10 +2326,9 @@ pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exi
     let (pid, tgid, group, fd_table, attachments, aspace, undo) = {
         let mut guard = pcb.lock();
         crate::task::release_current_thread_trap_page(&guard);
-        let limit = guard.fd_table.lock().limit;
         let fd_table = core::mem::replace(
             &mut guard.fd_table,
-            Arc::new(Mutex::new(FdTable::detached(limit))),
+            Arc::new(Mutex::new(FdTable::detached())),
         );
         let attachments = core::mem::take(&mut guard.shm_attachments);
         guard.ipc = crate::ipc::initial();

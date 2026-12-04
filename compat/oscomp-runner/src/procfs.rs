@@ -606,7 +606,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
             let rt_len = crate::cred::pending_for_uid(c.uid);
             let rt_limit = crate::task::pending_limit(&guard);
             let shared = guard.thread_group.lock().shared_pending.bits();
-            let fd_limit = guard.fd_table.lock().limit;
+            let fd_capacity = guard.fd_table.lock().capacity();
             let (sig_ign, sig_cgt) = {
                 let actions = guard.signal_actions.lock();
                 let mut ig = 0u64;
@@ -634,7 +634,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                  TracerPid:\t{tracer}\n\
                  Uid:\t{uid}\t{euid}\t{suid}\t{fsuid}\n\
                  Gid:\t{gid}\t{egid}\t{sgid}\t{fsgid}\n\
-                 FDSize:\t{fd_limit}\n\
+                 FDSize:\t{fd_capacity}\n\
                  Pgid:\t{pgrp}\n\
                  Sid:\t{sid}\n\
                  VmSize:\t{vsize_kb} kB\n\
@@ -661,7 +661,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                 egid = c.egid,
                 sgid = c.sgid,
                 fsgid = c.fsgid,
-                fd_limit = fd_limit,
+                fd_capacity = fd_capacity,
                 pgrp = pgrp,
                 sid = sid,
                 vsize_kb = vsize_kb,

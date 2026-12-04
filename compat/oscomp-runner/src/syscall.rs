@@ -2605,7 +2605,7 @@ fn sys_epoll_create1(flags: u32) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
     let fd = guard.fd_table.lock().alloc_entry(
-        O_RDWR | flags,
+        guard.nofile_limit(), O_RDWR | flags,
         String::from("anon_inode:[eventpoll]"),
         FdKind::Epoll(Arc::new(Epoll::new())),
     ).ok_or_else(|| linux_err(LinuxError::EMFILE))?;
@@ -3870,7 +3870,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         if flags & O_DIRECTORY != 0 { return Err(AxError::NotADirectory); }
         let guard = pcb.lock();
         let mut table = guard.fd_table.lock();
-        let fd = table.alloc_fs_entry(flags, path, FdKind::File, file_system).ok_or(AxError::TooManyOpenFiles)?;
+        let fd = table.alloc_fs_entry(guard.nofile_limit(), flags, path, FdKind::File, file_system).ok_or(AxError::TooManyOpenFiles)?;
         table.get_mut(fd).unwrap().link_target = Some(Arc::from(target.as_str()));
         return Ok(fd as isize);
     }
@@ -3885,6 +3885,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     };
 
     let pcb_guard = pcb.lock();
+    let limit = pcb_guard.nofile_limit();
 
     // 阶段 8：`/dev/*` 特殊文件。字符设备与块设备都走各自的驱动框架，
     // 路径 → 节点的查找在 `drivers::chardev` / `drivers::blockdev` 里，
@@ -3893,7 +3894,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         if let Some(node) = crate::drivers::chardev::lookup(&path) {
             let fd = {
                 let mut fd_table = pcb_guard.fd_table.lock();
-                fd_table.alloc_entry(flags, path, FdKind::Char(node))
+                fd_table.alloc_entry(limit, flags, path, FdKind::Char(node))
             };
             return fd.map(|f| f as isize).ok_or(AxError::TooManyOpenFiles);
         }
@@ -3904,7 +3905,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
             }
             let fd = {
                 let mut fd_table = pcb_guard.fd_table.lock();
-                fd_table.alloc_entry(flags, path, FdKind::Block(node))
+                fd_table.alloc_entry(limit, flags, path, FdKind::Block(node))
             };
             return fd.map(|f| f as isize).ok_or(AxError::TooManyOpenFiles);
         }
@@ -3914,7 +3915,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     if let Some(kind) = kind {
         let fd = {
             let mut fd_table = pcb_guard.fd_table.lock();
-            fd_table.alloc_entry(flags, path, kind)
+            fd_table.alloc_entry(limit, flags, path, kind)
         };
         return fd.map(|f| f as isize).ok_or(AxError::TooManyOpenFiles);
     }
@@ -3935,7 +3936,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         if proc_entry.is_dir {
             let fd = {
                 let mut fd_table = pcb_guard.fd_table.lock();
-                fd_table.alloc_entry(flags, path, FdKind::Dir)
+                fd_table.alloc_entry(limit, flags, path, FdKind::Dir)
             };
             return fd.map(|f| f as isize).ok_or(AxError::TooManyOpenFiles);
         }
@@ -3945,7 +3946,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         let snapshot = crate::procfs::mapping_snapshot(&pcb_guard, &path)?;
         let fd = {
             let mut fd_table = pcb_guard.fd_table.lock();
-            let fd = fd_table.alloc_entry(flags, path, FdKind::File);
+            let fd = fd_table.alloc_entry(limit, flags, path, FdKind::File);
             if let Some(entry) = fd.and_then(|fd| fd_table.get_mut(fd)) {
                 if crate::procfs::belongs_to_ipc(&entry.path) { entry.proc_ipc=Some(pcb_guard.ipc.clone()); }
                 if crate::procfs::is_pagemap(&pcb_guard, &entry.path) {
@@ -3960,7 +3961,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
 
     // Keep the slot available until install so EMFILE cannot create or truncate a file.
     let mut fd_table = pcb_guard.fd_table.lock();
-    fd_table.free_fd_at_least(0).ok_or(AxError::TooManyOpenFiles)?;
+    fd_table.free_fd_at_least(0, limit).ok_or(AxError::TooManyOpenFiles)?;
     let existed = file_system.exists(&path);
     if existed && flags & process::O_PATH == 0 && flags & (O_WRONLY | O_RDWR | O_TRUNC) != 0 {
         file_system.inode_flags(&path).check_write(flags & (O_APPEND | O_TRUNC) == O_APPEND)?;
@@ -4006,7 +4007,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         }
         let disk_dir = file_system.pin_ext2(&path);
         let fd = fd_table
-            .alloc_fs_entry(flags, path, FdKind::Dir, file_system)
+            .alloc_fs_entry(limit, flags, path, FdKind::Dir, file_system)
             .ok_or(AxError::TooManyOpenFiles)?;
         fd_table.get_mut(fd).unwrap().file = disk_dir;
         return Ok(fd as isize);
@@ -4021,7 +4022,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         let kind = open_special_node(&node, flags, cred)?;
         let guard = pcb.lock();
         let mut table = guard.fd_table.lock();
-        let Some(fd) = table.alloc_fs_entry(flags, path, kind.clone(), file_system) else {
+        let Some(fd) = table.alloc_fs_entry(guard.nofile_limit(), flags, path, kind.clone(), file_system) else {
             kind.release_endpoint();
             return Err(AxError::TooManyOpenFiles);
         };
@@ -4055,8 +4056,9 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     }
 
     let pcb_guard = pcb.lock();
+    let limit = pcb_guard.nofile_limit();
     let mut fd_table = pcb_guard.fd_table.lock();
-    let fd = fd_table.alloc_entry(flags, path, FdKind::File).ok_or(AxError::TooManyOpenFiles)?;
+    let fd = fd_table.alloc_entry(limit, flags, path, FdKind::File).ok_or(AxError::TooManyOpenFiles)?;
     if let Some(entry) = fd_table.get_mut(fd) {
         entry.file = file;
         entry.fat_file = fat_file;
@@ -4088,8 +4090,9 @@ fn sys_dup(old_fd: usize) -> AxResult<isize> {
     let pcb_guard = pcb.lock();
     let mut fd_table = pcb_guard.fd_table.lock();
     fd_table.fd_flags(old_fd)?;
-    let new_fd = fd_table.free_fd_at_least(0).ok_or(AxError::TooManyOpenFiles)?;
-    fd_table.dup2(old_fd, new_fd, false)?;
+    let limit = pcb_guard.nofile_limit();
+    let new_fd = fd_table.free_fd_at_least(0, limit).ok_or(AxError::TooManyOpenFiles)?;
+    fd_table.dup2(limit, old_fd, new_fd, false)?;
     Ok(new_fd as isize)
 }
 
@@ -4108,7 +4111,7 @@ fn sys_dup3(old_fd: usize, new_fd: usize, flags: usize) -> AxResult<isize> {
     pcb_guard
         .fd_table
         .lock()
-        .dup2(old_fd, new_fd, flags & O_CLOEXEC as usize != 0)?;
+        .dup2(pcb_guard.nofile_limit(), old_fd, new_fd, flags & O_CLOEXEC as usize != 0)?;
     Ok(new_fd as isize)
 }
 
@@ -4177,11 +4180,12 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
             // Linux reports `EINVAL` (not `ENOMEM`) when `arg` is beyond the open
             // file limit.
             fd_table.fd_flags(fd)?;
-            if arg >= fd_table.limit {
+            let limit = pcb_guard.nofile_limit();
+            if arg >= limit {
                 return Err(AxError::InvalidInput);
             }
-            let new_fd = fd_table.free_fd_at_least(arg).ok_or(AxError::TooManyOpenFiles)?;
-            fd_table.dup2(fd, new_fd, cmd == F_DUPFD_CLOEXEC)?;
+            let new_fd = fd_table.free_fd_at_least(arg, limit).ok_or(AxError::TooManyOpenFiles)?;
+            fd_table.dup2(limit, fd, new_fd, cmd == F_DUPFD_CLOEXEC)?;
             Ok(new_fd as isize)
         }
         F_GETFD => {
@@ -5076,7 +5080,7 @@ fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> AxResult<isize> {
     }
     if flags as u32 & process::O_EXCL != 0 { return Err(linux_err(LinuxError::ENOPKG)); }
     let fd_flags = flags as u32;
-    let (r, w) = fd_table.create_pipe(guard.model.cred.uid, guard.model.cred.is_root(), fd_flags)
+    let (r, w) = fd_table.create_pipe(guard.nofile_limit(), guard.model.cred.uid, guard.model.cred.is_root(), fd_flags)
         .ok_or(AxError::TooManyOpenFiles)?;
     let pipefds = [r as u32, w as u32];
     let mut bytes = [0u8; 8];
@@ -6164,18 +6168,6 @@ fn sys_prlimit64(pid: usize, resource: usize, new_limit: usize, old_limit: usize
             "prlimit64: pid {} resource {} -> cur={} max={}",
             guard.pid, resource, cur, max
         );
-    }
-    // 维度三：把 `RLIMIT_NOFILE` 同步到 fd 表（它是唯一执行检查的地方）。
-    if resource == crate::cred::RLIMIT_NOFILE {
-        let lim = limits.get(resource)
-            .map(|l| l.cur)
-            .unwrap_or(u64::MAX);
-        let lim = if lim == crate::cred::RLIM_INFINITY {
-            process::MAX_FD
-        } else {
-            (lim as usize).min(process::MAX_FD)
-        };
-        guard.fd_table.lock().limit = lim;
     }
     Ok(0)
 }
@@ -7811,7 +7803,7 @@ fn sys_eventfd2(initval: u32, flags: u32) -> AxResult<isize> {
     let mut table = guard.fd_table.lock();
     let fd = table
         .alloc_entry(
-            fd_flags,
+            guard.nofile_limit(), fd_flags,
             String::from("anon_inode:[eventfd]"),
             FdKind::EventFd(obj),
         )
@@ -7828,7 +7820,7 @@ fn sys_timerfd_create(clockid: usize, flags: usize) -> AxResult<isize> {
     let obj = Arc::new(process::TimerFdObj { clockid, state: Mutex::new(Default::default()) });
     let pcb = current_pcb();
     let guard = pcb.lock();
-    let fd = guard.fd_table.lock().alloc_entry(flags as u32 | O_RDWR,
+    let fd = guard.fd_table.lock().alloc_entry(guard.nofile_limit(), flags as u32 | O_RDWR,
         String::from("anon_inode:[timerfd]"), FdKind::TimerFd(obj)).ok_or(AxError::TooManyOpenFiles)?;
     Ok(fd as isize)
 }
@@ -7919,7 +7911,7 @@ fn sys_signalfd4(fd: isize, mask_ptr: usize, sizemask: usize, flags: usize) -> A
     let fd_flags = flags as u32 & (O_CLOEXEC | process::O_NONBLOCK);
     let new_fd = table
         .alloc_entry(
-            fd_flags,
+            guard.nofile_limit(), fd_flags,
             String::from("anon_inode:[signalfd]"),
             FdKind::SignalFd(obj),
         )

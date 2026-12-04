@@ -158,7 +158,7 @@ impl Socket {
         let pcb = crate::task::current_pcb();
         let pcb_guard = pcb.lock();
         let mut fd_table = pcb_guard.fd_table.lock();
-        let fd = fd_table.alloc_net_fd().ok_or(linux_err(LinuxError::EMFILE))?;
+        let fd = fd_table.alloc_net_fd(pcb_guard.nofile_limit()).ok_or(linux_err(LinuxError::EMFILE))?;
         fd_table.set_socket(fd, Arc::new(self), flags);
         Ok(fd)
     }
@@ -1435,9 +1435,10 @@ pub fn sys_socketpair(
     let pcb = crate::task::current_pcb();
     let guard = pcb.lock();
     let mut table = guard.fd_table.lock();
+    let limit = guard.nofile_limit();
     let a = table
         .alloc_entry(
-            fd_flags,
+            limit, fd_flags,
             alloc::string::String::from("socketpair:[a]"),
             FdKind::SocketPair {
                 rx: b_to_a.clone(),
@@ -1447,7 +1448,7 @@ pub fn sys_socketpair(
         .ok_or(linux_err(LinuxError::EMFILE))?;
     let Some(b) = table
         .alloc_entry(
-            fd_flags,
+            limit, fd_flags,
             alloc::string::String::from("socketpair:[b]"),
             FdKind::SocketPair {
                 rx: a_to_b,
