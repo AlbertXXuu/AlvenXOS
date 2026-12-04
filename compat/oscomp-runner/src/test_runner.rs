@@ -80,7 +80,7 @@ const DEFAULT_LTP: &str = concat!(
     "setresgid02:60,setresgid03:60,setresuid01:60,setresuid02:60,setresuid03:60,setresuid04:60,",
     "setresuid05:60,setreuid01:60,setreuid02:60,setreuid03:60,setreuid04:60,setreuid05:60,",
     "setreuid06:60,setreuid07:60,signal01:60,signal02:60,signal03:60,signal04:60,",
-    "signal05:60,sigpending02:60,statfs02:60,statfs03:60,statvfs02:60,statx02:60,",
+    "signal05:60,sigpending02:60,ptrace01:90,statfs02:60,statfs03:60,statvfs02:60,statx02:60,",
     "statx03:60,symlink04:60,truncate02:60,truncate03:60,timerfd01:60,timerfd_gettime01:60,",
     "timerfd_settime01:60,fcntl11:60,fcntl19:60,fcntl20:60,fcntl21:60,epoll_wait06:60,",
     // UTS names, CPU and scheduling queries, interval timers, signals and executable access.
