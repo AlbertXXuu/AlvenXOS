@@ -75,6 +75,7 @@ pub const SYS_PWRITE64:   usize = 68;
 pub const SYS_PREADV:     usize = 69;
 pub const SYS_PWRITEV:    usize = 70;
 pub const SYS_SENDFILE:   usize = 71;
+pub const SYS_SPLICE:     usize = 76;
 pub const SYS_COPY_FILE_RANGE: usize = 285;
 pub const SYS_PREADV2:    usize = 286;
 pub const SYS_PWRITEV2:   usize = 287;
@@ -427,6 +428,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         // Native LP64 supplies the complete offset in a3. The raw Linux ABI
         // reserves a4 for the high word and passes RWF flags in a5.
         SYS_SENDFILE    => sys_sendfile(args[0], args[1], args[2], args[3]),
+        SYS_SPLICE      => splice::transfer(args[0], args[1], args[2], args[3], args[4], args[5] as u32),
         SYS_COPY_FILE_RANGE => sys_copy_file_range(args[0], args[1], args[2], args[3], args[4], args[5] as u32),
         SYS_PREADV2    => sys_preadv2(args[0], args[1], args[2], args[3] as i64, args[5] as u32),
         SYS_PWRITEV2   => sys_pwritev2(args[0], args[1], args[2], args[3] as i64, args[5] as u32),
@@ -4438,6 +4440,7 @@ fn sys_lseek(fd: usize, offset: i64, whence: usize) -> AxResult<isize> {
 
 mod loop_ioctl;
 pub(crate) mod robust;
+mod splice;
 
 /// sys_ioctl: Terminal window size and non-blocking mode are meaningful even
 /// without a real tty; other requests are rejected instead of pretending.

@@ -116,9 +116,8 @@ impl CharDevice for MemDev {
 
     fn read(&self, buf: &mut [u8]) -> AxResult<usize> {
         match self.kind {
-            // Linux：`/dev/null` 读是 EOF，`/dev/full` 读也是 EOF。
-            MemDevKind::Null | MemDevKind::Full => Ok(0),
-            MemDevKind::Zero => {
+            MemDevKind::Null => Ok(0),
+            MemDevKind::Zero | MemDevKind::Full => {
                 buf.fill(0);
                 Ok(buf.len())
             }
