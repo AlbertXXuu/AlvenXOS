@@ -7404,7 +7404,7 @@ fn sys_sigaction(
 ) -> AxResult<isize> {
     // RISC-V and LoongArch use a kernel-supplied trampoline. The signal
     // mask immediately follows the flags in their rt_sigaction ABI.
-    const HAS_RESTORER: bool = !cfg!(any(target_arch = "riscv64", target_arch = "loongarch64"));
+    const HAS_RESTORER: bool = !cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")); // arch-identity-ok: Linux signal action layout
     const MASK_OFFSET: usize = if HAS_RESTORER { 24 } else { 16 };
     const ACTION_SIZE: usize = MASK_OFFSET + size_of::<u64>();
 
