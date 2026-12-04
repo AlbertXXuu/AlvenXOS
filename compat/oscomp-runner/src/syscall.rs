@@ -1580,6 +1580,7 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         )
     })?;
 
+    robust::cleanup(&pcb);
     let vfork = {
         let mut guard = pcb.lock();
         // 维度一/三：`execve` 保留什么 —— 凭证、rlimit、会话、nice、
@@ -1615,7 +1616,6 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         // meaningless (and probably unmapped) — drop it, like Linux does when the
         // memory map is replaced.
         guard.clear_child_tid = 0;
-        guard.robust_list_head = 0;
         guard.user_stack_base = VirtAddr::from_usize(
             layout::user_stack_top().as_usize() - layout::USER_STACK_SIZE,
         );
@@ -4204,6 +4204,7 @@ fn sys_lseek(fd: usize, offset: i64, whence: usize) -> AxResult<isize> {
 }
 
 mod loop_ioctl;
+pub(crate) mod robust;
 
 /// sys_ioctl: Terminal window size and non-blocking mode are meaningful even
 /// without a real tty; other requests are rejected instead of pretending.
