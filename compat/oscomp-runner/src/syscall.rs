@@ -298,6 +298,7 @@ pub const SYS_MADVISE:    usize = 233;
 pub const SYS_MSYNC:      usize = 227;
 pub const SYS_MLOCK:      usize = 228;
 pub const SYS_MUNLOCK:    usize = 229;
+pub const SYS_MLOCK2:     usize = 284;
 pub const SYS_RISCV_FLUSH_ICACHE: usize = 259;
 pub const SYS_UTIMENSAT:  usize = 88;
 pub const SYS_SYNC:       usize = 81;
@@ -551,7 +552,10 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_SETRLIMIT  => sys_prlimit64(0, args[0], args[1], 0),
         SYS_PRLIMIT64  => sys_prlimit64(args[0], args[1], args[2], args[3]),
         SYS_RSEQ       => Ok(0),
-        SYS_MEMBARRIER | SYS_MLOCK | SYS_MUNLOCK => Ok(0),
+        SYS_MEMBARRIER => Ok(0),
+        SYS_MLOCK => sys_lock_memory(args[0], args[1], 0, true),
+        SYS_MLOCK2 => sys_lock_memory(args[0], args[1], args[2], true),
+        SYS_MUNLOCK => sys_lock_memory(args[0], args[1], 0, false),
         SYS_SET_ROBUST_LIST => sys_set_robust_list(args[0], args[1]),
         SYS_GET_ROBUST_LIST => sys_get_robust_list(args[0] as i32, args[1], args[2]),
         SYS_FUTEX      => sys_futex(args[0], args[1], args[2], args[3]),
@@ -2256,6 +2260,27 @@ fn sys_msync(addr: usize, length: usize, flags: usize) -> AxResult<isize> {
     // their VMAs. All stores are already visible to filesystem reads.
     if !aspace.contains_range(start, size) || !aspace.can_access_range(start, size, MappingFlags::USER) {
         return Err(AxError::NoMemory);
+    }
+    Ok(0)
+}
+
+fn sys_lock_memory(addr: usize, length: usize, flags: usize, lock: bool) -> AxResult<isize> {
+    const MLOCK_ONFAULT: usize = 1;
+    if flags & !MLOCK_ONFAULT != 0 { return Err(AxError::InvalidInput); }
+    if length == 0 { return Ok(0); }
+    let start = addr & !(PAGE_SIZE_4K - 1);
+    let len = length.checked_add(addr - start).ok_or(AxError::InvalidInput)?;
+    let range = user_mapping_range(start, mapping_length(len)?).map_err(|_| AxError::NoMemory)?;
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    if lock {
+        let limit = if guard.model.cred.is_root() { u64::MAX } else {
+            guard.model.rlimits.lock().get(crate::cred::RLIMIT_MEMLOCK).unwrap().cur
+        };
+        if limit == 0 { return Err(LinuxError::EPERM.into()); }
+        guard.aspace.lock().lock_pages(range, limit, flags & MLOCK_ONFAULT != 0)?;
+    } else {
+        guard.aspace.lock().unlock_pages(range)?;
     }
     Ok(0)
 }

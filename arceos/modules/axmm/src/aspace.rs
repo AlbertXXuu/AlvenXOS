@@ -29,6 +29,7 @@ pub struct AddrSpace {
     /// Virtual pages whose frames were shared by fork. Their PTEs deny writes.
     /// The area flags say whether a store fault may make a private copy.
     cow_pages: BTreeSet<usize>,
+    locked_pages: BTreeSet<VirtAddr>,
     /// Private anonymous pages with their contents stored out of the page table.
     compressed_pages: CompressedPages,
     /// The next page expected at the end of a sequential compressed read.
@@ -44,6 +45,7 @@ pub struct MappingStats {
     pub shared: bool,
     pub file: Option<Arc<crate::FileMapping>>,
     pub resident: usize,
+    pub locked: usize,
     /// Only anonymous-private mappings have complete dirty tracking.
     pub private_dirty: Option<usize>,
     pub shared_dirty: Option<usize>,
@@ -104,6 +106,7 @@ impl AddrSpace {
             areas: MemorySet::new(),
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
             cow_pages: BTreeSet::new(),
+            locked_pages: BTreeSet::new(),
             compressed_pages: CompressedPages::default(),
             compressed_read_next: None,
         })
@@ -390,6 +393,7 @@ impl AddrSpace {
             })?;
             stats.push(MappingStats { start: range.start, end: range.end, flags: area.flags(),
                 shared: backend.is_shared(), file: backend.file().cloned(), resident,
+                locked: self.locked_pages.range(range.start..range.end).count(),
                 private_dirty: anonymous.then_some(private_dirty),
                 shared_dirty: anonymous.then_some(shared_dirty) });
         }
@@ -547,6 +551,52 @@ impl AddrSpace {
         Ok(resident)
     }
 
+    /// Locks pages in this address space. A fork's new address space starts
+    /// with an empty lock set, even when it inherits the resident frames.
+    pub fn lock_pages(&mut self, range: VirtAddrRange, limit: u64, on_fault: bool) -> AxResult {
+        if !self.contains_range(range.start, range.size())
+            || !self.can_access_range(range.start, range.size(), MappingFlags::USER)
+        {
+            return Err(AxError::NoMemory);
+        }
+        let overlap = self.locked_pages.range(range.start..range.end).count();
+        let total = self.locked_pages.len() - overlap + range.size() / PAGE_SIZE_4K;
+        if total as u64 > limit / PAGE_SIZE_4K as u64 {
+            return Err(AxError::NoMemory);
+        }
+        let pages = PageIter4K::new(range.start, range.end).ok_or(AxError::InvalidInput)?;
+        if !on_fault {
+            for page in pages {
+                if self.pt.query(page).is_ok() { continue; }
+                let flags = self.areas.find(page).ok_or(AxError::NoMemory)?.flags();
+                let Some(access) = [MappingFlags::WRITE, MappingFlags::READ, MappingFlags::EXECUTE]
+                    .into_iter().find(|flag| flags.contains(*flag))
+                else { continue; };
+                if !self.handle_page_fault(page, access | MappingFlags::USER) {
+                    return Err(AxError::NoMemory);
+                }
+            }
+        }
+        self.locked_pages.extend(PageIter4K::new(range.start, range.end).ok_or(AxError::InvalidInput)?);
+        Ok(())
+    }
+
+    pub fn unlock_pages(&mut self, range: VirtAddrRange) -> AxResult {
+        if !self.contains_range(range.start, range.size())
+            || !self.can_access_range(range.start, range.size(), MappingFlags::USER)
+        {
+            return Err(AxError::NoMemory);
+        }
+        self.remove_locks(range);
+        Ok(())
+    }
+
+    fn remove_locks(&mut self, range: VirtAddrRange) {
+        while let Some(page) = self.locked_pages.range(range.start..range.end).next().copied() {
+            self.locked_pages.remove(&page);
+        }
+    }
+
     /// Drops resident pages from faultable mappings while leaving their
     /// address ranges, protections and backing objects in place.
     pub fn discard_advised_pages(&mut self, range: VirtAddrRange) -> AxResult {
@@ -554,6 +604,9 @@ impl AddrSpace {
             || !self.can_access_range(range.start, range.size(), MappingFlags::USER)
         {
             return Err(AxError::NoMemory);
+        }
+        if self.locked_pages.range(range.start..range.end).next().is_some() {
+            return Err(AxError::InvalidInput);
         }
         let overlaps = |area: &MemoryArea<Backend>| area.start() < range.end && area.end() > range.start;
         if self.areas.iter().filter(|area| overlaps(area))
@@ -610,7 +663,9 @@ impl AddrSpace {
                 else {
                     return Err(AxError::BadState);
                 };
-                if frame == zero_frame() || self.cow_pages.contains(&page.as_usize()) {
+                if frame == zero_frame() || self.cow_pages.contains(&page.as_usize())
+                    || self.locked_pages.contains(&page)
+                {
                     continue;
                 }
 
@@ -825,7 +880,9 @@ impl AddrSpace {
             .unmap(start, size, &mut self.pt)
             .map_err(mapping_err_to_ax_err)?;
         self.forget_cow_range(start, size);
-        self.compressed_pages.remove_range(VirtAddrRange::from_start_size(start, size));
+        let range = VirtAddrRange::from_start_size(start, size);
+        self.remove_locks(range);
+        self.compressed_pages.remove_range(range);
         self.compressed_read_next = None;
         Ok(())
     }
@@ -1011,6 +1068,7 @@ impl AddrSpace {
     pub fn clear(&mut self) {
         self.areas.clear(&mut self.pt).unwrap();
         self.cow_pages.clear();
+        self.locked_pages.clear();
         self.compressed_pages.clear();
         self.compressed_read_next = None;
     }

@@ -70,7 +70,8 @@ pub fn mapping_snapshot(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str)
             perm(F::READ, 'r'), perm(F::WRITE, 'w'), perm(F::EXECUTE, 'x'),
             if area.shared { 's' } else { 'p' }, name.replace('\n', "\\012"));
         if !detailed { continue; }
-        let _ = writeln!(out, "Size: {} kB\nRss: {} kB", (end - start) / 1024, area.resident * 4);
+        let _ = writeln!(out, "Size: {} kB\nRss: {} kB\nLocked: {} kB",
+            (end - start) / 1024, area.resident * 4, area.locked * 4);
         if let Some(pages) = area.private_dirty { let _ = writeln!(out, "Private_Dirty: {} kB", pages * 4); }
         if let Some(pages) = area.shared_dirty { let _ = writeln!(out, "Shared_Dirty: {} kB", pages * 4); }
     }
