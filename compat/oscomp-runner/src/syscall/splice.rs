@@ -41,6 +41,11 @@ fn is_pipe(entry: &FdEntry) -> bool {
     )
 }
 
+enum PipeTransfer {
+    Consume,
+    Duplicate,
+}
+
 enum Transfer {
     WaitInput,
     WaitOutput,
@@ -52,6 +57,7 @@ fn splice_streams(
     output: &Arc<MemPipe>,
     count: usize,
     nonblocking: bool,
+    mode: PipeTransfer,
 ) -> AxResult<usize> {
     if Arc::ptr_eq(input, output) {
         return Err(AxError::InvalidInput);
@@ -71,7 +77,10 @@ fn splice_streams(
             return Ok(Transfer::WaitOutput);
         }
         let before = src.occupied_capacity();
-        let copied = src.move_splice_to(dst, output.capacity(), count)?;
+        let copied = match mode {
+            PipeTransfer::Consume => src.move_splice_to(dst, output.capacity(), count)?,
+            PipeTransfer::Duplicate => src.duplicate_for_tee(dst, output.capacity(), count)?,
+        };
         Ok(Transfer::Done(copied, src.occupied_capacity() < before))
     };
 
@@ -241,6 +250,37 @@ fn splice_from_stream(
     }
 }
 
+fn require_stream_modes(input: &FdEntry, output: &FdEntry) -> AxResult {
+    if input.flags & (O_PATH | O_WRONLY) != 0
+        || output.flags & O_PATH != 0
+        || output.flags & (O_WRONLY | O_RDWR) == 0
+    {
+        return Err(AxError::BadFileDescriptor);
+    }
+    Ok(())
+}
+
+pub(super) fn duplicate(fd_in: usize, fd_out: usize, count: usize, flags: u32) -> AxResult<isize> {
+    if flags & !SPLICE_VALID_FLAGS != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    let input = fd_entry_of(fd_in)?;
+    let output = fd_entry_of(fd_out)?;
+    require_stream_modes(&input, &output)?;
+    if !is_pipe(&input) || !is_pipe(&output) {
+        return Err(AxError::InvalidInput);
+    }
+    let source = input_stream(&input).ok_or(AxError::InvalidInput)?;
+    let target = output_stream(&output).ok_or(AxError::InvalidInput)?;
+    let nonblocking =
+        flags & SPLICE_NONBLOCK != 0 || (input.flags | output.flags) & O_NONBLOCK != 0;
+    let count = crate::uaccess::clamp_rw_count(count);
+    Ok(splice_streams(source, target, count, nonblocking, PipeTransfer::Duplicate)? as isize)
+}
+
 pub(super) fn transfer(
     fd_in: usize,
     off_in: usize,
@@ -257,12 +297,7 @@ pub(super) fn transfer(
     }
     let input = fd_entry_of(fd_in)?;
     let output = fd_entry_of(fd_out)?;
-    if input.flags & (O_PATH | O_WRONLY) != 0
-        || output.flags & O_PATH != 0
-        || output.flags & (O_WRONLY | O_RDWR) == 0
-    {
-        return Err(AxError::BadFileDescriptor);
-    }
+    require_stream_modes(&input, &output)?;
     if !is_pipe(&input) && !is_pipe(&output) {
         return Err(AxError::InvalidInput);
     }
@@ -293,7 +328,9 @@ pub(super) fn transfer(
     let count = crate::uaccess::clamp_rw_count(count);
 
     let n = match (source, target) {
-        (Some(src), Some(dst)) => splice_streams(src, dst, count, nonblocking)?,
+        (Some(src), Some(dst)) => {
+            splice_streams(src, dst, count, nonblocking, PipeTransfer::Consume)?
+        }
         (None, Some(dst)) => splice_to_stream(&input, dst, &mut position_in, count, nonblocking)?,
         (Some(src), None) => {
             splice_from_stream(src, &output, &mut position_out, count, nonblocking)?

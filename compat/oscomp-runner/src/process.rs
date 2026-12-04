@@ -236,6 +236,42 @@ impl PipeBuffer {
         Ok(copied)
     }
 
+    /// Copy complete pipe slots without consuming the source. Copied slots
+    /// preserve packet boundaries and cannot be merged with later writes.
+    pub fn duplicate_for_tee(
+        &self,
+        output: &mut Self,
+        capacity: usize,
+        count: usize,
+    ) -> AxResult<usize> {
+        let input_pages = self.pages.as_ref().ok_or(AxError::InvalidInput)?;
+        let output_pages = output.pages.as_mut().ok_or(AxError::InvalidInput)?;
+        let mut source = self.bytes.iter().copied();
+        let mut duplicated = 0;
+        for page in input_pages {
+            if duplicated == count || output_pages.len() * PAGE_SIZE_4K >= capacity {
+                break;
+            }
+            let size = page.unread.min(count - duplicated);
+            if output.bytes.try_reserve(size).is_err() || output_pages.try_reserve(1).is_err() {
+                if duplicated == 0 {
+                    return Err(AxError::NoMemory);
+                }
+                break;
+            }
+            let start = page.end - page.unread;
+            let kind = if matches!(page.source, PipeWrite::Packet) {
+                PipeWrite::Packet
+            } else {
+                PipeWrite::File { offset: start }
+            };
+            output.bytes.extend(source.by_ref().take(size));
+            output_pages.push_back(PipePage { end: start + size, unread: size, source: kind });
+            duplicated += size;
+        }
+        Ok(duplicated)
+    }
+
     /// Return whether removing the data makes more write space available to
     /// a blocked writer or an edge-triggered observer.
     pub fn read(&mut self, count: usize, capacity: usize) -> AxResult<(Vec<u8>, bool)> {
