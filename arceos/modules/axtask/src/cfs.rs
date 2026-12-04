@@ -4,7 +4,7 @@
 
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::ops::Deref;
-use core::sync::atomic::{AtomicIsize, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicIsize, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 use crate::{RR_INTERVAL_NS, TaskPolicy};
 use axsched::BaseScheduler;
@@ -23,9 +23,23 @@ struct FairBranch {
     depth: usize,
     runtime: AtomicU64,
     floor: AtomicU64,
+    // Includes sleeping siblings: a burst can wake them all before anyone
+    // has run. Counting only the ready queue gives each early arrival credit.
+    entities: AtomicUsize,
 }
 
 const MAX_FAIR_DEPTH: usize = 8;
+static ROOT_BRANCHES: AtomicUsize = AtomicUsize::new(0);
+
+fn entity_count(parent: Option<&Arc<FairBranch>>) -> &AtomicUsize {
+    parent.map_or(&ROOT_BRANCHES, |node| &node.entities)
+}
+
+impl Drop for FairBranch {
+    fn drop(&mut self) {
+        entity_count(self.parent.as_ref()).fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 impl FairBranch {
     fn child(parent: Option<&Arc<Self>>) -> Arc<Self> {
@@ -35,12 +49,14 @@ impl FairBranch {
         if let Some(parent) = parent.filter(|node| node.depth >= MAX_FAIR_DEPTH) {
             return parent.clone();
         }
+        entity_count(parent).fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
             parent: parent.cloned(),
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             depth: parent.map_or(1, |node| node.depth + 1),
             runtime: AtomicU64::new(u64::MAX),
             floor: AtomicU64::new(0),
+            entities: AtomicUsize::new(0),
         })
     }
 
@@ -106,8 +122,8 @@ impl<T> CFSTask<T> {
     }
 
     pub(crate) fn inherit_branch(&self, parent: &Self) {
-        self.fair_branch
-            .init_once(FairBranch::child(parent.fair_branch.get()));
+        let branch = self.fair_branch.init_once(FairBranch::child(parent.fair_branch.get()));
+        branch.entities.fetch_add(1, Ordering::Relaxed);
     }
 
     fn group_id(&self) -> u64 {
@@ -231,6 +247,14 @@ impl<T> CFSTask<T> {
     /// Returns a reference to the inner task struct.
     pub const fn inner(&self) -> &T {
         &self.inner
+    }
+}
+
+impl<T> Drop for CFSTask<T> {
+    fn drop(&mut self) {
+        if let Some(branch) = self.fair_branch.get() {
+            branch.entities.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -360,15 +384,20 @@ impl<T> CFScheduler<T> {
         self.refresh(task.fair_branch.get());
     }
 
-    /// A sleeping branch does not compete for CPU time. On reactivation,
-    /// let it run from the oldest runnable position at each level of the
-    /// hierarchy. Giving every sleeper a whole tick of earlier service
-    /// would let a simultaneous wakeup push an existing peer back by N ticks.
+    /// Share a scheduling tick of wakeup credit among the competing leaves
+    /// and branches at each level. A lone sleeper keeps its latency allowance
+    /// without letting a wide fork tree accumulate N ticks of earlier service.
+    fn waking_floor(&self, group: Option<&Arc<FairBranch>>) -> u64 {
+        let tick = axhal::time::NANOS_PER_SEC / axconfig::TICKS_PER_SEC as u64;
+        let peers = entity_count(group).load(Ordering::Relaxed).max(1) as u64;
+        self.floor_of(group).saturating_sub(tick / peers)
+    }
+
     pub(crate) fn place_waking_task(&self, task: &CFSTask<T>) {
-        task.vruntime.fetch_max(self.floor_of(task.fair_branch.get()), Ordering::AcqRel);
+        task.vruntime.fetch_max(self.waking_floor(task.fair_branch.get()), Ordering::AcqRel);
         let mut group = task.fair_branch.get();
         while let Some(node) = group {
-            node.runtime.fetch_max(self.floor_of(node.parent.as_ref()), Ordering::Relaxed);
+            node.runtime.fetch_max(self.waking_floor(node.parent.as_ref()), Ordering::Relaxed);
             group = node.parent.as_ref();
         }
     }
