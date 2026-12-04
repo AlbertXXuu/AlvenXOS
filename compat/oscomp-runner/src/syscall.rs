@@ -5131,10 +5131,12 @@ fn sys_linkat(
         return Err(linux_err(LinuxError::EXDEV));
     }
     new.file_system.require_overlay_mutation()?;
+    let cred = pcb.lock().model.cred.clone();
     let _attributes = new.file_system.attribute_lock().lock();
     old.file_system.check_attr_change(&old)?;
     new.file_system.check_child_change(&new, true)?;
     if let (Some((volume, src)), Some((_, dst))) = (old.file_system.ext2_path(&old), new.file_system.ext2_path(&new)) {
+        new.file_system.check_special_parent(&new, &cred, false)?;
         volume.link(src, dst)?;
         return Ok(0);
     }
@@ -5189,6 +5191,7 @@ fn sys_renameat(
     if old.name == new.name {
         return Ok(0);
     }
+    let cred = pcb.lock().model.cred.clone();
     let _attributes = old.file_system.attribute_lock().lock();
     old.file_system.check_child_change(&old, false)?;
     old.file_system.check_attr_change(&old)?;
@@ -5196,6 +5199,8 @@ fn sys_renameat(
     new.file_system.check_child_change(&new, !new_exists)?;
     if new_exists { new.file_system.check_attr_change(&new)?; }
     if let (Some((volume, src)), Some((_, dst))) = (old.file_system.ext2_path(&old), new.file_system.ext2_path(&new)) {
+        old.file_system.check_special_parent(&old, &cred, true)?;
+        new.file_system.check_special_parent(&new, &cred, new_exists)?;
         volume.rename(src, dst, false)?;
         return Ok(0);
     }
@@ -5336,6 +5341,11 @@ fn sys_symlinkat(target_ptr: usize, newdirfd: usize, linkpath_ptr: usize) -> AxR
     let cred = pcb.lock().model.cred.clone();
     let _attributes = linkpath.file_system.attribute_lock().lock();
     linkpath.file_system.check_child_change(&linkpath, true)?;
+    if let Some((volume, relative)) = linkpath.file_system.ext2_path(&linkpath) {
+        linkpath.file_system.check_special_parent(&linkpath, &cred, false)?;
+        volume.symlink(&target, relative, cred.fsuid, cred.fsgid)?;
+        return Ok(0);
+    }
     if linkpath.file_system.create_symlink_owned(&target, &linkpath, cred.fsuid, cred.fsgid) {
         Ok(0)
     } else if linkpath.file_system.exists(&linkpath) {
