@@ -1,14 +1,14 @@
 # AlvenXOS
 
-AlvenXOS 是面向操作系统设计赛的内核。仓库内的 ArceOS 提供平台初始化、页表、调度与 VirtIO 支撑，`compat/oscomp-runner` 实现 Linux ABI 适配、用户 ELF、进程及 I/O。当前候选的共同目标为 QEMU `virt` 上的 RV64、1 hart、1 GiB。架构描述对应源码入口，运行结果随该次候选的证据记录。
+AlvenXOS 是面向操作系统设计赛的内核。仓库内的 ArceOS 提供平台初始化、页表、调度与 VirtIO 支撑，`compat/oscomp-runner` 实现 Linux ABI 适配、用户 ELF、进程及 I/O。现有双架构启动和基础验收使用 QEMU `virt` 上的 RV64 和 LoongArch64，每种架构使用 1 hart、1 GiB。
 
 ## 从启动到用户态
 
-QEMU `virt` 通过 OpenSBI 进入内核，ArceOS 初始化内存、设备和调度。runner 经 VirtIO 块设备读取 EXT4，再通过 ELF 装载器准备地址空间、用户栈与 trap 上下文。U 态的 `ecall` 由 trap 入口交给 Linux 系统调用分派，定时器、外部中断和缺页分别进入各自处理路径，待调度与信号处理后恢复用户态。
+RV64 通过 OpenSBI 进入内核。LoongArch64 使用 RAM 跳板进入内核。ArceOS 初始化内存、设备和调度后，runner 经 VirtIO 块设备读取 EXT4，并通过 ELF 装载器准备地址空间、用户栈与陷入上下文。RV64 的 `ecall` 和 LoongArch64 的 `syscall` 进入各自的陷入入口，再交给 Linux 系统调用分派。
 
 | 路径 | 实现边界 |
 | --- | --- |
-| [ELF 装载](compat/oscomp-runner/src/elf_loader.rs)、[trap](compat/oscomp-runner/src/trap/)、[系统调用](compat/oscomp-runner/src/syscall.rs) | ELF 映射和初始栈，用户与内核现场的保存和恢复，RV64 调用号、用户地址拷贝及 errno。 |
+| [ELF 装载](compat/oscomp-runner/src/elf_loader.rs)、[trap](compat/oscomp-runner/src/trap/)、[系统调用](compat/oscomp-runner/src/syscall.rs) | ELF 映射和初始栈，用户与内核现场的保存和恢复，Linux 调用号、架构相关参数、用户地址拷贝及 errno。 |
 | [地址空间](arceos/modules/axmm/src/aspace.rs)、[进程](compat/oscomp-runner/src/process.rs)、[任务](compat/oscomp-runner/src/task.rs) | `fork/clone` 分别处理独立与共享地址空间，私有映射由缺页路径处理写时复制。任务退出进入 `on_process_exit` 发布等待状态。退出时交还 FD 表、共享表最后持有者释放和父进程先读到管道 EOF 再 `wait4` 属于候选验收条件。 |
 | [块盘入口](compat/oscomp-runner/src/myfs.rs)、[EXT4 VFS](compat/oscomp-runner/src/ext4_vfs.rs)、[内存文件](compat/oscomp-runner/src/memfs.rs) | 只读 EXT4 根盘与挂载点、可写内存文件、`/proc` 和设备节点。描述符读写经打开对象分派到文件、管道、设备或套接字。 |
 | [设备模块](compat/oscomp-runner/src/drivers/)、[IRQ](compat/oscomp-runner/src/irq.rs)、[PLIC](compat/oscomp-runner/src/plic.rs) | 跟随平台注册块设备和网卡。串口接收中断进入字符设备队列，控制台输出经 HAL。 |
@@ -52,7 +52,7 @@ LoongArch64 的 QEMU 入口按 QEMU 10.0.2 virt 与 1 GiB 内存验证。`make k
 
 ## 候选证据
 
-根目录作为源码和构建入口。Cargo 中间产物、内核、测试镜像及原始日志按构建或运行批次保存。工作区的 `contest/validation/` 收纳各候选的证据索引和记录。每次构建登记完整提交 SHA、分支、命令、退出值和各内核产物的 SHA-256。实际运行后再补镜像 SHA-256、QEMU 参数、串口、宿主退出值、来宾输出和用例判定。默认与扩展 RV64 的复跑口径见 [运行验收](docs/ACCEPTANCE.md)。
+根目录作为源码和构建入口。Cargo 中间产物、内核、测试镜像及原始日志按构建或运行批次保存。工作区的 `contest/validation/` 收纳各候选的证据索引和记录。每次构建登记完整提交 SHA、分支、命令、退出值和各内核产物的 SHA-256。实际运行后再补镜像 SHA-256、QEMU 参数、串口、宿主退出值、来宾输出和用例判定。双架构启动、原盘 basic 检查与整盘复跑见 [运行验收](docs/ACCEPTANCE.md)。
 
 ## 历史 syscall 测例说明
 
