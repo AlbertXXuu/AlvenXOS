@@ -50,8 +50,8 @@ else
   $(error "LOG" must be one of "off", "error", "warn", "info", "debug", "trace")
 endif
 
-ifeq ($(BUS),mmio)
-  ax_feat += bus-mmio
+ifneq ($(filter mmio pci,$(BUS)),)
+  ax_feat += bus-$(BUS)
 endif
 
 ifeq ($(shell test $(SMP) -gt 1; echo $$?),0)

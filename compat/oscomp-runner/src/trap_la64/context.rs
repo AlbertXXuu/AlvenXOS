@@ -25,9 +25,11 @@
 /// `PRMD` value that makes `ertn` drop back to user mode (PLV3) with
 /// interrupts enabled.
 ///
-/// `ertn` loads `CRMD.PLV` from `PRMD.PPLV` and `CRMD.IE` from `PRMD.PIE`, so
-/// the entry context must carry `PPLV = 3` (bits 3:4) and `PIE = 1` (bit 6).
-const PRMD_USER: usize = (3 << 3) | (1 << 6);
+/// `ertn` loads `CRMD.PLV` from `PRMD.PPLV` and `CRMD.IE` from `PRMD.PIE`:
+/// `PPLV` is bits 1:0 and `PIE` is bit 2 in LoongArch's `PRMD` (not the
+/// RISC-V `sstatus` bit positions), so the entry context must carry
+/// `PPLV = 3` and `PIE = 1`.
+const PRMD_USER: usize = 3 | (1 << 2);
 
 /// Saved register state of one user task at a trap boundary.
 ///

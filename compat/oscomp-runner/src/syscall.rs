@@ -727,6 +727,10 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
         state: ProcessState::Ready,
         exit_code: 0,
         exit_signal: 0,
+        // 阶段 5（退出/回收竞态）：新 PCB 的任务还没开始跑，所以还不能被摘表；
+        // 由任务自己的退出路径最后一步（`process::finish_exit`）置位。
+        task_gone: false,
+        reap_pending: false,
         aspace: Arc::new(axstd::sync::Mutex::new(child_aspace)),
         user_stack_base: parent.user_stack_base,
         user_stack_size: parent.user_stack_size,
@@ -773,12 +777,15 @@ fn sys_fork_with_stack(stack: usize) -> AxResult<isize> {
         move || {
             // The child process starts here in kernel mode.
             // trap_return() will restore the trap context from the child's
-            // address space and sret to user mode, where fork() returns 0.
-            #[cfg(target_arch = "riscv64")]
+            // address space and sret/ertn to user mode, where fork() returns 0.
+            //
+            // `trap_return()` only depends on the per-thread trap context page
+            // and the architecture's own return path (`sret` on RISC-V,
+            // `ertn` on LoongArch64), so both arches share this entry.
+            #[cfg(has_user_trap)]
             crate::trap::trap_return();
 
-            // LoongArch: TODO - implement trap_return for LA64
-            #[cfg(not(target_arch = "riscv64"))]
+            #[cfg(not(has_user_trap))]
             {
                 axlog::error!("fork: trap_return not implemented for this arch");
                 axtask::exit(1);
@@ -963,6 +970,10 @@ fn sys_clone(
         state: ProcessState::Ready,
         exit_code: 0,
         exit_signal: 0,
+        // 阶段 5（退出/回收竞态）：任务还没开始跑，摘表权归它自己（见
+        // `process::finish_exit`）。
+        task_gone: false,
+        reap_pending: false,
         aspace: shared_aspace,
         user_stack_base: parent.user_stack_base,
         user_stack_size: parent.user_stack_size,
@@ -1030,9 +1041,9 @@ fn sys_clone(
                     pid_for_task, cx.sepc, cx.x[2], cx.sstatus
                 );
             }
-            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            #[cfg(has_user_trap)]
             crate::trap::trap_return();
-            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            #[cfg(not(has_user_trap))]
             axtask::exit(1);
         },
         alloc::format!("thread-{}", pid_for_task),
@@ -1341,10 +1352,9 @@ fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> AxResult<isi
         MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER,
         true,
     )?;
-    let sigreturn_code: [u8; 8] = [
-        0x93, 0x08, 0xb0, 0x08, // li a7, 139
-        0x73, 0x00, 0x00, 0x00, // ecall
-    ];
+    // 跳板字节来自架构层（唯一一份；以前这里写死了 RISC-V 的
+    // `li a7,139; ecall`，龙芯上 execve 之后一旦用信号处理函数就 SIGILL）。
+    let sigreturn_code = crate::trap::sigreturn_trampoline();
     new_aspace.write(layout::sigtrampoline(), &sigreturn_code)?;
 
     let trap_ctx = TrapContext::app_init_context(
@@ -1466,20 +1476,21 @@ fn find_exited_child(parent_pid: Pid, pid: i32) -> AxResult<Option<(Pid, i32, us
     }
 }
 
-/// `true` if a child matching the `wait4` selector [`find_exited_child`] uses has
-/// already exited (and is therefore reapable).
-fn has_exited_child(parent_pid: Pid, pid: i32) -> bool {
-    matches!(find_exited_child(parent_pid, pid), Ok(Some(_)))
-}
-
 /// sys_waitpid / sys_wait4: Wait for a child process to change state.
 ///
 /// This really blocks: the current task sleeps on the PCB's wait queue and is
 /// woken by [`process::on_process_exit`] (which calls [`process::mark_exited`])
 /// when one of its children exits, instead of yielding in a busy loop. The
 /// wakeup cannot be lost because the exiting child records
-/// [`ProcessState::Exited`] *before* it notifies, and the condition handed to
-/// `wait_until()` is re-evaluated under the wait-queue lock.
+/// [`ProcessState::Exited`] *before* it notifies, so the loop always re-checks
+/// the child state after every wakeup.
+///
+/// The wait itself is a plain `wait_timeout(10ms)` rather than
+/// `wait_until(cond)`: the predicate has to take sleeping locks
+/// (`process_manager()` and the PCBs), which must never happen while the
+/// wait-queue `SpinNoIrq` is held -- that is the `can_preempt(2)` panic
+/// described at the bottom of this function. The 10 ms timeout only matters when
+/// a state change is not accompanied by a `notify_all()` of our queue.
 ///
 /// The `status` written to user space follows the `wait(2)` encoding, see
 /// [`process::encode_wait_status`]:
@@ -1600,19 +1611,24 @@ fn sys_waitpid(pid: i32, status_ptr: usize, options: i32) -> AxResult<isize> {
 
         // 4. Sleep until a child exits (or our children disappear). Any child
         //    exit wakes us up; the loop re-checks the `pid` filter above.
+        //
+        // 阶段 5（偶发 panic 修复）：这里**不能**用 `wait_until(cond)`。条件里要
+        // 锁 `process_manager()` / PCB / 线程组，它们都是**睡眠锁**
+        // （`axsync::Mutex`），而 `wait_until()` 是持着队列 `SpinNoIrq`（并且
+        // 关抢占）求值条件的：一旦某个睡眠锁正好被别的任务占着
+        // （典型场景：另一个任务刚在 `on_process_exit()`/`finish_exit()` 里拿着
+        // 进程表锁被抢占），`RawMutex::lock()` 就会在条件里再套一层
+        // `WaitQueue` 等待，`blocked_resched()` 的 `assert!(curr.can_preempt(2))`
+        // 立刻失败：
+        //
+        //   panicked at axtask/src/run_queue.rs:418: assertion failed:
+        //   curr.can_preempt(2)
+        //
+        // 所以改成"条件在队列锁之外求值 + 10 ms 兜底轮询"：真正的唤醒仍然由
+        // [`process::mark_exited`] 的 `notify_all()` 立刻送达，10 ms 只是条件
+        // 漏检（例如某个 `WUNTRACED`/`WCONTINUED` 事件没有配套唤醒）时的保险。
         crate::trace_log!("wait4: pid{} blocking on wait queue", my_pid);
-        wait_queue.wait_until(|| {
-            // 阶段 8: the predicate uses the same selector as the reaping step,
-            // so a zombie we are *not* waiting for cannot make us spin here.
-            //
-            // 维度二：停机 / 恢复事件同样要能唤醒这里（`SIGSTOP` 不产生退出）。
-            has_exited_child(my_pid, pid)
-                || !process::process_manager().lock().has_children(my_pid)
-                || (options & WUNTRACED != 0
-                    && process::process_manager().lock().peek_stopped_child(my_pid, want))
-                || (options & WCONTINUED != 0
-                    && process::process_manager().lock().peek_continued_child(my_pid, want))
-        });
+        wait_queue.wait_timeout(core::time::Duration::from_millis(10));
         crate::trace_log!("wait4: pid{} woken up, re-checking", my_pid);
     }
 }
@@ -1654,7 +1670,10 @@ fn sys_exit(exit_code: i32) -> AxResult<isize> {
 /// 才能察觉，这是本实现的已知限制。
 fn sys_exit_group(exit_code: i32) -> AxResult<isize> {
     let tgid = current_tgid();
-    let alive = process::request_group_exit(tgid, exit_code);
+    // 阶段 5（退出/回收竞态）：把调用者自己的 PCB 交给 `request_group_exit`，
+    // 它从这张 PCB 上取线程组，而不是按 tgid 去进程表里找 leader。
+    let pcb = current_pcb();
+    let alive = process::request_group_exit(&pcb, exit_code);
     axlog::info!(
         "exit_group: tgid={} tid={} exit_code={}, {} thread(s) in group",
         tgid,
@@ -2129,11 +2148,16 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
 
     match entry.kind {
         // Console input. Bytes typed on the serial line are moved into a ring
-        // buffer by the UART0 interrupt handler; this returns whatever has
-        // already arrived (0 when nothing is buffered, which is the historical
-        // behaviour of the runner's stdin).
+        // buffer by the UART receive interrupt handler; this returns whatever
+        // has already arrived (0 when nothing is buffered, which is the
+        // historical behaviour of the runner's stdin).
+        //
+        // 能力门控：`has_external_irq` = 有外部中断控制器 + 串口接收中断。
+        // 龙芯上 `axplat` 的串口只实现了输出路径，`ECFG` 里也只使能了时钟线，
+        // 所以那边没有这个能力，`read(0, ..)` 如实返回 0（"暂时没有数据"），
+        // 而不是拿一个不存在的缓冲区。
         FdKind::Stdin => {
-            #[cfg(target_arch = "riscv64")]
+            #[cfg(has_external_irq)]
             {
                 let mut data = alloc::vec![0u8; count];
                 let n = crate::irq::read_stdin(&mut data);
@@ -2146,7 +2170,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
                     Ok(n as isize)
                 }
             }
-            #[cfg(not(target_arch = "riscv64"))]
+            #[cfg(not(has_external_irq))]
             {
                 Ok(0)
             }
@@ -3787,12 +3811,13 @@ fn sys_uname(buf_ptr: usize) -> AxResult<isize> {
     // version
     let version = b"ArceOS oscomp-runner\0";
     buf[195..195 + version.len()].copy_from_slice(version);
-    // machine
+    // machine —— 这是"身份"而不是"能力"（`uname -m` 要报真实机器名），
+    // 所以按架构名选；没有用户态陷入实现的架构给 "unknown" 兜底。
     #[cfg(target_arch = "riscv64")]
     let machine = b"riscv64\0";
     #[cfg(target_arch = "loongarch64")]
     let machine = b"loongarch64\0";
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    #[cfg(not(has_user_trap))]
     let machine = b"unknown\0";
     buf[260..260 + machine.len()].copy_from_slice(machine);
     crate::uaccess::copy_to_user(&mut pcb_guard.aspace.lock(), buf_ptr, &buf)?;
@@ -4113,9 +4138,9 @@ pub(crate) fn futex_wake(aspace: &Arc<Mutex<AddrSpace>>, addr: usize, count: usi
 /// per address space):
 /// * `FUTEX_WAIT` / `FUTEX_WAIT_BITSET` -- sleep while `*uaddr == val`, and
 ///   return `EAGAIN` (`WouldBlock`) right away if the word already differs, like
-///   Linux. The word is read once before queueing and then re-read *inside* the
-///   wait condition, so a waker that stores the new value and wakes between
-///   those two steps cannot lose the wakeup.
+///   Linux. The word is re-read outside the wait-queue lock in a short polling
+///   loop: the waker's `notify` returns the waiter immediately, and the 10 ms
+///   timeout covers the window between the re-read and re-entering the queue.
 /// * `FUTEX_WAKE` / `FUTEX_WAKE_BITSET` -- wake up to `val` waiters (`0` is
 ///   treated as `1`, which is forgiving towards callers that pass it by
 ///   mistake).
@@ -4144,14 +4169,28 @@ fn sys_futex(uaddr: usize, op: usize, val: usize) -> AxResult<isize> {
     match cmd {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let expected = val as u32;
+            // Read the word before queueing (Linux returns `EAGAIN` if it already
+            // changed) and then keep re-reading it *outside* the wait-queue lock:
+            // the read takes the address-space sleeping mutex, which must never be
+            // taken inside a `wait_until()` condition (see `sys_waitpid` for the
+            // `can_preempt(2)` panic that causes).
             if read_futex_word(&aspace, uaddr)? != expected {
                 return Err(AxError::WouldBlock);
             }
-            futex_queue(&aspace, uaddr).wait_until(|| {
-                // A bad address must not turn into an endless sleep: report
+            let queue = futex_queue(&aspace, uaddr);
+            loop {
+                // A bad address must not turn into an endless sleep: return
                 // "ready" so the caller sees the change it is waiting for.
-                read_futex_word(&aspace, uaddr).map_or(true, |word| word != expected)
-            });
+                match read_futex_word(&aspace, uaddr) {
+                    Ok(word) if word == expected => {}
+                    _ => break,
+                }
+                // `futex_wake()` notifies exactly this queue, so a real wakeup
+                // returns immediately; the 10 ms timeout only covers the tiny
+                // window between the read above and entering the queue, which
+                // would otherwise lose the wakeup.
+                queue.wait_timeout(core::time::Duration::from_millis(10));
+            }
             Ok(0)
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {

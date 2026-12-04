@@ -63,3 +63,9 @@ pub fn trap_from_kernel(_trap_cx: &TrapContext) {}
 pub fn map_trampoline() {}
 
 pub fn map_trampoline_to_user(_aspace: &mut axmm::AddrSpace) {}
+
+/// 没有架构能提供真实跳板时给全零：`execve`/`signal` 会把它写进跳板页，
+/// 真被执行时是非法指令，比"看起来能用"更容易定位。
+pub fn sigreturn_trampoline() -> [u8; 8] {
+    [0; 8]
+}

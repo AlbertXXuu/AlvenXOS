@@ -548,6 +548,27 @@ pub struct ProcessControlBlock {
     ///
     /// Used by [`encode_wait_status`] to report `WIFSIGNALED` to the parent.
     pub exit_signal: usize,
+    /// 阶段 5（exit / reap 竞态）：本 PCB 的任务已经跑完自己的退出路径、马上就
+    /// 会被 `axtask` 丢弃 —— 它不会再执行任何内核代码，也不会再碰自己的 PCB。
+    ///
+    /// 由 [`finish_exit`] 在 [`on_process_exit`] 的**最后一步**置位，并且
+    /// "能不能把这个 PCB 从进程表里摘掉"一律以它为准（见
+    /// [`ProcessManager::reap`]）。原因是 `exit_group()` 会**提前**把 leader 标成
+    /// [`ProcessState::Exited`]（好让阻塞在 `wait4()` 里的父进程立刻拿到状态），
+    /// 于是父进程的回收动作完全可能落在 leader 的任务仍在运行的那一刻：这时把
+    /// PCB 摘掉，该任务回到内核态后 `current_pcb()` 就查不到自己了（panic），
+    /// 或者它继续用一张已经被 `wait4` 删掉的 PCB 做记账。
+    pub task_gone: bool,
+    /// 阶段 5（exit / reap 竞态）：已经有人"认领"了本 PCB 的退出状态（父进程的
+    /// `wait4()` 或某个 reaper 调用过 [`ProcessManager::reap`]），但当时
+    /// [`Self::task_gone`] 还是 `false`，所以真正摘表的动作被推迟到本任务自己的
+    /// 退出路径末尾（[`finish_exit`]）。
+    ///
+    /// 语义上它表示"退出状态已经报告过、PCB 已交给自己清理"，所以
+    /// `wait4()` / `waitpid()` 的匹配函数与 [`ProcessManager::has_children`] 都会
+    /// 跳过这类 PCB：同一个僵尸不能被报告两次，否则父进程会凭空多收到一个
+    /// 子进程退出事件。
+    pub reap_pending: bool,
     pub aspace: Arc<Mutex<AddrSpace>>,
     pub user_stack_base: VirtAddr,
     pub user_stack_size: usize,
@@ -1205,6 +1226,7 @@ impl ProcessManager {
             if p.ppid == ppid
                 && p.tgid == p.pid
                 && p.state == ProcessState::Exited
+                && !p.reap_pending
                 && p.thread_group.lock().is_empty()
                 && p.thread_group.lock().pgid == pgid
             {
@@ -1222,12 +1244,17 @@ impl ProcessManager {
     /// leader [`ProcessState::Exited`] right away, the report waits for the
     /// group to empty). Threads themselves are never reported here; their PCBs
     /// are freed by [`on_process_exit`].
+    ///
+    /// 阶段 5（exit / reap 竞态）：[`ProcessControlBlock::reap_pending`] 的僵尸
+    /// 已被某个 `wait4()` 报告过（它的任务还没离场，见 [`ProcessManager::reap`]），
+    /// 这里必须跳过，否则同一个孩子会被报告两次。
     pub fn find_zombie_child(&self, ppid: Pid) -> Option<(Pid, i32, usize)> {
         for (_, pcb) in &self.processes {
             let p = pcb.lock();
             if p.ppid == ppid
                 && p.tgid == p.pid
                 && p.state == ProcessState::Exited
+                && !p.reap_pending
                 && p.thread_group.lock().is_empty()
             {
                 return Some((p.pid, p.exit_code, p.exit_signal));
@@ -1246,6 +1273,7 @@ impl ProcessManager {
         if p.ppid == ppid
             && p.tgid == p.pid
             && p.state == ProcessState::Exited
+            && !p.reap_pending
             && p.thread_group.lock().is_empty()
         {
             Some((p.pid, p.exit_code, p.exit_signal))
@@ -1259,7 +1287,38 @@ impl ProcessManager {
     /// Dropping the PCB frees its address space, fd table and the rest of the
     /// process' resources, which is what turns a zombie into a reaped process.
     /// Returns the number of PCBs dropped (0 or 1).
+    ///
+    /// 阶段 5（exit / reap 竞态）：只有当 PCB 的任务已经跑完退出路径
+    /// （[`ProcessControlBlock::task_gone`]）时才真正摘表。
+    ///
+    /// `exit_group()` 为了不让父进程的 `wait4()` 卡在一个死不了的线程上，
+    /// 会**提前**把 leader 标成 [`ProcessState::Exited`] 并清空线程组，于是父进程
+    /// 完全可能在 leader 的任务仍在运行（甚至正好停在 `exit_group()` 的 syscall
+    /// 里）的那一刻就来回收它。这时摘表有两个后果，都是 panic：
+    ///
+    /// * 该任务回到内核态后 `current_pcb()`（按 PID 查表）查不到自己；
+    /// * 它继续用一张已经从表里消失的 PCB 做退出记账，而它的 fd 表、地址空间
+    ///   可能已经被这里 `drop` 掉了。
+    ///
+    /// 所以这种情况只登记 [`ProcessControlBlock::reap_pending`]，真正摘表交给
+    /// 任务自己在退出路径的最后一步做（[`finish_exit`]）。同一路保护也覆盖了
+    /// "父进程回收得比线程自己退出还早"以及"reaper 扫到还没离场的 task"。
     pub fn reap(&mut self, pid: Pid) -> usize {
+        let Some(pcb) = self.processes.get(&pid).cloned() else {
+            return 0;
+        };
+        {
+            let mut guard = pcb.lock();
+            if !guard.task_gone {
+                guard.reap_pending = true;
+                return 0;
+            }
+        }
+        self.reap_now(pid)
+    }
+
+    /// Unconditional removal, used once [`ProcessControlBlock::task_gone`] is set.
+    fn reap_now(&mut self, pid: Pid) -> usize {
         let Some(pcb) = self.processes.remove(&pid) else {
             return 0;
         };
@@ -1432,10 +1491,15 @@ impl ProcessManager {
     /// Threads are not children: `wait4()` waits for processes, so a group's
     /// own threads must not make it look like it has children (otherwise
     /// `wait4()` would block forever instead of returning `ECHILD`).
+    ///
+    /// 阶段 5（exit / reap 竞态）：已经把退出状态交出去的僵尸
+    /// （[`ProcessControlBlock::reap_pending`]）不算，否则 `wait4()` 会在"状态
+    /// 已经报告过、PCB 还等着自己的任务离场"的窗口里又等一个不可能再来的
+    /// 通知。
     pub fn has_children(&self, pid: Pid) -> bool {
         for (_, pcb) in &self.processes {
             let guard = pcb.lock();
-            if guard.ppid == pid && guard.tgid == guard.pid {
+            if guard.ppid == pid && guard.tgid == guard.pid && !guard.reap_pending {
                 return true;
             }
         }
@@ -1583,10 +1647,14 @@ pub fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_s
 ///    那条路径本来就该当作"组已死"处理。）
 /// 2. [`mark_exited`] 记录状态、过继孤儿并唤醒父进程（对线程来说 `ppid` 就是
 ///    父进程的 TGID，所以线程退出同样能唤醒真正在 `wait4()` 的父进程）；
-/// 3. 线程（`pid != tgid`）不可被 `wait4()`，所以立刻回收自己的 PCB；
-///    leader 若还有线程活着，就保持僵尸状态（它保存着退出码），由最后一个
-///    线程收尾；
-/// 4. 整个组都死光后跑回收器：init 名下的僵尸（除了正在退出的这个）立即回收。
+/// 3. 线程（`pid != tgid`）不可被 `wait4()`，所以它自己负责把自己的 PCB 从
+///    进程表里摘掉；leader 若还有线程活着，就保持僵尸状态（它保存着退出码），由
+///    最后一个线程收尾；
+/// 4. 整个组都死光后跑回收器：init 名下的僵尸（除了正在退出的这个）立即回收；
+/// 5. **最后**才调用 [`finish_exit`]：置位 `task_gone` 并把 PCB 交出去。在这之前
+///    任何 [`ProcessManager::reap`] 都只能登记 `reap_pending` —— 因为本任务还在
+///    运行，还要用这张 PCB（这就是"`exit_group()` 提前宣布死亡"与"父进程回收"
+///    之间的竞态，见 [`ProcessManager::reap`] 的说明）。
 ///
 /// 调用点：`task::exit_current_and_run_next*()`，即 `sys_exit`、
 /// `sys_exit_group`（通过 [`request_group_exit`] 标记 leader 后再走到这里）和
@@ -1623,18 +1691,18 @@ pub fn on_process_exit(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, ex
     if pid == INIT_PID {
         // Init never exits; if it ever did there would be nobody to adopt its
         // children, and this path must not try to reap itself.
+        finish_exit(pcb);
         return;
     }
 
-    // Step 3a: a thread is not waitable -- nobody would ever reap it, and its
-    // task is this very task, which `axtask::exit()` is about to drop.
+    // Step 3a: a thread is not waitable -- nobody would ever wait for it, so it
+    // owns the last reference to its PCB and frees it itself (step 5).
     if tgid != pid {
-        process_manager().lock().reap(pid);
         crate::trace_log!(
-            "exit: thread tid{} reaped itself ({} pcb(s) left), {} thread(s) in group",
+            "exit: thread tid{} is leaving ({} thread(s) left in group {}), its own task frees the pcb",
             pid,
-            process_manager().lock().count(),
-            remaining
+            remaining,
+            tgid
         );
         if remaining == 0 {
             // The last thread of the group is gone: the leader's zombie just
@@ -1647,6 +1715,7 @@ pub fn on_process_exit(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, ex
                 reaped
             );
         }
+        finish_exit(pcb);
         return;
     }
 
@@ -1659,6 +1728,7 @@ pub fn on_process_exit(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, ex
             tgid,
             remaining
         );
+        finish_exit(pcb);
         return;
     }
 
@@ -1675,6 +1745,50 @@ pub fn on_process_exit(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, ex
         adopted,
         threads,
         process_manager().lock().count()
+    );
+
+    // Step 5: hand the PCB over (this is what makes it collectable at all).
+    finish_exit(pcb);
+}
+
+/// Hand the PCB of the exiting task over to the reaper.
+///
+/// 阶段 5（exit / reap 竞态）：退出路径的**最后一步**（紧接着就是
+/// `axtask::exit()`）。这里才置位 [`ProcessControlBlock::task_gone`]，意思是
+/// "本任务的事情全做完了，此后不会再访问这张 PCB"。
+///
+/// 在此之前 [`ProcessManager::reap`] 一律拒绝把这张 PCB 从进程表里摘掉，只会
+/// 记下 [`ProcessControlBlock::reap_pending`]：`exit_group()` 会提前把 leader
+/// 标成 `Exited`（好让卡在阻塞系统调用上的线程不至于让父进程的 `wait4()` 永久
+/// 挂起），所以父进程完全可能在本任务还在 `exit_group()` 里面时就认领了退出
+/// 状态。那时摘表会让本任务回到内核态后 `current_pcb()` 查不到自己 —— 正是
+/// "跑大量测试时偶发 panic"的那类竞态。
+///
+/// 三条规则：
+///
+/// * 线程（`tgid != pid`）永远不会被 `wait4()` 报告，所以它必须自己回收自己的
+///   PCB，否则每次 `pthread_exit()` 都会漏一张；
+/// * leader 的僵尸是 `wait4()` 的回报对象，默认留在表里等父进程回收；
+/// * 但如果它已经被认领过（`reap_pending`，状态早已报告给父进程），那就由本
+///   函数替父进程完成摘表，避免 PCB 泄漏、也避免同一个僵尸被报告两次。
+fn finish_exit(pcb: &Arc<Mutex<ProcessControlBlock>>) {
+    let (pid, is_leader, reap_pending) = {
+        let mut guard = pcb.lock();
+        guard.task_gone = true;
+        (guard.pid, guard.tgid == guard.pid, guard.reap_pending)
+    };
+
+    if is_leader && !reap_pending {
+        // Stay a zombie: `wait4()` still has to report this exit.
+        return;
+    }
+
+    let removed = process_manager().lock().reap(pid);
+    crate::trace_log!(
+        "exit: tid{} handed over its pcb (claimed earlier={}, removed={})",
+        pid,
+        reap_pending,
+        removed
     );
 }
 
@@ -1723,7 +1837,7 @@ pub fn register_child_of_leader(tgid: Pid, child_pid: Pid) {
     }
 }
 
-/// Ask every thread of the thread group `tgid` to leave user mode for good.
+/// Ask every thread of the current thread group to leave user mode for good.
 ///
 /// This is what `sys_exit_group()` (libc's `exit()`) calls. It
 /// 1. marks the group ([`ThreadGroup::request_exit`]); every thread of the group
@@ -1738,12 +1852,25 @@ pub fn register_child_of_leader(tgid: Pid, child_pid: Pid) {
 /// `mark_exited` is idempotent, so the leader may record its own status again
 /// when its exit path reaches [`on_process_exit`].
 ///
+/// 阶段 5（exit / reap 竞态）：`caller` 是发起 `exit_group()` 的那个线程自己的
+/// PCB，线程组和退出码都从它身上取，**不再**按 `tgid` 去进程表里找 leader：
+///
+/// * 发起者一定活着（它正在执行这个系统调用），所以线程组 `Arc` 一定拿得到；
+///   旧写法一旦 leader 的 PCB 已被父进程回收（`exit_group()` 会把组清空，
+///   父进程的 `wait4()` 于是立刻可以回收 leader），worker 线程的
+///   `exit_group()` 就会静默变成空操作，组里其它线程继续跑，进程永远不死。
+/// * leader 的 PCB 仍可能已经在表里消失，那只是说明状态早就报告给父进程了，
+///   不需要（也不能）再标一次。
+///
 /// Returns the number of threads that still have to die (for logging).
-pub fn request_group_exit(tgid: Pid, exit_code: i32) -> usize {
-    let Some(leader) = process_manager().lock().get(tgid) else {
-        return 0;
+pub fn request_group_exit(
+    caller: &Arc<Mutex<ProcessControlBlock>>,
+    exit_code: i32,
+) -> usize {
+    let (tgid, group, is_leader) = {
+        let guard = caller.lock();
+        (guard.tgid, guard.thread_group.clone(), guard.tgid == guard.pid)
     };
-    let group = leader.lock().thread_group.clone();
     let alive = {
         let mut tg = group.lock();
         let alive = tg.threads.len();
@@ -1751,7 +1878,13 @@ pub fn request_group_exit(tgid: Pid, exit_code: i32) -> usize {
         alive
     };
 
-    mark_exited(&leader, exit_code, 0);
+    if is_leader {
+        mark_exited(caller, exit_code, 0);
+    } else if let Some(leader) = process_manager().lock().get(tgid) {
+        // Mark the leader so `wait4()` sees a zombie; a missing leader just
+        // means its status was already consumed by the parent.
+        mark_exited(&leader, exit_code, 0);
+    }
 
     crate::trace_log!(
         "exit_group: tgid{} requested exit code={}, {} thread(s) to stop",
@@ -1894,22 +2027,15 @@ pub fn create_init_process(
                 MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER,
                 true,
             )?;
-            #[cfg(target_arch = "riscv64")]
-            let sigreturn_code: [u8; 8] = [
-                0x93, 0x08, 0xb0, 0x08, // li a7, 139
-                0x73, 0x00, 0x00, 0x00, // ecall
-            ];
-            #[cfg(target_arch = "loongarch64")]
-            let sigreturn_code: [u8; 8] = [
-                0x0b, 0x2c, 0x82, 0x14, // addi.d $a7 ($r11), $zero, 139
-                0x00, 0x00, 0x2b, 0x00, // syscall 0
-            ];
-            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-            let sigreturn_code: [u8; 8] = [0; 8];
-            aspace.write(layout::sigtrampoline(), &sigreturn_code)?;
+            // 跳板机器码由架构层提供**唯一**一份（`crate::trap::sigreturn_trampoline`）。
+            // 以前这里、`test_elf_runner.rs` 和 `syscall.rs` 的 `execve` 里
+            // 各抄了一份，其中 `execve` 那份写死了 RISC-V 字节 —— 龙芯上任何
+            // 走 `execve` + 信号处理函数（`SA_RESTORER`）的程序都会在跳板里
+            // 执行 RISC-V 指令而 SIGILL。
+            aspace.write(layout::sigtrampoline(), &crate::trap::sigreturn_trampoline())?;
 
             // Initialize trap context in user space
-            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            #[cfg(has_user_trap)]
             {
                 let trap_ctx = crate::trap::TrapContext::app_init_context(
                     entry_point.as_usize(),
@@ -1949,6 +2075,12 @@ pub fn create_init_process(
         state: ProcessState::Ready,
         exit_code: 0,
         exit_signal: 0,
+        // Init is kernel-resident: it has no task of its own, so nothing can
+        // ever be running on its PCB. That makes it collectable in principle
+        // (nobody ever reaps it, but the flag also tells `finish_exit`'s
+        // reaping rule the truth).
+        task_gone: true,
+        reap_pending: false,
         aspace: Arc::new(Mutex::new(aspace)),
         user_stack_base: VirtAddr::from_usize(
             layout::user_stack_top().as_usize() - layout::USER_STACK_SIZE

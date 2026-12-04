@@ -41,6 +41,10 @@ case "$ARCH" in
         kernel="$ROOT/kernel-la"
         fs_img="${FS_IMG:-$ROOT/sdcard-la.img}"
         aux_img="${AUX_IMG:-$ROOT/disk-la-extra.img}"
+        # LoongArch `virt` exposes virtio over PCI, not virtio-mmio. Do not
+        # attach these devices to `virtio-mmio-bus.N`: that bus only exists on
+        # the MMIO transport and QEMU would abort with
+        # "Bus 'virtio-mmio-bus.0' not found". Let QEMU auto-assign PCI slots.
         exec_cmd=(
             qemu-system-loongarch64
             -machine virt
@@ -49,7 +53,7 @@ case "$ARCH" in
             -nographic
             -smp "$SMP"
             -drive "file=$fs_img,if=none,format=raw,id=x0"
-            -device virtio-blk-pci,drive=x0,bus=virtio-mmio-bus.0
+            -device virtio-blk-pci,drive=x0
             -no-reboot
             -device virtio-net-pci,netdev=net0
             -netdev user,id=net0,hostfwd=tcp::5555-:5555,hostfwd=udp::5555-:5555
@@ -58,7 +62,7 @@ case "$ARCH" in
         if [[ -f "$aux_img" ]]; then
             exec_cmd+=(
                 -drive "file=$aux_img,if=none,format=raw,id=x1"
-                -device virtio-blk-pci,drive=x1,bus=virtio-mmio-bus.1
+                -device virtio-blk-pci,drive=x1
             )
         fi
         ;;

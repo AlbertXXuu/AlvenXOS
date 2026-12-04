@@ -14,8 +14,14 @@ package = "axplat-loongarch64-qemu-virt"        # str
 max-cpu-num = 1                       # uint
 # Base address of the whole physical memory.
 phys-memory-base = 0x8000_0000        # uint
-# Size of the whole physical memory. (128M)
-phys-memory-size = 0x800_0000         # uint
+# Size of the whole physical memory. (1 GiB)
+#
+# Must match the `-m` value QEMU is started with (`compat/tools/run-system-qemu.sh`
+# uses `-m 1G`, the same as the RISC-V platform config).  At the previous 128 MiB
+# the kernel heap was exhausted as soon as a dynamically linked test cached
+# `libc.so.6` (13.7 MiB) in the filesystem overlay:
+#   panicked at library/alloc/src/alloc.rs: memory allocation of 13770312 bytes failed
+phys-memory-size = 0x4000_0000        # uint
 # Base physical address of the kernel image.
 kernel-base-paddr = 0x8000_0000       # uint
 

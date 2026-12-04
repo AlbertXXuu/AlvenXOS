@@ -4,9 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# Bus selection is per-architecture and is supplied by
+# compat/tools/build_runner.sh as `axstd/bus-mmio` or `axstd/bus-pci`.
+# Do not hard-code `bus-mmio` here: it would also be enabled for the
+# LoongArch64 PCI build and axdriver would silently probe the empty MMIO bus.
 axstd = { path = "../../arceos/ulib/axstd", features = [
     "defplat",
-    "bus-mmio",
     "alloc",
     "fs",
     "myfs",

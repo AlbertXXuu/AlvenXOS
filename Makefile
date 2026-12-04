@@ -101,6 +101,15 @@ suite-all:
 run-system:
 	@"$(RUN_SYSTEM)" "$(arch)"
 
+# 双架构一致性检查：静态规则 + 两个架构各构建一遍（`src/arch_contract.rs`
+# 的编译期契约在这里把关）。加 `--run` 版会再跑两个架构的 QEMU 全量并与
+# compat/tools/arch-baseline.tsv 比对。
+check-dual:
+	@"$(ROOT)/compat/tools/check-dual-arch.sh"
+
+check-dual-run:
+	@"$(ROOT)/compat/tools/check-dual-arch.sh" --run
+
 clean:
 	@rm -f "$(ROOT)"/kernel-rv "$(ROOT)"/kernel-la "$(ROOT)"/kernel-la.elf "$(ROOT)"/kernel-la-patched.elf
 	@rm -f "$(ROOT)"/sdcard-rv.img "$(ROOT)"/sdcard-la.img
@@ -183,4 +192,5 @@ docker:
 
 .PHONY: all kernel-rv kernel-la build-kernel build-suites-rv build-suites-la disk-rv disk-la disk-images \
         suite suite-all run-system clean run-rv run-la info docker kernel-rv-patched docker-run-rv \
+        check-dual check-dual-run \
         download-img-rv download-img-la

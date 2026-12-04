@@ -15,8 +15,9 @@ use alloc::format;
 /// 4. Spawns a task to execute the binary
 /// 5. Waits for completion and returns the exit code
 ///
-/// Only available on RISC-V (requires trap module).
-#[cfg(target_arch = "riscv64")]
+/// Only available on architectures with a real user-mode trap implementation
+/// (`has_user_trap`: RISC-V and LoongArch64 today).
+#[cfg(has_user_trap)]
 pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: &str) -> i32 {
     use crate::process::{self, ProcessState, layout};
     use crate::trap::TrapContext;
@@ -78,12 +79,6 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
 
     let page_table_root = aspace.page_table_root().as_usize() as u64;
 
-    // TEMP-DBG: 打印初始 entry/sp，确认 brk 的 sp 为什么会跑到 trap_ctx 页
-    axlog::warn!(
-        "[dbg] test={} entry={:#x} sp={:#x} heap={:#x}",
-        test_name, entry_point.as_usize(), user_sp.as_usize(), heap_base.as_usize()
-    );
-
     use axhal::paging::MappingFlags;
 
     // Unmap any existing mappings at trap_context_base and sigtrampoline
@@ -102,19 +97,8 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
     if aspace.map_alloc(layout::sigtrampoline(), 4096, MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER, true).is_err() {
         return 1;
     }
-    #[cfg(target_arch = "riscv64")]
-    let sigreturn_code: [u8; 8] = [
-        0x93, 0x08, 0xb0, 0x08, // li a7, 139
-        0x73, 0x00, 0x00, 0x00, // ecall
-    ];
-    #[cfg(target_arch = "loongarch64")]
-    let sigreturn_code: [u8; 8] = [
-        0x0b, 0x2c, 0x82, 0x14, // addi.d $a7 ($r11), $zero, 139
-        0x00, 0x00, 0x2b, 0x00, // syscall 0
-    ];
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-    let sigreturn_code: [u8; 8] = [0; 8];
-    if aspace.write(layout::sigtrampoline(), &sigreturn_code).is_err() {
+    // 跳板字节来自架构层（唯一一份）。
+    if aspace.write(layout::sigtrampoline(), &crate::trap::sigreturn_trampoline()).is_err() {
         return 1;
     }
 
@@ -148,6 +132,11 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
         state: ProcessState::Ready,
         exit_code: 0,
         exit_signal: 0,
+        // 阶段 5（退出/回收竞态）：测试进程的任务还在下面才创建，摘表权归它自己
+        // （见 `process::finish_exit`）；父进程/runner 提前回收只会登记
+        // `reap_pending`。
+        task_gone: false,
+        reap_pending: false,
         aspace: Arc::new(Mutex::new(aspace)),
         user_stack_base: VirtAddr::from_usize(
             layout::user_stack_top().as_usize() - layout::USER_STACK_SIZE
@@ -194,15 +183,39 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
     //
     // The timeout is only a safety net for a hanging test (e.g. an endless
     // loop); it relies on the timer interrupt to wake this task up.
+    //
+    // 注意：条件必须**在 wait queue 锁之外**求值。
+    // `WaitQueue::wait_timeout_until(.., cond)` 会在持有队列 `SpinNoIrq`（并
+    // 关抢占）的情况下调用 `cond`，而 `pcb` 用的是 `axsync::Mutex` —— 一个
+    // **睡眠锁**（`RawMutex::lock()` 被占用时会走 `wq.wait_until` 再套一层
+    // `blocked_resched`）。于是 `preempt_disable_count` 变成 2(外层) + 2(内层)
+    // = 4，直接命中 `assert!(curr.can_preempt(2))`：
+    //
+    //   panicked: assertion failed: curr.can_preempt(2)   (axtask/run_queue.rs)
+    //
+    // 所以这里改成"先查条件、再短暂等待"的循环：`on_process_exit()` 的
+    // `notify_one()` 仍然会立刻唤醒我们，10ms 只是条件漏检时的兜底轮询。
     let timeout = core::time::Duration::from_secs(30);
     let wait_queue = pcb.lock().wait_queue.clone();
-    let timed_out = wait_queue.wait_timeout_until(timeout, || {
+    let deadline = axhal::time::wall_time() + timeout;
+    let mut timed_out = true;
+    loop {
         // 阶段 5：测试进程可能开了线程。只有 leader 退出**且**线程组已清空，
         // 这个测试才算真正跑完（`exit_group()` 会立刻清空列表，所以 libc 的
         // `exit()` 不会因此多等）。
-        let guard = pcb.lock();
-        guard.state == ProcessState::Exited && guard.thread_group.lock().is_empty()
-    });
+        let done = {
+            let guard = pcb.lock();
+            guard.state == ProcessState::Exited && guard.thread_group.lock().is_empty()
+        };
+        if done {
+            timed_out = false;
+            break;
+        }
+        if axhal::time::wall_time() >= deadline {
+            break;
+        }
+        wait_queue.wait_timeout(core::time::Duration::from_millis(10));
+    }
 
     let exit_code = if timed_out {
         let pcb_guard = pcb.lock();
@@ -253,8 +266,9 @@ pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: 
     exit_code
 }
 
-/// Fallback for non-RISC-V: run_elf_test returns -1 (not supported)
-#[cfg(not(target_arch = "riscv64"))]
+/// Fallback for architectures without a user-mode trap implementation:
+/// `run_elf_test` returns -1 (not supported).
+#[cfg(not(has_user_trap))]
 pub fn run_elf_test(
     _elf_data: &[u8],
     _test_name: &str,

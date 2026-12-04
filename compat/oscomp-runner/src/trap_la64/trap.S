@@ -220,6 +220,14 @@ oscomp_trap_entry:
     LDD     $t2, 32
     csrwr   $t1, LA_CSR_ERA
     csrwr   $t2, LA_CSR_PRMD
+    # `RESTORE_FPRS` reads the frame through `$a0` (the register `__restore`
+    # uses), but `$a0` is caller-saved and the `bl` above clobbered it: put the
+    # frame base back before touching the FP file.
+    #
+    # Symptom when this is missing and the FPU is enabled: the first
+    # `fld.d $f0, $a0, 312` faults with `badv = 0x138` (312), a "page invalid
+    # on load" exception raised from inside the trap entry itself.
+    move    $a0, $sp
     RESTORE_FPRS
     LDD     $ra,  1
     LDD     $tp,  4
@@ -293,7 +301,13 @@ oscomp_trap_entry:
 .globl __restore
 __restore:
     # The next user-mode trap must find this frame again.
-    csrwr   $a0, KSAVE_KSP
+    #
+    # `csrwr rd, csr` *exchanges* rd and the CSR, so writing KSAVE_KSP from
+    # `$a0` directly would clobber the frame base with the previous KSAVE_KSP
+    # value (0 on the first return).  Keep the base in `$a0` and use `$t3`,
+    # which is restored from the frame below, as the scratch register.
+    move    $t3, $a0
+    csrwr   $t3, KSAVE_KSP
     # Install the user page table and drop stale translations.
     csrwr   $a1, LA_CSR_PGDL
     invtlb  0x00, $zero, $zero

@@ -9,6 +9,36 @@
 /// Scheduling tick period: 100 Hz => 10 ms.
 pub const TICK_INTERVAL_NANOS: u64 = 10_000_000;
 
+/// Encodes a periodic `TCFG` value for `ticks` timer counts.
+///
+/// Bit 0 = `En` (enable), bit 1 = `Periodic`, `TCFG[63:2]` = `InitVal >> 2`.
+/// The register therefore stores the count **directly** (the `>> 2` is already
+/// part of the field layout, exactly like
+/// `loongArch64::register::tcfg::set_init_val` which writes `val >> 2` at bit 2).
+/// Shifting the tick count left by two would program a period four times too
+/// long — the timer still fires, the guest clock just crawls (that bug made the
+/// 10 ms tick arrive every ~590 µs of *guest* time while 40 ms of real time
+/// passed).
+///
+/// `ticks` smaller than 4 cannot be represented (the field has a granularity of
+/// 4 counts), so it is clamped to 4.
+#[cfg(target_arch = "loongarch64")]
+const fn encode_tcfg(ticks: usize) -> usize {
+    let ticks = if ticks < 4 { 4 } else { ticks };
+    (ticks & !0b11) | 0b11
+}
+
+// 把编码钉死在编译期：10 ms @ 100 MHz = 1_000_000 tick = 0xF_4240，
+// 编码后必须是 0xF_4243（`InitVal >> 2 = 0x3D090` 落在 [63:2]，低两位 = 使能|周期）。
+// 这条断言就是为了防止有人再把 `<< 2` 改回来。
+#[cfg(target_arch = "loongarch64")]
+const _: () = {
+    assert!(encode_tcfg(1_000_000) == 0xf_4243);
+    assert!(encode_tcfg(0) == 0b111); // < 4 被抬到 4
+    assert!(encode_tcfg(4) == 0b111);
+    assert!((encode_tcfg(1_000_000) & 0b11) == 0b11); // En + Periodic
+};
+
 /// Set the next timer trigger, [`TICK_INTERVAL_NANOS`] from now.
 ///
 /// The delta is converted with the platform's own tick frequency (instead of a
@@ -29,9 +59,9 @@ pub fn set_next_trigger() {
         // "tick every 10 ms" behaviour the rest of the kernel expects, and it
         // keeps firing while a syscall or the idle task blocks, which a
         // one-shot timer armed from the trap handler would also do but with
-        // one extra CSR write per tick.
-        let ticks = axhal::time::nanos_to_ticks(TICK_INTERVAL_NANOS).max(1);
-        let tcfg = (ticks << 2) | 0b11;
+        // one extra CSR write per tick.  See [`encode_tcfg`].
+        let ticks = axhal::time::nanos_to_ticks(TICK_INTERVAL_NANOS) as usize;
+        let tcfg = encode_tcfg(ticks);
         unsafe { core::arch::asm!("csrwr {0}, 0x41", inout(reg) tcfg => _) };
     }
 }
