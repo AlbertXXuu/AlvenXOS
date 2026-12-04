@@ -75,6 +75,7 @@ pub const SYS_PWRITE64:   usize = 68;
 pub const SYS_PREADV:     usize = 69;
 pub const SYS_PWRITEV:    usize = 70;
 pub const SYS_SENDFILE:   usize = 71;
+pub const SYS_COPY_FILE_RANGE: usize = 285;
 pub const SYS_PREADV2:    usize = 286;
 pub const SYS_PWRITEV2:   usize = 287;
 pub const SYS_OPENAT:     usize = 56;
@@ -426,6 +427,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         // Native LP64 supplies the complete offset in a3. The raw Linux ABI
         // reserves a4 for the high word and passes RWF flags in a5.
         SYS_SENDFILE    => sys_sendfile(args[0], args[1], args[2], args[3]),
+        SYS_COPY_FILE_RANGE => sys_copy_file_range(args[0], args[1], args[2], args[3], args[4], args[5] as u32),
         SYS_PREADV2    => sys_preadv2(args[0], args[1], args[2], args[3] as i64, args[5] as u32),
         SYS_PWRITEV2   => sys_pwritev2(args[0], args[1], args[2], args[3] as i64, args[5] as u32),
         SYS_OPENAT     => sys_openat(args[0], args[1], args[2], args[3]),
@@ -3028,6 +3030,126 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
     let next = pos + result.as_ref().copied().unwrap_or(0) as i64;
     write_user_bytes(&pcb.lock(), offset_ptr, &next.to_le_bytes())?;
     Ok(result? as isize)
+}
+
+fn copy_file_range_at(
+    input: &process::FdEntry,
+    output: &process::FdEntry,
+    source: u64,
+    target: u64,
+    count: usize,
+    limit: &memfs::FileSizeLimit,
+) -> AxResult<usize> {
+    if source.checked_add(count as u64).is_none() || target.checked_add(count as u64).is_none() {
+        return Err(LinuxError::EOVERFLOW.into());
+    }
+    let input_meta = input.file_metadata().ok_or(AxError::InvalidInput)?;
+    let output_meta = output.file_metadata().ok_or(AxError::InvalidInput)?;
+    let available = input_meta.size.saturating_sub(source);
+    let count = available.min(count as u64) as usize;
+    if target >= limit.bytes && limit.bytes != u64::MAX {
+        limit.exceeded.set(true);
+        return Err(LinuxError::EFBIG.into());
+    }
+    let count = limit.allowed(target, count)?;
+    let max_file_size = if output.fat_file.is_some() { u32::MAX as u64 } else { i64::MAX as u64 };
+    if target >= max_file_size {
+        return Err(LinuxError::EFBIG.into());
+    }
+    let count = (count as u64).min(max_file_size - target) as usize;
+    if input_meta.ino == output_meta.ino
+        && target + count as u64 > source
+        && target < source + count as u64
+    {
+        return Err(AxError::InvalidInput);
+    }
+    let count = crate::uaccess::clamp_rw_count(count);
+    let mut position = target;
+    sendfile_chunks(input, source, count, false, |data, _| {
+        let (written, end) = output.write_file_limited(Some(position), data, limit)?;
+        position = end;
+        Ok(written)
+    })
+}
+
+fn sys_copy_file_range(
+    in_fd: usize,
+    in_offset: usize,
+    out_fd: usize,
+    out_offset: usize,
+    count: usize,
+    flags: u32,
+) -> AxResult<isize> {
+    let input = fd_entry_of(in_fd)?;
+    let output = fd_entry_of(out_fd)?;
+    let pcb = current_pcb();
+    let read_offset = |pointer| -> AxResult<Option<u64>> {
+        if pointer == 0 { return Ok(None); }
+        let data = read_user_vec(&pcb.lock(), pointer, size_of::<i64>())?;
+        Ok(Some(u64::from_le_bytes(data.try_into().unwrap())))
+    };
+    let mut source = read_offset(in_offset)?;
+    let mut target = read_offset(out_offset)?;
+    if flags != 0 || [source, target].into_iter().flatten().any(|pos| pos > i64::MAX as u64) {
+        return Err(AxError::InvalidInput);
+    }
+    if matches!(input.kind, FdKind::Dir) || matches!(output.kind, FdKind::Dir) {
+        return Err(LinuxError::EISDIR.into());
+    }
+    if !matches!(input.kind, FdKind::File) || !matches!(output.kind, FdKind::File) {
+        return Err(AxError::InvalidInput);
+    }
+    if input.flags & (O_WRONLY | process::O_PATH) != 0
+        || output.flags & (O_APPEND | process::O_PATH) != 0
+        || output.flags & (O_WRONLY | O_RDWR) == 0
+    {
+        return Err(AxError::BadFileDescriptor);
+    }
+    if !input.file_system.same_as(&output.file_system) {
+        return Err(LinuxError::EXDEV.into());
+    }
+    output.check_attr_change()?;
+    require_file_write(&output)?;
+
+    let copied = with_file_size_limit(|limit| {
+        let copy = |src: &mut u64, dst: &mut u64| -> AxResult<usize> {
+            let copied = copy_file_range_at(&input, &output, *src, *dst, count, limit)?;
+            *src += copied as u64;
+            *dst += copied as u64;
+            Ok(copied)
+        };
+        match (source.as_mut(), target.as_mut()) {
+            (Some(src), Some(dst)) => copy(src, dst),
+            (Some(src), None) => copy(src, &mut output.offset.lock()),
+            (None, Some(dst)) => copy(&mut input.offset.lock(), dst),
+            (None, None) if Arc::ptr_eq(&input.offset, &output.offset) => {
+                let cursor = input.offset.lock();
+                // A shared cursor names the same nonempty range on both sides.
+                copy_file_range_at(&input, &output, *cursor, *cursor, count, limit)
+            }
+            (None, None) if Arc::as_ptr(&input.offset) < Arc::as_ptr(&output.offset) => {
+                copy(&mut input.offset.lock(), &mut output.offset.lock())
+            }
+            (None, None) => {
+                let mut destination = output.offset.lock();
+                copy(&mut input.offset.lock(), &mut destination)
+            }
+        }
+    })?;
+    if copied != 0 {
+        let write_offset = |pointer, offset: Option<u64>| -> AxResult {
+            if let Some(offset) = offset {
+                write_user_bytes(&pcb.lock(), pointer, &offset.to_le_bytes())?;
+            }
+            Ok(())
+        };
+        // Attempt both copy-outs even if the first offset is read-only.
+        let source_result = write_offset(in_offset, source);
+        let target_result = write_offset(out_offset, target);
+        source_result?;
+        target_result?;
+    }
+    Ok(copied as isize)
 }
 
 /// sys_read: Read from a file descriptor.
