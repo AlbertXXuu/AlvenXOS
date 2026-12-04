@@ -458,30 +458,23 @@ impl Suite<'_> {
         // The stock umbrella script also visits helper and security regression
         // executables. Select reviewed conformance cases by actual basename.
         let selected = option_env!("ALVENX_LTP_CASES").unwrap_or(DEFAULT_LTP);
-        let cases: Vec<_> = selected
-            .split(',')
-            .filter_map(|entry| {
-                let (name, seconds) = entry.split_once(':')?;
-                if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                {
-                    return None;
-                }
-                let timeout = seconds.parse::<u64>().ok()?;
-                (timeout != 0).then_some((name, timeout))
-            })
-            .collect();
-        for (case, _) in &cases {
-            plan(case);
-        }
-        cases.iter().all(|(case, seconds)| {
-            self.direct(
-                case,
-                &format!("ltp/testcases/bin/{case}"),
-                &[],
-                self.root,
-                *seconds,
-                true,
-            )
+        // Plain "name:seconds" selects an ELF. A named invocation can include
+        // arguments, e.g. "isolation=sem_nstest -m unshare:60".
+        let cases: Vec<_> = selected.split(',').filter_map(|entry| {
+            let (spec, seconds) = entry.rsplit_once(':')?;
+            let seconds = seconds.parse::<u64>().ok()?;
+            let (label, command) = spec.split_once('=').unwrap_or((spec,spec));
+            let mut words = command.split_ascii_whitespace();
+            let executable = words.next()?;
+            let valid_name = |name: &str| !name.is_empty()
+                && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+            if seconds == 0 || !valid_name(label) || !valid_name(executable) { return None; }
+            Some((label, executable, words.collect::<Vec<_>>(), seconds))
+        }).collect();
+        for (label, _, _, _) in &cases { plan(label); }
+        cases.iter().all(|(label, executable, args, seconds)| {
+            self.direct(label, &format!("ltp/testcases/bin/{executable}"), args,
+                self.root, *seconds, true)
         })
     }
 
