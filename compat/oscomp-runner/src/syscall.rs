@@ -2083,6 +2083,7 @@ fn sys_mmap(
     };
 
     // Validate and stage the file before replacing any existing mapping.
+    let mut anonymous_may_write = true;
     let mut mapping_write = None;
     let mut shared_file = None;
     let mut mapped_file = None;
@@ -2095,7 +2096,8 @@ fn sys_mmap(
             return Err(AxError::PermissionDenied);
         }
         if matches!(entry.kind, FdKind::Char(node) if node.name == "zero") {
-            // Every /dev/zero mmap installs a fresh zero-initialized mapping.
+            // The pages are anonymous but the open mode still caps shared mprotect.
+            anonymous_may_write = entry.flags & O_RDWR != 0;
         } else if matches!(entry.kind, FdKind::File) {
             offset.checked_add(aligned_length).ok_or(LinuxError::EOVERFLOW)?;
             mapped_file = Some((entry.file_system.mapping_device(), entry.file_metadata().map_or(0, |m| m.ino),
@@ -2188,7 +2190,7 @@ fn sys_mmap(
             aspace.prefault_shared(start, aligned_length);
         }
     } else if shared {
-        aspace.map_shared(start, aligned_length, map_flags)?;
+        aspace.map_shared_range(start, aligned_length, map_flags, Arc::new(axmm::SharedPages::new()), 0, anonymous_may_write)?;
     } else {
         aspace.map_alloc(start, aligned_length, map_flags, file.is_some())?;
     }
