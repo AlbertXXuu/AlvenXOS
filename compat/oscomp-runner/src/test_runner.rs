@@ -126,7 +126,7 @@ const DEFAULT_LTP: &str = concat!(
     "mmap13:90,mmap17:90,mmap20:90,munmap01:90,munmap03:90,madvise01:90,",
     "madvise02:90,madvise03:90,mincore02:90,mincore03:90,mincore04:90,mlock01:90,",
     "mlock02:90,mlock05:90,mlock201:90,mlock202:90,mlock203:90,munlock01:90,",
-    "munlock02:90,",
+    "munlock02:90,mremap01:120,mremap02:90,mremap03:90,mremap04:90,mremap05:90,",
     // Official System V IPC namespace invocations, with a stable label per argument set.
     "shmnstest_none=shmnstest -m none:60,shmnstest_clone=shmnstest -m clone:60,",
     "shmnstest_unshare=shmnstest -m unshare:60,shmem_2nstest_none=shmem_2nstest -m none:60,",
