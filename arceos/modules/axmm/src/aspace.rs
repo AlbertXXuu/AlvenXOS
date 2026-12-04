@@ -6,7 +6,7 @@ use core::fmt;
 use axerrno::{AxError, AxResult, ax_err};
 use axalloc::global_allocator;
 use axhal::mem::phys_to_virt;
-use axhal::paging::{MappingFlags, PageSize, PageTable};
+use axhal::paging::{MappingFlags, PageSize, PageTable, PagingError};
 use axhal::trap::PageFaultFlags;
 use memory_addr::{
     MemoryAddr, PAGE_SIZE_4K, PageIter4K, PhysAddr, VirtAddr, VirtAddrRange, is_aligned_4k,
@@ -423,13 +423,14 @@ impl AddrSpace {
         Ok(())
     }
 
-    /// Resizes a user mapping, optionally relocating it within a free range.
+    /// Resizes a user mapping, optionally relocating it or replacing a target range.
     pub fn remap(
         &mut self,
         old: VirtAddrRange,
         new_size: usize,
         in_place: Option<VirtAddrRange>,
         move_area: Option<VirtAddrRange>,
+        fixed: Option<VirtAddrRange>,
     ) -> AxResult<VirtAddr> {
         let area = self.areas.find(old.start).ok_or(AxError::BadAddress)?;
         let flags = area.flags();
@@ -448,16 +449,25 @@ impl AddrSpace {
             end = next.end();
         }
 
+        if (fixed.is_some() || new_size > old.size())
+            && self.locked_pages.range(old.start..old.end).next().is_some()
+        {
+            return Err(AxError::OperationNotSupported);
+        }
+        if let Some(target) = fixed {
+            if target.overlaps(old) {
+                return Err(AxError::InvalidInput);
+            }
+            self.move_mapping(old, target, flags, &backend, true)?;
+            return Ok(target.start);
+        }
+
         if new_size <= old.size() {
             if new_size < old.size() {
                 self.unmap(old.start + new_size, old.size() - new_size)?;
             }
             return Ok(old.start);
         }
-        if self.locked_pages.range(old.start..old.end).next().is_some() {
-            return Err(AxError::OperationNotSupported);
-        }
-
         if let Some(range) = in_place {
             let tail = VirtAddrRange { start: old.end, end: range.end };
             if !self.areas.overlaps(tail) {
@@ -472,32 +482,38 @@ impl AddrSpace {
             .find_free_area(limit.start, new_size, limit)
             .filter(|addr| addr.checked_add(new_size).is_some_and(|end| end <= limit.end))
             .ok_or(AxError::NoMemory)?;
-        self.move_mapping(old, new_start, new_size, flags, &backend)?;
+        let target = VirtAddrRange::from_start_size(new_start, new_size);
+        self.move_mapping(old, target, flags, &backend, false)?;
         Ok(new_start)
     }
 
     fn move_mapping(
         &mut self,
         old: VirtAddrRange,
-        new_start: VirtAddr,
-        new_size: usize,
+        target: VirtAddrRange,
         flags: MappingFlags,
         backend: &Backend,
+        replace: bool,
     ) -> AxResult {
-        let relocated = backend.relocated(old.start, new_start, new_size)?;
-        self.map_with_backend(new_start, new_size, flags, relocated.clone())?;
+        let kept = VirtAddrRange::from_start_size(old.start, old.size().min(target.size()));
+        let relocated = backend.relocated(old.start, target.start, target.size())?;
+        if replace {
+            self.prepare_replacement(old, kept, target, backend)?;
+            self.unmap(target.start, target.size())?;
+        }
+        self.map_with_backend(target.start, target.size(), flags, relocated.clone())?;
 
-        // Map the same frames at the destination first. If page table allocation
-        // fails, removing the staging mapping drops only its own references.
+        // Install aliases before releasing the source. A failed movable
+        // allocation drops only the new aliases and leaves the source usable.
         let mapped = {
             let mut cursor = self.pt.cursor();
-            backend.for_each_resident(old, |page| {
+            backend.for_each_resident(kept, |page| {
                 let (frame, flags, PageSize::Size4K) =
                     cursor.query(page).map_err(|_| AxError::BadState)?
                 else {
                     return Err(AxError::BadState);
                 };
-                let new_page = new_start + (page - old.start);
+                let new_page = target.start + (page - old.start);
                 cursor
                     .map(new_page, frame, PageSize::Size4K, flags)
                     .map_err(|_| AxError::NoMemory)?;
@@ -512,23 +528,81 @@ impl AddrSpace {
             })
         };
         if let Err(error) = mapped {
-            self.unmap(new_start, new_size)?;
+            self.unmap(target.start, target.size())?;
             return Err(error);
         }
 
         let compressed: Vec<_> = self
             .compressed_pages
-            .in_range(old)
+            .in_range(kept)
             .filter_map(|page| {
                 let offset = page - old.start;
                 self.compressed_pages.get(page).map(|data| (offset, data.clone()))
             })
             .collect();
         for (offset, data) in compressed {
-            self.compressed_pages.insert(new_start + offset, data);
+            self.compressed_pages.insert(target.start + offset, data);
         }
         self.unmap(old.start, old.size())?;
         Ok(())
+    }
+
+    fn prepare_replacement(
+        &mut self,
+        old: VirtAddrRange,
+        kept: VirtAddrRange,
+        target: VirtAddrRange,
+        backend: &Backend,
+    ) -> AxResult {
+        for area in self.areas.iter().filter(|area| area.va_range().overlaps(target)) {
+            if !area.flags().contains(MappingFlags::USER)
+                || matches!(area.backend(), Backend::Linear { .. })
+            {
+                return Err(AxError::PermissionDenied);
+            }
+            let part = VirtAddrRange {
+                start: target.start.max(area.start()),
+                end: target.end.min(area.end()),
+            };
+            area.backend().for_each_resident(part, |page| {
+                if matches!(self.pt.query(page), Ok((_, _, PageSize::Size4K))) {
+                    Ok(())
+                } else {
+                    Err(AxError::BadState)
+                }
+            })?;
+        }
+
+        // The cursor keeps intermediate tables for the address space's lifetime.
+        // Allocate any missing destination tables before removing mappings.
+        // A temporary supervisor-only leaf reserves the slots without exposing
+        // a user alias or retaining a reference to the source frame.
+        let mut cursor = self.pt.cursor();
+        backend.for_each_resident(old, |page| {
+            let (frame, _, PageSize::Size4K) =
+                cursor.query(page).map_err(|_| AxError::BadState)?
+            else {
+                return Err(AxError::BadState);
+            };
+            if !kept.contains(page) {
+                return Ok(());
+            }
+            let new_page = target.start + (page - kept.start);
+            match cursor.query(new_page) {
+                Ok((_, _, PageSize::Size4K)) => Ok(()),
+                Err(PagingError::NotMapped) => {
+                    cursor
+                        .map(new_page, frame, PageSize::Size4K, MappingFlags::READ)
+                        .map_err(|error| match error {
+                            PagingError::NoMemory => AxError::NoMemory,
+                            _ => AxError::BadState,
+                        })?;
+                    cursor.unmap(new_page).map_err(|_| AxError::BadState)?;
+                    Ok(())
+                }
+                _ => Err(AxError::BadState),
+            }
+        })
     }
 
     /// Inherits the parent's mappings in `[start, end)` during fork.

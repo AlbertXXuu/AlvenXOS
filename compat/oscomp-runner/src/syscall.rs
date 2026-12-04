@@ -2206,7 +2206,7 @@ fn sys_mmap(
     Ok(start.as_usize() as isize)
 }
 
-/// Resize a mapped range in place or move it to a free user address.
+/// Resize a mapped range in place or move it to a different user address.
 fn sys_mremap(
     addr: usize,
     old_size: usize,
@@ -2226,13 +2226,15 @@ fn sys_mremap(
     let old_size = mapping_length(old_size)?;
     let new_size = mapping_length(new_size)?;
     let old = user_mapping_range(addr, old_size).map_err(|_| AxError::BadAddress)?;
-    if flags & FIXED != 0 {
+    let fixed = if flags & FIXED != 0 {
         let target = user_mapping_range(new_addr, new_size)?;
         if target.overlaps(old) {
             return Err(AxError::InvalidInput);
         }
-        return Err(AxError::OperationNotSupported);
-    }
+        Some(target)
+    } else {
+        None
+    };
 
     let in_place = user_mapping_range(addr, new_size).ok();
     let arena = VirtAddrRange {
@@ -2243,15 +2245,20 @@ fn sys_mremap(
     let pcb = current_pcb();
     let guard = pcb.lock();
     let mut attachments = guard.shm_attachments.lock();
-    if new_size > old_size && attachments.overlaps(addr..old.end.as_usize()) {
+    if (new_size > old_size || fixed.is_some())
+        && attachments.overlaps(addr..old.end.as_usize())
+    {
         return Err(if move_area.is_some() {
             AxError::OperationNotSupported
         } else {
             AxError::NoMemory
         });
     }
-    let new_start = guard.aspace.lock().remap(old, new_size, in_place, move_area)?;
-    if new_size < old_size {
+    let mut aspace = guard.aspace.lock();
+    let new_start = aspace.remap(old, new_size, in_place, move_area, fixed)?;
+    if let Some(target) = fixed {
+        attachments.remove_range(target.start.as_usize()..target.end.as_usize(), guard.tgid as i32);
+    } else if new_size < old_size {
         attachments.remove_range(addr + new_size..old.end.as_usize(), guard.tgid as i32);
     }
     Ok(new_start.as_usize() as isize)
