@@ -370,7 +370,14 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
 
     let result = match sys_num {
         // Process management
-        SYS_CLONE      => sys_clone(args[0], args[1], args[2], args[3], args[4]),
+        SYS_CLONE      => {
+            // LoongArch Linux passes child_tid before tls in the legacy clone ABI.
+            #[cfg(target_arch = "loongarch64")]
+            let (tls, child_tid) = (args[4], args[3]);
+            #[cfg(not(target_arch = "loongarch64"))]
+            let (tls, child_tid) = (args[3], args[4]);
+            sys_clone(args[0], args[1], args[2], tls, child_tid)
+        }
         SYS_EXECVE     => sys_execve(args[0], args[1], args[2]),
         SYS_WAITPID    => sys_waitpid(args[0] as i32, args[1], args[2] as u32, args[3]),
         SYS_WAITID     => sys_waitid(args[0] as i32, args[1] as i32, args[2], args[3] as u32, args[4]),
