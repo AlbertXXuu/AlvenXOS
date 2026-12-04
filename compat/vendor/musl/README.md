@@ -4,4 +4,4 @@ The source archive is the unmodified [musl 1.2.5 release](https://musl.libc.org/
 
 RV64 builds use GNU make, Bash, Git and RISC-V Linux GCC/binutils to build a stripped shared musl for the LP64D ABI offline. Set `RISCV64_CROSS_COMPILE` to select another toolchain prefix. The default prefixes tried are `riscv64-linux-gnu-` and `riscv64-linux-musl-`. The executable runs in userspace and supplies musl's dynamic loader and shared libc.
 
-The RV64 build applies `scheduler-abi.patch` to the verified source before compiling. It forwards `sched_setscheduler`, `sched_getscheduler` and `sched_getparam` to the corresponding Linux system calls, preserving kernel return values and musl errno handling.
+The RV64 build applies `scheduler-abi.patch` to the verified source before compiling. It forwards `sched_setscheduler`, `sched_getscheduler`, `sched_setparam` and `sched_getparam` to the corresponding Linux system calls, preserving kernel return values and musl errno handling.
