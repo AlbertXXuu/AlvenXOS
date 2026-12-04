@@ -4,7 +4,7 @@ use core::sync::atomic::Ordering;
 
 use super::{
     current_pcb, fd_entry_of, read_user_vec, require_file_write, wait_for_io, with_file_size_limit,
-    with_pipe_space, write_stream_part, write_user_bytes,
+    with_pipe_space, write_file_transfer, write_stream_part, write_user_bytes,
 };
 use crate::process::{
     FdEntry, FdKind, MemPipe, O_APPEND, O_NONBLOCK, O_PATH, O_RDWR, O_WRONLY, PipeBuffer, PipeWrite,
@@ -210,8 +210,8 @@ fn splice_from_stream(
             };
         }
         let data = queue.peek_for_splice(count.min(MAX_BATCH))?;
-        let (written, end) = if let FdKind::Char(node) = output.kind {
-            (node.driver.write(&data)?, *pos)
+        let written = if let FdKind::Char(node) = output.kind {
+            node.driver.write(&data)?
         } else {
             if pos
                 .checked_add(data.len() as u64)
@@ -219,10 +219,9 @@ fn splice_from_stream(
             {
                 return Err(AxError::InvalidInput);
             }
-            output.write_file_limited(Some(*pos), &data, limit)?
+            write_file_transfer(output, pos, &data, limit)?
         };
         let wake_writers = queue.consume_for_splice(written, input.capacity());
-        *pos = end;
         drop(queue);
         if wake_writers {
             input.notify_writers();

@@ -2937,24 +2937,31 @@ fn with_file_size_limit<T>(operation: impl FnOnce(&memfs::FileSizeLimit) -> AxRe
     result
 }
 
+/// A splice can retry a short destination write while input remains available.
+fn write_file_transfer(output: &process::FdEntry, position: &mut u64, data: &[u8],
+                       limit: &memfs::FileSizeLimit) -> AxResult<usize> {
+    let mut written = 0;
+    while written < data.len() {
+        match output.write_file_limited(Some(*position), &data[written..], limit) {
+            Ok((0, _)) => break,
+            Ok((count, end)) => {
+                written += count;
+                *position = end;
+            }
+            Err(error) if written == 0 => return Err(error),
+            Err(_) => break,
+        }
+    }
+    Ok(written)
+}
+
 fn sendfile_to_file(input: &process::FdEntry, output: &process::FdEntry,
                     explicit: Option<u64>, count: usize, limit: &memfs::FileSizeLimit) -> AxResult<usize> {
     require_file_write(output)?;
     let transfer = |start, dest: &mut u64| {
         if *dest > (i64::MAX as u64).saturating_sub(count as u64) { return Err(AxError::InvalidInput); }
         sendfile_chunks(input, start, count, false, |data, _| {
-            // splice can retry a partial destination write with input still
-            // available. Preserve progress if the retry hits a limit or ENOSPC.
-            let mut copied = 0;
-            while copied < data.len() {
-                match output.write_file_limited(Some(*dest), &data[copied..], limit) {
-                    Ok((0, _)) => break,
-                    Ok((n, end)) => { copied += n; *dest = end; }
-                    Err(error) if copied == 0 => return Err(error),
-                    Err(_) => break,
-                }
-            }
-            Ok(copied)
+            write_file_transfer(output, dest, data, limit)
         })
     };
     if let Some(start) = explicit { return transfer(start, &mut output.offset.lock()); }
