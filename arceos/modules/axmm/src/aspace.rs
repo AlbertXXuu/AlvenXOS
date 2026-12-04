@@ -500,16 +500,25 @@ impl AddrSpace {
             end = next.end();
         }
 
-        if (fixed.is_some() || new_size > old.size())
-            && self.locked_pages.range(old.start..old.end).next().is_some()
-        {
-            return Err(AxError::OperationNotSupported);
-        }
         if let Some(target) = fixed {
             if target.overlaps(old) {
                 return Err(AxError::InvalidInput);
             }
+            let locked = self.locked_pages.range(old.start..old.end).count();
+            if locked != 0 {
+                let anonymous = matches!(&backend, Backend::Lazy {
+                    backing: LazyBacking::Anonymous, file: None, ..
+                });
+                if !anonymous || new_size != old.size() || locked != new_size / PAGE_SIZE_4K {
+                    return Err(AxError::OperationNotSupported);
+                }
+            }
             self.move_mapping(old, target, flags, &backend, true)?;
+            if locked != 0 {
+                // move_mapping keeps the same frames and removes the old virtual
+                // lock records. Charge their new addresses only after it commits.
+                self.record_locked_range(target);
+            }
             return Ok(target.start);
         }
 
@@ -518,6 +527,9 @@ impl AddrSpace {
                 self.unmap(old.start + new_size, old.size() - new_size)?;
             }
             return Ok(old.start);
+        }
+        if self.locked_pages.range(old.start..old.end).next().is_some() {
+            return Err(AxError::OperationNotSupported);
         }
         if let Some(range) = in_place {
             let tail = VirtAddrRange { start: old.end, end: range.end };
