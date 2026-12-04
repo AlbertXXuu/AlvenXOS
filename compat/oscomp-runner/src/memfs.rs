@@ -18,6 +18,15 @@ use core::fmt::Write;
 use lazyinit::LazyInit;
 use memory_addr::PAGE_SIZE_4K;
 
+/// Disk-backed directory records carry d_ino directly. Synthetic directories
+/// resolve the inode number when userspace consumes their snapshot.
+#[derive(Debug)]
+pub struct DirectoryRecord {
+    pub name: Vec<u8>,
+    pub kind: u8,
+    pub ino: Option<u64>,
+}
+
 pub type Timestamp = (i64, u32);
 
 pub fn timestamp() -> Timestamp {
@@ -385,6 +394,13 @@ impl FileHandle {
             return disk.flags().unwrap_or_default();
         }
         file.flags
+    }
+
+    pub fn ext2_directory_entries(&self) -> Option<AxResult<Vec<DirectoryRecord>>> {
+        match &self.0.lock().data {
+            FileData::Ext2(disk) => Some(disk.directory_entries()),
+            _ => None,
+        }
     }
 
     pub fn shared_pages(&self, may_write: bool) -> AxResult<Arc<SharedPages>> {
@@ -989,36 +1005,64 @@ impl ResolvedPath {
     }
 }
 
-/// A directory held by cwd, a process root or a directory descriptor. Overlay
-/// inode identity follows renames even when the former pathname is reused.
+/// A directory held by cwd, a process root or a directory descriptor.
 #[derive(Clone)]
 pub struct DirectoryRef {
     path: ResolvedPath,
-    inode: Option<Arc<Mutex<DirectoryFlags>>>,
+    inode: Option<DirectoryInode>,
+}
+
+#[derive(Clone)]
+enum DirectoryInode {
+    Ext2(FileHandle),
+    Overlay(Arc<Mutex<DirectoryFlags>>),
 }
 
 impl DirectoryRef {
     pub fn pin(path: ResolvedPath) -> Self {
-        let inode = if path.name == "/" { None } else { path.file_system.directory_flags(&path) };
+        let fs = &path.file_system;
+        let inode = if fs.ext2_path(&path).is_some() {
+            fs.pin_ext2(&path).map(DirectoryInode::Ext2)
+        } else if path.name != "/" {
+            fs.directory_flags(&path).map(DirectoryInode::Overlay)
+        } else {
+            None
+        };
         Self { path, inode }
     }
 
     pub fn from_fd(entry: &crate::process::FdEntry) -> AxResult<Self> {
         if !matches!(entry.kind, crate::process::FdKind::Dir) { return Err(AxError::NotADirectory); }
+        let inode = if entry.file_system.ext2_path(&entry.path).is_some() {
+            Some(DirectoryInode::Ext2(entry.file.clone().ok_or(AxError::NotFound)?))
+        } else {
+            entry.directory_flags.clone().map(DirectoryInode::Overlay)
+        };
         Ok(Self {
             path: ResolvedPath { name: entry.path.clone(), file_system: entry.file_system.clone() },
-            inode: entry.directory_flags.clone(),
+            inode,
         })
     }
 
     pub fn pinned_metadata(&self) -> Option<Meta> {
-        self.inode.as_ref().map(|inode| inode.lock().meta.clone())
+        match self.inode.as_ref()? {
+            DirectoryInode::Ext2(file) => Some(file.metadata()),
+            DirectoryInode::Overlay(dir) => Some(dir.lock().meta.clone()),
+        }
     }
 
     pub fn resolved(&self) -> AxResult<ResolvedPath> {
-        let Some(inode) = &self.inode else { return Ok(self.path.clone()); };
         let fs = &self.path.file_system;
-        let name = fs.open_dir_path(&self.path, inode).ok_or(AxError::NotFound)?;
+        let name = match &self.inode {
+            Some(DirectoryInode::Ext2(file)) => {
+                let inode = file.0.lock();
+                let FileData::Ext2(disk) = &inode.data else { return Err(AxError::Io); };
+                disk.directory_path(&fs.0.as_ref().ok_or(AxError::Io)?.path)?
+            }
+            Some(DirectoryInode::Overlay(dir)) => fs.open_dir_path(&self.path, dir).ok_or(AxError::NotFound)?,
+            None if fs.ext2_path(&self.path).is_some() => return Err(AxError::NotFound),
+            None => return Ok(self.path.clone()),
+        };
         Ok(ResolvedPath { name, file_system: fs.clone() })
     }
 }

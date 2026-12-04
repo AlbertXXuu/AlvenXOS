@@ -16,7 +16,7 @@ use rsext4::{
 
 use crate::cred::Cred;
 use crate::drivers::blockdev::DiskRegion;
-use crate::memfs::{AttrChange, FileTimes, FsStats, InodeFlags, Meta, TimeUpdate, Timestamp};
+use crate::memfs::{AttrChange, DirectoryRecord, FileTimes, FsStats, InodeFlags, Meta, TimeUpdate, Timestamp};
 
 const SECTOR_SIZE: u64 = 512;
 
@@ -126,9 +126,15 @@ fn meta(info: InodeInfo) -> Meta {
     }
 }
 
+struct OpenInode {
+    references: usize,
+    // Relative to the mount. A removed directory remains pinned without a name.
+    directory: Option<String>,
+}
+
 struct State {
     fs: Mounted,
-    opens: BTreeMap<InodeNumber, usize>,
+    opens: BTreeMap<InodeNumber, OpenInode>,
     orphans: BTreeSet<InodeNumber>,
 }
 
@@ -152,8 +158,35 @@ impl State {
         Ok((self.lookup(parent)?.number, name))
     }
 
+    fn directory_entries(&mut self, ino: InodeNumber) -> AxResult<Vec<DirectoryRecord>> {
+        let mut entries = Vec::new();
+        let mut cursor = rsext4::DirectoryCursor::Start;
+        while cursor != rsext4::DirectoryCursor::End {
+            let page = self.fs.read_directory(ino, cursor, 128).map_err(fs_error)?;
+            let Some(last) = page.last() else { break; };
+            cursor = last.next_cursor;
+            for entry in page {
+                let kind = match entry.file_type {
+                    DirectoryEntryType::Unknown => 0,
+                    DirectoryEntryType::Fifo => 1,
+                    DirectoryEntryType::CharacterDevice => 2,
+                    DirectoryEntryType::Directory => 4,
+                    DirectoryEntryType::BlockDevice => 6,
+                    DirectoryEntryType::RegularFile => 8,
+                    DirectoryEntryType::Symlink => 10,
+                    DirectoryEntryType::Socket => 12,
+                };
+                entries.push(DirectoryRecord { name: entry.name, kind, ino: Some(entry.inode.raw().into()) });
+            }
+        }
+        Ok(entries)
+    }
+
     fn removed(&mut self, outcome: UnlinkOutcome) -> AxResult {
         if outcome.requires_reap() {
+            if let Some(open) = self.opens.get_mut(&outcome.inode) {
+                open.directory = None;
+            }
             self.orphans.insert(outcome.inode);
             self.reap(outcome.inode)?;
         }
@@ -275,7 +308,11 @@ impl Volume {
     pub fn pin(self: &Arc<Self>, path: &str) -> AxResult<(File, Meta)> {
         let mut state = self.state.lock();
         let info = state.lookup(path)?;
-        *state.opens.entry(info.number).or_default() += 1;
+        let open = state.opens.entry(info.number).or_insert_with(|| OpenInode {
+            references: 0,
+            directory: (info.file_type() == DirectoryEntryType::Directory).then(|| String::from(path)),
+        });
+        open.references += 1;
         Ok((
             File {
                 volume: self.clone(),
@@ -349,12 +386,17 @@ impl Volume {
         } else {
             RenameOptions::REPLACE
         };
-        if let Some(outcome) = state
-            .fs
-            .rename(old_parent, old_name, new_parent, new_name, opts)
-            .map_err(fs_error)?
-            .replaced
-        {
+        let outcome = state.fs.rename(old_parent, old_name, new_parent, new_name, opts).map_err(fs_error)?;
+        // Hold the same volume lock as rename. In particular, descendant dirfds
+        // and cwd follow a renamed ancestor before the old name can be reused.
+        for open in state.opens.values_mut() {
+            if let Some(path) = &mut open.directory {
+                if path == old || path.strip_prefix(old).is_some_and(|rest| rest.starts_with('/')) {
+                    path.replace_range(..old.len(), new);
+                }
+            }
+        }
+        if let Some(outcome) = outcome.replaced {
             state.removed(outcome)?;
         }
         Ok(())
@@ -401,29 +443,9 @@ impl Volume {
     pub fn list_dir(&self, path: &str) -> Option<Vec<(String, bool)>> {
         let mut state = self.state.lock();
         let ino = state.lookup(path).ok()?.number;
-        let mut entries = Vec::new();
-        let mut cursor = rsext4::DirectoryCursor::Start;
-        loop {
-            let page = state.fs.read_directory(ino, cursor, 128).ok()?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            cursor = last.next_cursor;
-            entries.extend(
-                page.into_iter()
-                    .filter(|entry| !matches!(entry.name.as_slice(), b"." | b".."))
-                    .filter_map(|entry| {
-                        Some((
-                            String::from_utf8(entry.name).ok()?,
-                            entry.file_type == DirectoryEntryType::Directory,
-                        ))
-                    }),
-            );
-            if cursor == rsext4::DirectoryCursor::End {
-                break;
-            }
-        }
-        Some(entries)
+        Some(state.directory_entries(ino).ok()?.into_iter()
+            .filter(|entry| !matches!(entry.name.as_slice(), b"." | b".."))
+            .filter_map(|entry| Some((String::from_utf8(entry.name).ok()?, entry.kind == 4))).collect())
     }
 }
 
@@ -435,9 +457,9 @@ pub struct File {
 impl Drop for File {
     fn drop(&mut self) {
         let mut state = self.volume.state.lock();
-        let opens = state.opens.get_mut(&self.ino).unwrap();
-        *opens -= 1;
-        if *opens == 0 {
+        let open = state.opens.get_mut(&self.ino).unwrap();
+        open.references -= 1;
+        if open.references == 0 {
             state.opens.remove(&self.ino);
             if let Err(error) = state.reap(self.ino) {
                 axlog::warn!(
@@ -451,6 +473,24 @@ impl Drop for File {
 }
 
 impl File {
+    pub fn directory_path(&self, mount_point: &str) -> AxResult<String> {
+        let state = self.volume.state.lock();
+        let name = state.opens.get(&self.ino).and_then(|open| open.directory.as_deref())
+            .ok_or(AxError::NotFound)?;
+        let mut path = String::from(mount_point);
+        if !name.is_empty() {
+            path.push('/');
+            path.push_str(name);
+        }
+        Ok(path)
+    }
+
+    pub fn directory_entries(&self) -> AxResult<Vec<DirectoryRecord>> {
+        let mut state = self.volume.state.lock();
+        if state.orphans.contains(&self.ino) { return Err(AxError::NotFound); }
+        state.directory_entries(self.ino)
+    }
+
     pub fn metadata(&self) -> AxResult<Meta> {
         self.volume
             .state

@@ -4826,26 +4826,31 @@ fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> Ax
 fn directory_entries(
     guard: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
     entry: &process::FdEntry,
-) -> AxResult<Vec<(String, u8)>> {
+) -> AxResult<Vec<memfs::DirectoryRecord>> {
+    use memfs::DirectoryRecord;
+    if let Some(records) = entry.file.as_ref().and_then(memfs::FileHandle::ext2_directory_entries) {
+        return records;
+    }
     let names = match crate::procfs::entries(guard, &entry.path) {
         Some(names) => names,
         None => entry.file_system.list_dir(&entry.path).ok_or(AxError::NotADirectory)?,
     };
 
 
-    let mut entries: Vec<(String, u8)> = Vec::with_capacity(names.len() + 2);
-    entries.push((String::from("."), 4));
-    entries.push((String::from(".."), 4));
+    let mut entries = Vec::with_capacity(names.len() + 2);
+    let record = |name: String, kind| DirectoryRecord { name: name.into_bytes(), kind, ino: None };
+    entries.push(record(String::from("."), 4));
+    entries.push(record(String::from(".."), 4));
     let fd_links = crate::procfs::is_fd_dir(guard, &entry.path);
     for (name, is_dir) in names {
-        entries.push((name, if fd_links { 10 } else if is_dir { 4 } else { 8 }));
+        entries.push(record(name, if fd_links { 10 } else if is_dir { 4 } else { 8 }));
     }
     if entry.path == "/dev" {
         for node in crate::drivers::blockdev::nodes() {
-            if let Some((_, kind)) = entries.iter_mut().find(|(name, _)| name == node.name) {
-                *kind = 6; // DT_BLK
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.name == node.name.as_bytes()) {
+                entry.kind = 6; // DT_BLK
             } else {
-                entries.push((String::from(node.name), 6));
+                entries.push(record(String::from(node.name), 6));
             }
         }
     }
@@ -4857,9 +4862,7 @@ fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
     let count = crate::uaccess::clamp_rw_count(count);
     let mut entry = fd_entry_of(fd)?;
     if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
-    if let Some(dir) = &entry.directory_flags {
-        entry.path = entry.file_system.open_dir_path(&entry.path, dir).ok_or(AxError::NotFound)?;
-    }
+    entry.path = memfs::DirectoryRef::from_fd(&entry)?.resolved()?.name;
     let snapshot = entry.directory_entries.as_ref().ok_or(AxError::NotADirectory)?;
     let pcb = current_pcb();
     let guard = pcb.lock();
@@ -4876,7 +4879,7 @@ fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
     let mut out = Vec::new();
     let mut idx = start;
     while idx < entries.len() {
-        let (name, ty) = &entries[idx];
+        let memfs::DirectoryRecord { name, kind: ty, ino: stored_ino } = &entries[idx];
         let name_len = name.len();
         let reclen = (19 + name_len + 1 + 7) & !7;
         if out.len() + reclen > count {
@@ -4885,24 +4888,29 @@ fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
             }
             break;
         }
-        let full = if name == "." {
-            entry.path.clone()
-        } else if name == ".." {
-            match entry.path.rfind('/') {
-                Some(0) | None => String::from("/"),
-                Some(i) => String::from(&entry.path[..i]),
+        let ino = if let Some(ino) = stored_ino {
+            *ino
+        } else {
+            let name = core::str::from_utf8(name).map_err(|_| AxError::Io)?;
+            let full = if name == "." {
+                entry.path.clone()
+            } else if name == ".." {
+                match entry.path.rfind('/') {
+                    Some(0) | None => String::from("/"),
+                    Some(i) => String::from(&entry.path[..i]),
+                }
+            } else if entry.path == "/" {
+                alloc::format!("/{}", name)
+            } else {
+                alloc::format!("{}/{}", entry.path, name)
+            };
+            if *ty == 6 {
+                crate::drivers::blockdev::lookup(&full).map_or(0, |node| block_stat(node).ino)
+            } else if name == ".." {
+                memfs::filesystem(&full).ino(&full)
+            } else {
+                entry.file_system.ino(&full)
             }
-        } else if entry.path == "/" {
-            alloc::format!("/{}", name)
-        } else {
-            alloc::format!("{}/{}", entry.path, name)
-        };
-        let ino = if *ty == 6 {
-            crate::drivers::blockdev::lookup(&full).map_or(0, |node| block_stat(node).ino)
-        } else if name == ".." {
-            memfs::filesystem(&full).ino(&full)
-        } else {
-            entry.file_system.ino(&full)
         };
 
         let base = out.len();
@@ -4911,7 +4919,7 @@ fn sys_getdents64(fd: usize, dirp: usize, count: usize) -> AxResult<isize> {
         out[base + 8..base + 16].copy_from_slice(&((idx + 1) as i64).to_le_bytes());
         out[base + 16..base + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
         out[base + 18] = *ty;
-        out[base + 19..base + 19 + name_len].copy_from_slice(name.as_bytes());
+        out[base + 19..base + 19 + name_len].copy_from_slice(name);
         idx += 1;
     }
     write_user_bytes(&guard, dirp, &out)?;

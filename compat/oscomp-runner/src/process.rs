@@ -509,7 +509,7 @@ pub struct FdEntry {
     pub path: String,
     pub offset: Arc<Mutex<u64>>,
     /// Directory cookies index a stable name list shared by dup and fork.
-    pub directory_entries: Option<Arc<Mutex<Vec<(String, u8)>>>>,
+    pub directory_entries: Option<Arc<Mutex<Vec<crate::memfs::DirectoryRecord>>>>,
     pub kind: FdKind,
     pub file_system: crate::memfs::FileSystem,
     pub special: Option<Arc<crate::memfs::SpecialNode>>,
