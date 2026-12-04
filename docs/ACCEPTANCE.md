@@ -10,6 +10,19 @@
 
 [团队集成分支](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/tree/integration/team-20261130)保留早期集成发布记录。每次交付须用实际候选的完整源码 SHA、构建配置、内核和盘的 SHA-256 绑定串口及结果。LoongArch64 和线上正式评测各自登记构建或运行回执。
 
+### 发布前 basic 检查
+
+将 QEMU 10.0.2 加入 `PATH`，指定两份原盘或由原盘制作的复合盘，然后执行：
+
+~~~sh
+FS_IMG_RV=/path/to/rv64-composite.img \
+FS_IMG_LA=/path/to/loongarch64-composite.img \
+QEMU_DATA=/path/to/qemu/share/qemu \
+make check-dual-run
+~~~
+
+该入口为两架构构建只跑 basic 的内核，以临时写层运行双目录，校验每目录的 32 个原始程序、真实退出值、逐例清场和终场进程表。借助 `QEMU_BIN_RV`、`QEMU_BIN_LA` 可以显式指定 QEMU 二进制。日志与散列保存在命令打印的逐架构临时目录。整盘运行另外保留原脚本的全部结果和隐藏用例或真机回执。
+
 ### glibc 与 musl 原盘目录
 
 正常构建依次访问原盘 `/glibc` 和 `/musl` 的 12 个套件入口。`ALVENX_TEST_ABI=glibc` 或 `musl` 只选择一个目录，`ALVENX_TEST_ABI=both` 明确选择两者。用 `ALVENX_TEST_SUITES=basic,ltp` 可以缩小验证范围。重建后登记实际内核散列，报告中的 glibc 和 musl 后缀以盘上目录为准。若需证明实际链接 ABI，另核对该 ELF 的 `PT_INTERP`。
