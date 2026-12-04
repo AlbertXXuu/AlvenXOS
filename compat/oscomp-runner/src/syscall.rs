@@ -3924,9 +3924,11 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         if flags & (O_WRONLY | O_RDWR | O_CREAT) != 0 && flags & process::O_PATH == 0 {
             return Err(AxError::IsADirectory);
         }
+        let disk_dir = file_system.pin_ext2(&path);
         let fd = fd_table
             .alloc_fs_entry(flags, path, FdKind::Dir, file_system)
             .ok_or(AxError::TooManyOpenFiles)?;
+        fd_table.get_mut(fd).unwrap().file = disk_dir;
         return Ok(fd as isize);
     }
     if flags & O_DIRECTORY != 0 {
@@ -5074,6 +5076,7 @@ fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<isize> 
         path.file_system.check_unlink_parent(&path, &cred)?;
         path.file_system.require_writable()?;
         if let Some((volume, rel)) = path.file_system.vfat_path(&path) { volume.remove(rel)?; return Ok(0); }
+        if let Some((volume, rel)) = path.file_system.ext2_path(&path) { volume.remove(rel, true)?; return Ok(0); }
         if path.file_system.remove_dir(&path) { Ok(0) } else { Err(AxError::DirectoryNotEmpty) }
     } else {
         if is_dir {
@@ -5082,6 +5085,7 @@ fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> AxResult<isize> 
         path.file_system.check_unlink_parent(&path, &cred)?;
         path.file_system.require_writable()?;
         if let Some((volume, rel)) = path.file_system.vfat_path(&path) { volume.remove(rel)?; return Ok(0); }
+        if let Some((volume, rel)) = path.file_system.ext2_path(&path) { volume.remove(rel, false)?; return Ok(0); }
         if path.file_system.remove_file(&path) { Ok(0) } else { Err(AxError::NotFound) }
     }
 }
@@ -5123,6 +5127,10 @@ fn sys_linkat(
     let _attributes = new.file_system.attribute_lock().lock();
     old.file_system.check_attr_change(&old)?;
     new.file_system.check_child_change(&new, true)?;
+    if let (Some((volume, src)), Some((_, dst))) = (old.file_system.ext2_path(&old), new.file_system.ext2_path(&new)) {
+        volume.link(src, dst)?;
+        return Ok(0);
+    }
     if old.file_system.link(&old, &new) { Ok(0) } else { Err(AxError::Io) }
 }
 
@@ -5180,6 +5188,10 @@ fn sys_renameat(
     let new_exists = new.file_system.read_link(&new).is_some() || new.file_system.exists(&new);
     new.file_system.check_child_change(&new, !new_exists)?;
     if new_exists { new.file_system.check_attr_change(&new)?; }
+    if let (Some((volume, src)), Some((_, dst))) = (old.file_system.ext2_path(&old), new.file_system.ext2_path(&new)) {
+        volume.rename(src, dst, false)?;
+        return Ok(0);
+    }
     if old.file_system.read_link(&old).is_none() && old.file_system.is_dir(&old) {
         old.file_system.rename_directory(&old, &new)?;
         return Ok(0);
@@ -5212,12 +5224,14 @@ fn tmpfs_size(options: &str) -> AxResult<Option<usize>> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum MountType { Tmpfs, Ramfs, Vfat }
+enum MountType { Tmpfs, Ramfs, Vfat, Ext2 }
 
 const FILESYSTEMS: &[(&str, MountType)] = &[
     ("tmpfs", MountType::Tmpfs),
     ("ramfs", MountType::Ramfs),
     ("vfat", MountType::Vfat),
+    #[cfg(target_arch = "riscv64")]
+    ("ext2", MountType::Ext2),
 ];
 
 pub(super) fn mountable_filesystems() -> Vec<u8> {
@@ -5267,13 +5281,17 @@ fn sys_mount(
     match kind {
         MountType::Tmpfs => memfs::mount_memory(&target, "tmpfs", flags & MS_RDONLY != 0, tmpfs_size(&options)?)?,
         MountType::Ramfs => memfs::mount_memory(&target, "ramfs", flags & MS_RDONLY != 0, None)?,
-        MountType::Vfat => {
+        MountType::Vfat | MountType::Ext2 => {
             let source = resolve_at(AT_FDCWD as usize, &source)?;
             let disk = crate::drivers::blockdev::lookup(&source)
                 .and_then(|node| node.device())
                 .ok_or_else(|| linux_err(LinuxError::ENOTBLK))?;
-            let volume = crate::vfat::Volume::mount(disk, flags & MS_RDONLY == 0)?;
-            memfs::mount_vfat(&target, volume)?;
+            let readonly = flags & MS_RDONLY != 0;
+            if kind == MountType::Ext2 {
+                memfs::mount_ext2(&target, crate::ext2::Volume::mount(disk, readonly)?, readonly)?;
+            } else {
+                memfs::mount_vfat(&target, crate::vfat::Volume::mount(disk, !readonly)?)?;
+            }
         }
     }
     Ok(0)

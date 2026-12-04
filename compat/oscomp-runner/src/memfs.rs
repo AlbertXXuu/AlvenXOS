@@ -242,6 +242,7 @@ impl InodeFlags {
 enum FileData {
     // A read-only view of unchanged disk data may release its pages at last unmap.
     Ext4(String, Weak<SharedPages>),
+    Ext2(crate::ext2::File),
     Ram(Vec<u8>),
     Mapped(Arc<SharedPages>),
 }
@@ -260,6 +261,7 @@ impl RegularFile {
     fn shared_pages(&mut self, may_write: bool) -> AxResult<Arc<SharedPages>> {
         let pages = match &mut self.data {
             FileData::Mapped(pages) => return Ok(pages.clone()),
+            FileData::Ext2(_) => return Err(AxError::OperationNotSupported),
             FileData::Ram(bytes) => Arc::new(SharedPages::from_bytes(core::mem::take(bytes))),
             FileData::Ext4(path, cache) => {
                 let pages = match cache.upgrade() {
@@ -377,7 +379,13 @@ impl FileHandle {
         }
     }
 
-    pub fn flags(&self) -> InodeFlags { self.0.lock().flags }
+    pub fn flags(&self) -> InodeFlags {
+        let file = self.0.lock();
+        if let FileData::Ext2(disk) = &file.data {
+            return disk.flags().unwrap_or_default();
+        }
+        file.flags
+    }
 
     pub fn shared_pages(&self, may_write: bool) -> AxResult<Arc<SharedPages>> {
         self.0.lock().shared_pages(may_write)
@@ -385,6 +393,7 @@ impl FileHandle {
 
     pub fn set_flags(&self, requested: u32, cred: crate::cred::Cred) -> AxResult {
         let mut inode = self.0.lock();
+        if let FileData::Ext2(disk) = &inode.data { return disk.set_flags(requested, cred); }
         let owner = inode.meta.uid;
         inode.flags.set(requested, owner, cred)
     }
@@ -393,6 +402,7 @@ impl FileHandle {
 
     pub fn set_times(&self, update: &TimeUpdate, cred: &crate::cred::Cred) -> AxResult {
         let mut file = self.0.lock();
+        if let FileData::Ext2(disk) = &file.data { return disk.set_times(update, cred); }
         let flags = file.flags;
         update.apply(&mut file.meta, flags, cred)
     }
@@ -417,6 +427,7 @@ impl FileHandle {
             FileData::Mapped(pages) => meta.blocks = pages.file_blocks(),
             FileData::Ram(data) => meta.blocks = data.len().div_ceil(PAGE_SIZE_4K) as u64 * (PAGE_SIZE_4K / 512) as u64,
             FileData::Ext4(_, _) => {}
+            FileData::Ext2(disk) => return disk.metadata().unwrap_or(meta),
         }
         meta
     }
@@ -432,12 +443,14 @@ impl FileHandle {
         match &self.0.lock().data {
             FileData::Mapped(pages) => pages.file_bytes(0, usize::MAX).ok(),
             FileData::Ext4(path, _) => read_ext4(path),
+            FileData::Ext2(disk) => disk.read(0, usize::MAX).ok(),
             FileData::Ram(data) => Self::copy_bytes(data).ok(),
         }
     }
 
     pub fn read_at(&self, offset: u64, count: usize) -> AxResult<Vec<u8>> {
         match &self.0.lock().data {
+            FileData::Ext2(disk) => disk.read(offset, count),
             FileData::Mapped(pages) => Ok(pages.file_bytes(usize::try_from(offset).unwrap_or(usize::MAX), count)?),
             FileData::Ext4(path, _) => {
                 let data = read_ext4(path).ok_or(AxError::NotFound)?;
@@ -450,6 +463,7 @@ impl FileHandle {
     pub fn write_at(&self, offset: Option<u64>, bytes: &[u8]) -> AxResult<(usize, u64)> {
         let mut file = self.0.lock();
         if file.executors != 0 { return Err(LinuxError::ETXTBSY.into()); }
+        if let FileData::Ext2(disk) = &file.data { return disk.write(offset, bytes); }
         file.flags.check_write(offset.is_none())?;
         let offset = offset.unwrap_or(file.meta.size);
         let start = usize::try_from(offset).map_err(|_| AxError::InvalidInput)?;
@@ -480,6 +494,7 @@ impl FileHandle {
         let mut file = self.0.lock();
         if file.executors != 0 { return Err(LinuxError::ETXTBSY.into()); }
         file.flags.check_write(false)?;
+        if let FileData::Ext2(disk) = &file.data { return disk.truncate(len, check_growth); }
         check_growth(file.meta.size)?;
         if file.meta.size == len as u64 {
             return Ok(());
@@ -511,6 +526,7 @@ impl FileHandle {
     pub fn change_attr(&self, change: AttrChange, cred: &crate::cred::Cred) -> AxResult {
         let mut file = self.0.lock();
         file.flags.check_write(false)?;
+        if let FileData::Ext2(disk) = &file.data { return disk.set_attr(change, cred); }
         change.apply(&mut file.meta, cred)
     }
 
@@ -602,6 +618,8 @@ struct Mount {
     // A negative value makes the mount read-only; other values count writable opens.
     writers: Arc<AtomicIsize>,
     vfat: Option<crate::vfat::Volume>,
+    ext2: Option<Arc<crate::ext2::Volume>>,
+    ext2_inodes: Mutex<BTreeMap<u64, Weak<Mutex<RegularFile>>>>,
 }
 
 #[derive(Debug)]
@@ -642,14 +660,19 @@ pub fn filesystem(path: &str) -> FileSystem {
 }
 
 pub fn mount_memory(target: &str, kind: &'static str, readonly: bool, limit: Option<usize>) -> AxResult {
-    insert_mount(target, kind, readonly, None, limit)
+    insert_mount(target, kind, readonly, None, None, limit)
 }
 
 pub fn mount_vfat(target: &str, volume: crate::vfat::Volume) -> AxResult {
-    insert_mount(target, "vfat", !volume.writable(), Some(volume), None)
+    insert_mount(target, "vfat", !volume.writable(), Some(volume), None, None)
 }
 
-fn insert_mount(target: &str, kind: &'static str, readonly: bool, vfat: Option<crate::vfat::Volume>, limit: Option<usize>) -> AxResult {
+pub fn mount_ext2(target: &str, volume: Arc<crate::ext2::Volume>, readonly: bool) -> AxResult {
+    insert_mount(target, "ext2", readonly, None, Some(volume), None)
+}
+
+fn insert_mount(target: &str, kind: &'static str, readonly: bool, vfat: Option<crate::vfat::Volume>,
+    ext2: Option<Arc<crate::ext2::Volume>>, limit: Option<usize>) -> AxResult {
     if target == "/" || ["/proc", "/dev", "/sys"].iter().any(|path| under(target, path)) {
         return Err(AxError::from(LinuxError::EBUSY));
     }
@@ -679,6 +702,8 @@ fn insert_mount(target: &str, kind: &'static str, readonly: bool, vfat: Option<c
             kind,
             writers: Arc::new(AtomicIsize::new(if readonly { -1 } else { 0 })),
             vfat,
+            ext2,
+            ext2_inodes: Mutex::new(BTreeMap::new()),
         }),
     );
     Ok(())
@@ -687,7 +712,7 @@ fn insert_mount(target: &str, kind: &'static str, readonly: bool, vfat: Option<c
 pub fn remount_memory(target: &str, readonly: bool, limit: Option<usize>) -> AxResult {
     let mounts = MOUNTS.lock();
     let mount = mounts.get(target).ok_or(AxError::InvalidInput)?;
-    if mount.vfat.is_some() { return Err(LinuxError::EOPNOTSUPP.into()); }
+    if mount.vfat.is_some() || mount.ext2.is_some() { return Err(LinuxError::EOPNOTSUPP.into()); }
     let change_mode = || -> AxResult {
         if readonly {
             if matches!(mount.writers.compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire), Err(n) if n > 0) {
@@ -713,6 +738,7 @@ pub fn unmount(target: &str) -> AxResult {
     if let Some(volume) = &mount.vfat {
         volume.prepare_unmount()?;
     }
+    if let Some(volume) = &mount.ext2 { volume.unmount()?; }
     mounts.remove(target);
     Ok(())
 }
@@ -757,6 +783,8 @@ pub fn mount_table() -> String {
     for mount in MOUNTS.lock().values() {
         let (source, kind, options) = match &mount.vfat {
             Some(volume) => (volume.source(), "vfat", if volume.writable() { "rw" } else { "ro" }),
+            None if mount.ext2.is_some() => (mount.ext2.as_ref().unwrap().source(), "ext2",
+                if mount.writers.load(Ordering::Acquire) < 0 { "ro" } else { "rw" }),
             // Both memory mount names use the same in-RAM filesystem backend.
             None => ("none", mount.kind, if mount.writers.load(Ordering::Acquire) < 0 { "ro" } else { "rw" }),
         };
@@ -1147,7 +1175,7 @@ impl FileSystem {
     /// Device identity for VMAs. Anonymous mounts get a stable minor until unmount.
     pub fn mapping_device(&self) -> (u32, u32) {
         let (source, fallback) = match &self.0 {
-            Some(mount) => (mount.vfat.as_ref().map(|v| v.source()), mount.minor),
+            Some(mount) => (mount.vfat.as_ref().map(|v| v.source()).or_else(|| mount.ext2.as_ref().map(|v| v.source())), mount.minor),
             None => (Some(crate::myfs::root_mount().0), 2),
         };
         source.and_then(crate::drivers::blockdev::lookup)
@@ -1159,6 +1187,7 @@ impl FileSystem {
             if let Some(volume) = &mount.vfat {
                 return volume.stats();
             }
+            if let Some(volume) = &mount.ext2 { return Ok(volume.stats()); }
         } else if let Some(stats) = crate::myfs::ext4_stats()? {
             return Ok(stats);
         }
@@ -1210,7 +1239,33 @@ impl FileSystem {
         if let Some(volume) = self.0.as_ref().and_then(|mount| mount.vfat.as_ref()) {
             volume.sync()?;
         }
+        if let Some(volume) = self.0.as_ref().and_then(|mount| mount.ext2.as_ref()) {
+            volume.sync()?;
+        }
         Ok(())
+    }
+
+    pub fn ext2_path<'a>(&self, path: &'a str) -> Option<(&Arc<crate::ext2::Volume>, &'a str)> {
+        let mount = self.0.as_ref()?;
+        let volume = mount.ext2.as_ref()?;
+        let rest = path.strip_prefix(mount.path.as_str())?;
+        let relative = if rest.is_empty() { rest } else { rest.strip_prefix('/')? };
+        Some((volume, relative))
+    }
+
+    pub fn pin_ext2(&self, path: &str) -> Option<FileHandle> {
+        let mount = self.0.as_ref()?;
+        let (volume, path) = self.ext2_path(path)?;
+        let (file, meta) = volume.pin(path).ok()?;
+        let mut inodes = mount.ext2_inodes.lock();
+        if let Some(existing) = inodes.get(&meta.ino).and_then(Weak::upgrade) {
+            return Some(FileHandle(existing));
+        }
+        inodes.retain(|_, handle| handle.strong_count() != 0);
+        let ino = meta.ino;
+        let handle = FileHandle::new(meta, FileData::Ext2(file));
+        inodes.insert(ino, Arc::downgrade(&handle.0));
+        Some(handle)
     }
 
     pub fn vfat_path<'a>(&self, path: &'a str) -> Option<(&crate::vfat::Volume, &'a str)> {
@@ -1258,6 +1313,9 @@ impl FileSystem {
     }
 
     pub fn symlink_metadata(&self, path: &str) -> Option<Meta> {
+        if let Some((volume, relative)) = self.ext2_path(path) {
+            return volume.metadata(relative).filter(|m| m.mode & 0o170000 == 0o120000);
+        }
         let fs = self.overlay().lock();
         let target = fs.symlinks.get(path)?;
         let (uid, gid) = fs.owners.get(path).copied().unwrap_or_default();
@@ -1318,6 +1376,9 @@ impl FileSystem {
     }
 
     fn open_regular(&self, path: &str, links_left: usize) -> Option<FileHandle> {
+        if let Some((volume, relative)) = self.ext2_path(path) {
+            return (volume.metadata(relative)?.mode & 0o170000 == 0o100000).then(|| self.pin_ext2(path)).flatten();
+        }
         if self.is_vfat() {
             return None;
         }
@@ -1365,6 +1426,9 @@ impl FileSystem {
     pub fn set_times(&self, path: &str, update: &TimeUpdate, cred: &crate::cred::Cred) -> AxResult {
         self.require_writable()?;
         let _attributes = self.attribute_lock().lock();
+        if self.ext2_path(path).is_some() {
+            return self.pin_ext2(path).ok_or(AxError::NotFound)?.set_times(update, cred);
+        }
         if let Some((volume, relative)) = self.vfat_path(path) {
             let mut meta = self.metadata(path).ok_or(AxError::NotFound)?;
             update.apply(&mut meta, InodeFlags::default(), cred)?;
@@ -1390,6 +1454,7 @@ impl FileSystem {
     }
 
     pub fn metadata(&self, path: &str) -> Option<Meta> {
+        if let Some((volume, relative)) = self.ext2_path(path) { return volume.metadata(relative); }
         if let Some((volume, relative)) = self.vfat_path(path) {
             return volume.metadata(relative);
         }
@@ -1438,7 +1503,7 @@ impl FileSystem {
     }
 
     fn pin_directory(&self, path: &str) -> Option<Arc<Mutex<DirectoryFlags>>> {
-        if self.is_vfat() { return None; }
+        if self.ext2_path(path).is_some() || self.is_vfat() { return None; }
         if let Some(dir) = self.overlay().lock().dir_flags.get(path).cloned() {
             return Some(dir);
         }
@@ -1476,6 +1541,9 @@ impl FileSystem {
     pub fn change_attr(&self, path: &str, change: AttrChange, cred: &crate::cred::Cred) -> AxResult {
         self.require_writable()?;
         let _attributes = self.attribute_lock().lock();
+        if self.ext2_path(path).is_some() {
+            return self.pin_ext2(path).ok_or(AxError::NotFound)?.change_attr(change, cred);
+        }
         if let Some((volume, relative)) = self.vfat_path(path) {
             return volume.set_attr(relative, change, cred);
         }
@@ -1607,6 +1675,9 @@ impl FileSystem {
             mode &= !0o2000;
         }
         let _attributes = self.attribute_lock().lock();
+        if let Some((volume, relative)) = self.ext2_path(path) {
+            return volume.create(relative, directory, exclusive, mode, cred.fsuid, gid);
+        }
         let mut fs = self.overlay().lock();
         if fs.dirs.contains(path) || fs.files.contains_key(path) || fs.special.contains_key(path) || fs.symlinks.contains_key(path) {
             return if exclusive { Err(AxError::AlreadyExists) } else { Ok(()) };
@@ -1635,6 +1706,7 @@ impl FileSystem {
     }
 
     pub fn create_file(&self, path: &str, exclusive: bool) -> AxResult {
+        if let Some((volume, relative)) = self.ext2_path(path) { return volume.create(relative, false, exclusive, 0o666, 0, 0); }
         if let Some((volume, relative)) = self.vfat_path(path) {
             return volume.create_file(relative, exclusive);
         }
@@ -1672,6 +1744,7 @@ impl FileSystem {
     }
 
     pub fn create_dir(&self, path: &str) -> AxResult {
+        if let Some((volume, relative)) = self.ext2_path(path) { return volume.create(relative, true, false, 0o777, 0, 0); }
         if let Some((volume, relative)) = self.vfat_path(path) {
             return volume.create_dir(relative);
         }
@@ -1712,6 +1785,7 @@ impl FileSystem {
     }
 
     pub fn create_symlink_owned(&self, target: &str, link: &str, uid: u32, gid: u32) -> bool {
+        if let Some((volume, relative)) = self.ext2_path(link) { return volume.symlink(target, relative, uid, gid).is_ok(); }
         if self.exists(link) {
             return false;
         }
@@ -1730,6 +1804,7 @@ impl FileSystem {
     }
 
     pub fn read_link(&self, path: &str) -> Option<String> {
+        if let Some((volume, relative)) = self.ext2_path(path) { return volume.read_link(relative); }
         {
             let fs = self.overlay().lock();
             if let Some(target) = fs.symlinks.get(path) { return Some(target.clone()); }
@@ -2015,6 +2090,7 @@ impl FileSystem {
 
     /// Return `(name, is_dir)` entries, excluding "." and "..".
     pub fn list_dir(&self, path: &str) -> Option<Vec<(String, bool)>> {
+        if let Some((volume, relative)) = self.ext2_path(path) { return volume.list_dir(relative); }
         if let Some((volume, relative)) = self.vfat_path(path) {
             return volume.list_dir(relative);
         }

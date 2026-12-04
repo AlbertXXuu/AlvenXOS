@@ -12,6 +12,7 @@ extern crate axstd;
 // ============================================================
 
 mod config;
+mod ext2;
 mod ext4_vfs;
 mod myfs;
 mod trace;
