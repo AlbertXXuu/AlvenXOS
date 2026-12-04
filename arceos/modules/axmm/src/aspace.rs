@@ -30,6 +30,8 @@ pub struct AddrSpace {
     /// The area flags say whether a store fault may make a private copy.
     cow_pages: BTreeSet<usize>,
     locked_pages: BTreeSet<VirtAddr>,
+    /// Some(true) locks new mapping pages on first fault instead of populating them.
+    future_lock_on_fault: Option<bool>,
     /// Private anonymous pages with their contents stored out of the page table.
     compressed_pages: CompressedPages,
     /// The next page expected at the end of a sequential compressed read.
@@ -107,6 +109,7 @@ impl AddrSpace {
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
             cow_pages: BTreeSet::new(),
             locked_pages: BTreeSet::new(),
+            future_lock_on_fault: None,
             compressed_pages: CompressedPages::default(),
             compressed_read_next: None,
         })
@@ -781,20 +784,94 @@ impl AddrSpace {
         if total as u64 > limit / PAGE_SIZE_4K as u64 {
             return Err(AxError::NoMemory);
         }
-        let pages = PageIter4K::new(range.start, range.end).ok_or(AxError::InvalidInput)?;
         if !on_fault {
-            for page in pages {
-                if self.pt.query(page).is_ok() { continue; }
-                let flags = self.areas.find(page).ok_or(AxError::NoMemory)?.flags();
-                let Some(access) = [MappingFlags::WRITE, MappingFlags::READ, MappingFlags::EXECUTE]
-                    .into_iter().find(|flag| flags.contains(*flag))
-                else { continue; };
-                if !self.handle_page_fault(page, access | MappingFlags::USER) {
+            self.prefault_locked_range(range)?;
+        }
+        self.record_locked_range(range);
+        Ok(())
+    }
+
+    /// Applies mlockall to existing user mappings, subsequent mappings, or both.
+    pub fn lock_all(
+        &mut self,
+        current: bool,
+        future: bool,
+        on_fault: bool,
+        limit: u64,
+    ) -> AxResult {
+        if current {
+            let mut ranges = Vec::new();
+            let mut page_count = 0;
+            for area in self
+                .areas
+                .iter()
+                .filter(|area| area.flags().contains(MappingFlags::USER))
+            {
+                page_count += area.size() / PAGE_SIZE_4K;
+                if page_count as u64 > limit / PAGE_SIZE_4K as u64 {
                     return Err(AxError::NoMemory);
+                }
+                ranges.try_reserve(1).map_err(|_| AxError::NoMemory)?;
+                ranges.push(area.va_range());
+            }
+            // All checks precede lock and mode changes. Populating inaccessible
+            // or unavailable pages is best-effort, as with Linux mlockall.
+            for range in ranges {
+                self.record_locked_range(range);
+                if !on_fault {
+                    let _ = self.prefault_locked_range(range);
                 }
             }
         }
-        self.locked_pages.extend(PageIter4K::new(range.start, range.end).ok_or(AxError::InvalidInput)?);
+        self.future_lock_on_fault = future.then_some(on_fault);
+        Ok(())
+    }
+
+    /// Clears current locks and the default for new mappings.
+    pub fn unlock_all(&mut self) {
+        self.locked_pages.clear();
+        self.future_lock_on_fault = None;
+    }
+
+    /// Checks the limit before a mapping operation can replace existing VMAs.
+    pub fn future_lock_fits(&self, size: usize, limit: impl FnOnce() -> u64) -> bool {
+        self.future_lock_on_fault.is_none()
+            || (self.locked_pages.len() + size / PAGE_SIZE_4K) as u64
+                <= limit() / PAGE_SIZE_4K as u64
+    }
+
+    /// Locks a newly mapped range after the caller has checked its quota.
+    pub fn apply_future_lock(&mut self, range: VirtAddrRange) {
+        if let Some(on_fault) = self.future_lock_on_fault {
+            self.record_locked_range(range);
+            if !on_fault {
+                let _ = self.prefault_locked_range(range);
+            }
+        }
+    }
+
+    fn record_locked_range(&mut self, range: VirtAddrRange) {
+        let pages = PageIter4K::new(range.start, range.end).expect("lock ranges are page-aligned");
+        self.locked_pages.extend(pages);
+    }
+
+    fn prefault_locked_range(&mut self, range: VirtAddrRange) -> AxResult {
+        let pages = PageIter4K::new(range.start, range.end).ok_or(AxError::InvalidInput)?;
+        for page in pages {
+            if self.pt.query(page).is_ok() {
+                continue;
+            }
+            let flags = self.areas.find(page).ok_or(AxError::NoMemory)?.flags();
+            let Some(access) = [MappingFlags::WRITE, MappingFlags::READ, MappingFlags::EXECUTE]
+                .into_iter()
+                .find(|flag| flags.contains(*flag))
+            else {
+                continue;
+            };
+            if !self.handle_page_fault(page, access | MappingFlags::USER) {
+                return Err(AxError::NoMemory);
+            }
+        }
         Ok(())
     }
 
@@ -1319,7 +1396,7 @@ impl AddrSpace {
     pub fn clear(&mut self) {
         self.areas.clear(&mut self.pt).unwrap();
         self.cow_pages.clear();
-        self.locked_pages.clear();
+        self.unlock_all();
         self.compressed_pages.clear();
         self.compressed_read_next = None;
     }

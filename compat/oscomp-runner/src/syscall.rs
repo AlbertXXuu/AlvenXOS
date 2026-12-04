@@ -306,6 +306,8 @@ pub const SYS_MADVISE:    usize = 233;
 pub const SYS_MSYNC:      usize = 227;
 pub const SYS_MLOCK:      usize = 228;
 pub const SYS_MUNLOCK:    usize = 229;
+pub const SYS_MLOCKALL:   usize = 230;
+pub const SYS_MUNLOCKALL: usize = 231;
 pub const SYS_MLOCK2:     usize = 284;
 pub const SYS_RISCV_FLUSH_ICACHE: usize = 259;
 pub const SYS_UTIMENSAT:  usize = 88;
@@ -570,6 +572,8 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_MLOCK => sys_lock_memory(args[0], args[1], 0, true),
         SYS_MLOCK2 => sys_lock_memory(args[0], args[1], args[2], true),
         SYS_MUNLOCK => sys_lock_memory(args[0], args[1], 0, false),
+        SYS_MLOCKALL => sys_mlockall(args[0] as u32),
+        SYS_MUNLOCKALL => sys_munlockall(),
         SYS_SET_ROBUST_LIST => sys_set_robust_list(args[0], args[1]),
         SYS_GET_ROBUST_LIST => sys_get_robust_list(args[0] as i32, args[1], args[2]),
         SYS_FUTEX      => sys_futex(args[0], args[1], args[2], args[3]),
@@ -2000,11 +2004,13 @@ fn sys_brk(addr: usize) -> AxResult<isize> {
         let mut attachments = pcb_guard.shm_attachments.lock();
         let mut aspace = pcb_guard.aspace.lock();
         if new_end > old_end {
+            let size = new_end - old_end;
             if layout::overlaps_reserved_memory(old_end, new_end)
+                || !aspace.future_lock_fits(size, || memory_lock_limit(&pcb_guard))
                 || aspace
                     .map_alloc(
                         old_end,
-                        new_end - old_end,
+                        size,
                         MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
                         false,
                     )
@@ -2012,6 +2018,7 @@ fn sys_brk(addr: usize) -> AxResult<isize> {
             {
                 return Ok(old_brk.as_usize() as isize);
             }
+            aspace.apply_future_lock(VirtAddrRange { start: old_end, end: new_end });
         } else if new_end < old_end {
             if aspace.unmap(new_end, old_end - new_end).is_err() {
                 return Ok(old_brk.as_usize() as isize);
@@ -2131,16 +2138,10 @@ fn sys_mmap(
     let mut attachments = pcb_guard.shm_attachments.lock();
     let mut aspace = pcb_guard.aspace.lock();
     let start = if let Some(range) = fixed_range {
-        if no_replace {
-            if aspace.find_free_area(range.start, aligned_length, range) != Some(range.start) {
-                return Err(AxError::AlreadyExists);
-            }
-        } else {
-            aspace.unmap(range.start, aligned_length)?;
-            attachments.remove_range(
-                range.start.as_usize()..range.end.as_usize(),
-                pcb_guard.tgid as i32,
-            );
+        if no_replace
+            && aspace.find_free_area(range.start, aligned_length, range) != Some(range.start)
+        {
+            return Err(AxError::AlreadyExists);
         }
         range.start
     } else {
@@ -2172,6 +2173,17 @@ fn sys_mmap(
             .ok_or(AxError::NoMemory)?
     };
 
+    if !aspace.future_lock_fits(aligned_length, || memory_lock_limit(&pcb_guard)) {
+        return Err(LinuxError::EAGAIN.into());
+    }
+    if let Some(range) = fixed_range.filter(|_| !no_replace) {
+        aspace.unmap(range.start, aligned_length)?;
+        attachments.remove_range(
+            range.start.as_usize()..range.end.as_usize(),
+            pcb_guard.tgid as i32,
+        );
+    }
+
     if let Some((device, inode, path, writer)) = mapped_file {
         let file_lifetime = match mapping_write {
             Some(lease) => Some(Arc::new((writer, lease)) as Arc<dyn Send + Sync>),
@@ -2202,6 +2214,7 @@ fn sys_mmap(
             return Err(err.into());
         }
     }
+    aspace.apply_future_lock(VirtAddrRange { start, end: map_end });
     drop(aspace);
     drop(attachments);
     if map_end > pcb_guard.mmap_top {
@@ -2343,6 +2356,41 @@ fn sys_msync(addr: usize, length: usize, flags: usize) -> AxResult<isize> {
     Ok(0)
 }
 
+pub(crate) fn memory_lock_limit(pcb: &ProcessControlBlock) -> u64 {
+    if pcb.model.cred.is_root() {
+        u64::MAX
+    } else {
+        pcb.model.rlimits.lock().get(crate::cred::RLIMIT_MEMLOCK).unwrap().cur
+    }
+}
+
+fn sys_mlockall(flags: u32) -> AxResult<isize> {
+    const CURRENT: u32 = 1;
+    const FUTURE: u32 = 2;
+    const ONFAULT: u32 = 4;
+    if flags & (CURRENT | FUTURE) == 0 || flags & !(CURRENT | FUTURE | ONFAULT) != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let limit = memory_lock_limit(&guard);
+    if limit == 0 {
+        return Err(LinuxError::EPERM.into());
+    }
+    guard.aspace.lock().lock_all(
+        flags & CURRENT != 0,
+        flags & FUTURE != 0,
+        flags & ONFAULT != 0,
+        limit,
+    )?;
+    Ok(0)
+}
+
+fn sys_munlockall() -> AxResult<isize> {
+    current_pcb().lock().aspace.lock().unlock_all();
+    Ok(0)
+}
+
 fn sys_lock_memory(addr: usize, length: usize, flags: usize, lock: bool) -> AxResult<isize> {
     const MLOCK_ONFAULT: usize = 1;
     if flags & !MLOCK_ONFAULT != 0 { return Err(AxError::InvalidInput); }
@@ -2353,9 +2401,7 @@ fn sys_lock_memory(addr: usize, length: usize, flags: usize, lock: bool) -> AxRe
     let pcb = current_pcb();
     let guard = pcb.lock();
     if lock {
-        let limit = if guard.model.cred.is_root() { u64::MAX } else {
-            guard.model.rlimits.lock().get(crate::cred::RLIMIT_MEMLOCK).unwrap().cur
-        };
+        let limit = memory_lock_limit(&guard);
         if limit == 0 { return Err(LinuxError::EPERM.into()); }
         guard.aspace.lock().lock_pages(range, limit, flags & MLOCK_ONFAULT != 0)?;
     } else {

@@ -407,6 +407,9 @@ pub fn shmat(ns: &Arc<crate::ipc::Namespace>, id: i32, addr: usize, flags: usize
         }
         range.start
     };
+    if !aspace.future_lock_fits(length, || syscall::memory_lock_limit(&guard)) {
+        return Err(LinuxError::EAGAIN.into());
+    }
     let base = start.as_usize();
     let mut mapping_flags = MappingFlags::USER | MappingFlags::READ;
     if writable {
@@ -450,6 +453,8 @@ pub fn shmat(ns: &Arc<crate::ipc::Namespace>, id: i32, addr: usize, flags: usize
         },
     );
     attachments.record_owner(pid);
+    drop(table);
+    aspace.apply_future_lock(VirtAddrRange::from_start_size(start, length));
     Ok(base as isize)
 }
 
