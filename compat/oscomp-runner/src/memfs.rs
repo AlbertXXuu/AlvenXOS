@@ -423,14 +423,17 @@ impl FileHandle {
         self.0.lock().memfd.as_ref().map(|m| m.name.clone())
     }
 
-    pub fn seals(&self) -> AxResult<u32> {
-        self.0.lock().memfd.as_ref().map(|m| m.seals).ok_or(AxError::InvalidInput)
+    pub fn seals(&self, tmpfs: bool) -> AxResult<u32> {
+        self.0.lock().memfd.as_ref().map(|m| m.seals)
+            .or_else(|| tmpfs.then_some(SEAL_SEAL)).ok_or(AxError::InvalidInput)
     }
 
-    pub fn add_seals(&self, bits: u32) -> AxResult {
+    pub fn add_seals(&self, bits: u32, tmpfs: bool) -> AxResult {
         if bits & !(SEAL_SEAL | SEAL_GROW | SEAL_SHRINK | WRITE_SEALS) != 0 { return Err(AxError::InvalidInput); }
         let mut file = self.0.lock();
-        let m = file.memfd.as_mut().ok_or(AxError::InvalidInput)?;
+        let Some(m) = file.memfd.as_mut() else {
+            return Err(if tmpfs { LinuxError::EPERM.into() } else { AxError::InvalidInput });
+        };
         if m.seals & SEAL_SEAL != 0 { return Err(LinuxError::EPERM.into()); }
         if bits & SEAL_WRITE != 0 && m.seals & SEAL_WRITE == 0 && m.writable_maps != 0 {
             return Err(LinuxError::EBUSY.into());
@@ -1378,6 +1381,8 @@ impl FileSystem {
             .map_or((0, fallback), |node| (node.major, node.minor))
     }
 
+    pub fn is_tmpfs(&self) -> bool { self.0.as_ref().is_some_and(|m| m.kind == "tmpfs") }
+
     pub fn stats(&self) -> AxResult<FsStats> {
         if let Some(mount) = &self.0 {
             if let Some(volume) = &mount.vfat {
@@ -1392,7 +1397,7 @@ impl FileSystem {
         let quota = self.0.as_ref().and_then(|mount| mount.fs.lock().quota.clone());
         let (blocks, available) = quota.map_or((total / PAGE_SIZE_4K, free / PAGE_SIZE_4K), |q| q.capacity());
         Ok(FsStats {
-            magic: if self.0.as_ref().is_some_and(|m| m.kind == "tmpfs") { 0x01021994 } else { 0x858458f6 },
+            magic: if self.is_tmpfs() { 0x01021994 } else { 0x858458f6 },
             readonly: self.0.as_ref().is_some_and(|m| m.writers.load(Ordering::Acquire) < 0),
             block_size: 4096,
             blocks: blocks as u64,

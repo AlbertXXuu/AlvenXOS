@@ -4476,8 +4476,8 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> AxResult<isize> {
         if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
         if cmd == ADD_SEALS && entry.flags & (O_WRONLY | O_RDWR) == 0 { return Err(linux_err(LinuxError::EPERM)); }
         let file = entry.file.as_ref().ok_or(AxError::InvalidInput)?;
-        if cmd == GET_SEALS { return Ok(file.seals()? as isize); }
-        file.add_seals(arg as u32)?;
+        if cmd == GET_SEALS { return Ok(file.seals(entry.file_system.is_tmpfs())? as isize); }
+        file.add_seals(arg as u32, entry.file_system.is_tmpfs())?;
         return Ok(0);
     }
     if matches!(cmd, crate::file_leases::SET | crate::file_leases::GET | crate::file_leases::SETSIG | crate::file_leases::GETSIG) {
