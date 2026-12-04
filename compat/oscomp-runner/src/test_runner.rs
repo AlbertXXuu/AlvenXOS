@@ -66,6 +66,8 @@ const DEFAULT_LTP: &str = concat!(
     "readlinkat02:60,sendfile02:60,sendfile03:60,sendfile04:60,sendfile05:60,sendfile06:60,",
     "sendfile07:60,sigaltstack02:60,utime06:60,utime07:60,clone01:60,vfork01:60,",
     "execve01:60,",
+    // Descriptor ranges, pipe data movement, and readiness.
+    "close_range02:90,poll01:60,splice01:90,splice02:120,splice03:90,splice04:90,splice05:90,",
     // Additional pathname, credential, signal, timer and descriptor regressions.
     "access02:60,access03:60,access04:60,chroot01:60,chroot02:60,chroot03:60,",
     "chroot04:60,creat01:60,creat03:60,creat04:60,creat05:60,creat06:60,",
