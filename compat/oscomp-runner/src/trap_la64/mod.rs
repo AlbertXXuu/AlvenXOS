@@ -484,27 +484,31 @@ fn report_bad_fault(ecode: usize, badv: usize) {
 ///
 /// Two things must happen before `__restore` takes over:
 ///
-/// 1. the kernel stack pointer, kernel `$tp` and kernel `$r21` are recorded in
-///    the frame, because user code owns those registers while it runs;
+/// 1. the task's kernel stack top, kernel `$tp` and kernel `$r21` are recorded
+///    in the frame for the next user trap;
 /// 2. the frame is written back to the trap-context page (the generic syscall
 ///    code and `fork`/`execve` read it through `AddrSpace::read`).
 ///
 /// `__restore` then installs the user page table, restores `ERA`/`PRMD` and
 /// `ertn`s back to user mode.
 pub fn trap_return() -> ! {
-    let mut regs = [0usize; 3];
+    // `__restore` discards the current Rust frames. Start the next user trap
+    // at the task's stack top so repeated traps cannot grow the kernel stack.
+    let stack_top = axtask::current()
+        .kernel_stack_top()
+        .expect("a user task must have a kernel stack");
+    let mut regs = [0usize; 2];
     unsafe {
-        // LoongArch registers cannot be named from Rust inline asm (`$` is its
-        // placeholder prefix), so the moves live in `trap.S`.
+        // The kernel's `$tp` and `$r21` must be restored on the next user trap.
         unsafe extern "C" {
             fn la64_save_kernel_regs(out: *mut usize);
         }
         la64_save_kernel_regs(regs.as_mut_ptr());
     }
-    let (sp, tp, r21) = (regs[0], regs[1], regs[2]);
+    let [tp, r21] = regs;
     {
         let cx = current_trap_cx();
-        cx.kernel_sp = sp;
+        cx.kernel_sp = stack_top.as_usize();
         cx.kernel_tp = tp;
         cx.kernel_gp = r21;
         // A signal frame lives in writable user memory. PRMD is kernel-owned

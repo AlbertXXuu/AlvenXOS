@@ -364,7 +364,7 @@ __restore:
     ld.d    $a0,  $a0, 10*8
     ertn
 
-# Writes the current kernel $sp, $tp and $r21 into `*a0` (three `usize`s).
+# Writes the current kernel $tp and $r21 into `*a0` (two `usize`s).
 #
 # Called from `trap_return()`: Rust inline asm cannot name LoongArch
 # registers directly (`$` is its placeholder prefix), so the three moves live
@@ -373,9 +373,8 @@ __restore:
 .balign 4
 .globl la64_save_kernel_regs
 la64_save_kernel_regs:
-    st.d    $sp,  $a0, 0
-    st.d    $tp,  $a0, 8
-    st.d    $r21, $a0, 16
+    st.d    $tp,  $a0, 0
+    st.d    $r21, $a0, 8
     jirl    $zero, $ra, 0
 
 # TLB refill entry (installed into CSR.TLBRENTRY).  Without it the first
