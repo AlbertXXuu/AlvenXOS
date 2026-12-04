@@ -115,6 +115,8 @@ const DEFAULT_LTP: &str = concat!(
     "semop03:90,semop04:90,semget05:90,msgget03:90,msync01:90,setpgid03:90,",
     // Robust ownership hand-off and private wait/wake through the original executables.
     "get_robust_list01:90,set_robust_list01:90,futex_wait01:90,futex_wake01:90,",
+    // Sparse file allocation and reservation.
+    "fallocate01:90,fallocate02:90,fallocate03:90,",
     // Address-space lifecycle, page residency, and memory locking.
     "brk01:90,brk02:90,mmap01:90,mmap02:90,mmap03:90,mmap04:90,",
     "mmap05:90,mmap06:90,mmap08:90,mmap09:90,mmap10:90,mmap12:90,",
