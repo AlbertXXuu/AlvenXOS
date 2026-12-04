@@ -423,6 +423,114 @@ impl AddrSpace {
         Ok(())
     }
 
+    /// Resizes a user mapping, optionally relocating it within a free range.
+    pub fn remap(
+        &mut self,
+        old: VirtAddrRange,
+        new_size: usize,
+        in_place: Option<VirtAddrRange>,
+        move_area: Option<VirtAddrRange>,
+    ) -> AxResult<VirtAddr> {
+        let area = self.areas.find(old.start).ok_or(AxError::BadAddress)?;
+        let flags = area.flags();
+        if !flags.contains(MappingFlags::USER) {
+            return Err(AxError::BadAddress);
+        }
+        let backend = area.backend().clone();
+        let mut end = area.end();
+        while end < old.end {
+            // An earlier in-place growth may have added a separate descriptor
+            // for the same backing. A separately created mapping is a boundary.
+            let next = self.areas.find(end).ok_or(AxError::BadAddress)?;
+            if next.flags() != flags || !backend.same_lazy_mapping(next.backend()) {
+                return Err(AxError::BadAddress);
+            }
+            end = next.end();
+        }
+
+        if new_size <= old.size() {
+            if new_size < old.size() {
+                self.unmap(old.start + new_size, old.size() - new_size)?;
+            }
+            return Ok(old.start);
+        }
+        if self.locked_pages.range(old.start..old.end).next().is_some() {
+            return Err(AxError::OperationNotSupported);
+        }
+
+        if let Some(range) = in_place {
+            let tail = VirtAddrRange { start: old.end, end: range.end };
+            if !self.areas.overlaps(tail) {
+                backend.validate_remap(old.start, new_size)?;
+                self.map_with_backend(tail.start, tail.size(), flags, backend)?;
+                return Ok(old.start);
+            }
+        }
+
+        let limit = move_area.ok_or(AxError::NoMemory)?;
+        let new_start = self
+            .find_free_area(limit.start, new_size, limit)
+            .filter(|addr| addr.checked_add(new_size).is_some_and(|end| end <= limit.end))
+            .ok_or(AxError::NoMemory)?;
+        self.move_mapping(old, new_start, new_size, flags, &backend)?;
+        Ok(new_start)
+    }
+
+    fn move_mapping(
+        &mut self,
+        old: VirtAddrRange,
+        new_start: VirtAddr,
+        new_size: usize,
+        flags: MappingFlags,
+        backend: &Backend,
+    ) -> AxResult {
+        let relocated = backend.relocated(old.start, new_start, new_size)?;
+        self.map_with_backend(new_start, new_size, flags, relocated.clone())?;
+
+        // Map the same frames at the destination first. If page table allocation
+        // fails, removing the staging mapping drops only its own references.
+        let mapped = {
+            let mut cursor = self.pt.cursor();
+            backend.for_each_resident(old, |page| {
+                let (frame, flags, PageSize::Size4K) =
+                    cursor.query(page).map_err(|_| AxError::BadState)?
+                else {
+                    return Err(AxError::BadState);
+                };
+                let new_page = new_start + (page - old.start);
+                cursor
+                    .map(new_page, frame, PageSize::Size4K, flags)
+                    .map_err(|_| AxError::NoMemory)?;
+                relocated.record_inherited_page(new_page);
+                if !relocated.is_shared() && frame != zero_frame() {
+                    cow::share_frame(frame);
+                }
+                if self.cow_pages.contains(&page.as_usize()) {
+                    self.cow_pages.insert(new_page.as_usize());
+                }
+                Ok(())
+            })
+        };
+        if let Err(error) = mapped {
+            self.unmap(new_start, new_size)?;
+            return Err(error);
+        }
+
+        let compressed: Vec<_> = self
+            .compressed_pages
+            .in_range(old)
+            .filter_map(|page| {
+                let offset = page - old.start;
+                self.compressed_pages.get(page).map(|data| (offset, data.clone()))
+            })
+            .collect();
+        for (offset, data) in compressed {
+            self.compressed_pages.insert(new_start + offset, data);
+        }
+        self.unmap(old.start, old.size())?;
+        Ok(())
+    }
+
     /// Inherits the parent's mappings in `[start, end)` during fork.
     ///
     /// A child area inherits the parent permissions. Only resident pages

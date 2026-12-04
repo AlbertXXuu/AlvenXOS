@@ -194,6 +194,51 @@ impl Backend {
         child
     }
 
+    pub(crate) fn same_lazy_mapping(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Lazy { resident: left, .. }, Self::Lazy { resident: right, .. }) => {
+                Arc::ptr_eq(left, right)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn validate_remap(&self, old_start: VirtAddr, new_size: usize) -> AxResult {
+        match self {
+            Self::Lazy { backing: LazyBacking::Anonymous, file: None, .. } => Ok(()),
+            Self::Lazy { backing: LazyBacking::Shared { base, offset, .. }, .. } => offset
+                .checked_add(old_start - *base)
+                .and_then(|start| start.checked_add(new_size))
+                .map(|_| ())
+                .ok_or(AxError::NoMemory),
+            _ => Err(AxError::OperationNotSupported),
+        }
+    }
+
+    pub(crate) fn relocated(
+        &self,
+        old_start: VirtAddr,
+        new_start: VirtAddr,
+        new_size: usize,
+    ) -> AxResult<Self> {
+        self.validate_remap(old_start, new_size)?;
+        let mut backend = match self {
+            Self::Lazy { backing: LazyBacking::Shared { frames, base, offset, may_write }, .. } => {
+                Self::new_shared(new_start, frames.clone(), offset + (old_start - *base), *may_write)
+            }
+            _ => Self::new_lazy(LazyBacking::Anonymous),
+        };
+        if let Some(file) = self.file() {
+            let origin = FileMapping {
+                base: new_start,
+                offset: file.offset + (old_start - file.base),
+                ..file.as_ref().clone()
+            };
+            backend.set_file(Some(Arc::new(origin)));
+        }
+        Ok(backend)
+    }
+
     pub(crate) fn is_shared(&self) -> bool {
         matches!(self, Self::Lazy { backing: LazyBacking::Shared { .. }, .. })
     }

@@ -238,6 +238,12 @@ impl AttachmentSet {
         self.last_owner = pid;
     }
 
+    pub fn overlaps(&self, range: Range<usize>) -> bool {
+        self.entries
+            .values()
+            .any(|entry| entry.ranges.iter().any(|part| overlaps(part, &range)))
+    }
+
     pub fn protect(&self, range: Range<usize>, flags: MappingFlags) -> AxResult {
         if flags.contains(MappingFlags::WRITE)
             && self.entries.values().any(|entry| {

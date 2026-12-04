@@ -125,6 +125,7 @@ pub const SYS_UMASK:      usize = 166;
 pub const SYS_BRK:        usize = 214;
 pub const SYS_MMAP:       usize = 222;
 pub const SYS_MUNMAP:     usize = 215;
+pub const SYS_MREMAP:     usize = 216;
 pub const SYS_MPROTECT:   usize = 226;
 
 // File system
@@ -415,6 +416,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_SHMDT      => crate::sysv_shm::shmdt(args[0]),
         SYS_MMAP       => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),
         SYS_MUNMAP     => sys_munmap(args[0], args[1]),
+        SYS_MREMAP     => sys_mremap(args[0], args[1], args[2], args[3], args[4]),
         SYS_MPROTECT   => sys_mprotect(args[0], args[1], args[2]),
 
         // I/O
@@ -2202,6 +2204,57 @@ fn sys_mmap(
     );
 
     Ok(start.as_usize() as isize)
+}
+
+/// Resize a mapped range in place or move it to a free user address.
+fn sys_mremap(
+    addr: usize,
+    old_size: usize,
+    new_size: usize,
+    flags: usize,
+    new_addr: usize,
+) -> AxResult<isize> {
+    const MAYMOVE: usize = 1;
+    const FIXED: usize = 2;
+    if flags & !(MAYMOVE | FIXED) != 0
+        || (flags & FIXED != 0 && flags & MAYMOVE == 0)
+        || !VirtAddr::from_usize(addr).is_aligned_4k()
+    {
+        return Err(AxError::InvalidInput);
+    }
+
+    let old_size = mapping_length(old_size)?;
+    let new_size = mapping_length(new_size)?;
+    let old = user_mapping_range(addr, old_size).map_err(|_| AxError::BadAddress)?;
+    if flags & FIXED != 0 {
+        let target = user_mapping_range(new_addr, new_size)?;
+        if target.overlaps(old) {
+            return Err(AxError::InvalidInput);
+        }
+        return Err(AxError::OperationNotSupported);
+    }
+
+    let in_place = user_mapping_range(addr, new_size).ok();
+    let arena = VirtAddrRange {
+        start: layout::user_mmap_base(),
+        end: layout::user_mmap_top(),
+    };
+    let move_area = (flags & MAYMOVE != 0).then_some(arena);
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let mut attachments = guard.shm_attachments.lock();
+    if new_size > old_size && attachments.overlaps(addr..old.end.as_usize()) {
+        return Err(if move_area.is_some() {
+            AxError::OperationNotSupported
+        } else {
+            AxError::NoMemory
+        });
+    }
+    let new_start = guard.aspace.lock().remap(old, new_size, in_place, move_area)?;
+    if new_size < old_size {
+        attachments.remove_range(addr + new_size..old.end.as_usize(), guard.tgid as i32);
+    }
+    Ok(new_start.as_usize() as isize)
 }
 
 /// sys_munmap: Unmap memory from the process address space.
