@@ -14,7 +14,7 @@ mod linear;
 mod shared;
 mod zero;
 
-pub(crate) use alloc::{alloc_frame, dealloc_frame};
+pub(crate) use alloc::{alloc_frame, dealloc_frame, release_frame};
 pub use shared::{PageQuota, SharedPages};
 pub(crate) use zero::{materialize_zero_page, zero_frame};
 

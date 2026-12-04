@@ -94,23 +94,25 @@ pub enum PipeWrite {
 }
 
 struct PipePage {
+    pinned: Option<axmm::PinnedUserPage>,
     end: usize,
     unread: usize,
     source: PipeWrite,
 }
 
-/// Bytes carry payload; page descriptors preserve Linux pipe slot occupancy,
-/// packet boundaries and the mergeable end of the last ordinary write.
+/// Ordinary writes store bytes. User-spliced slots hold readable frames instead.
+/// Page descriptors also track packet boundaries and mergeable ordinary writes.
 #[derive(Default)]
 pub struct PipeBuffer {
+    pinned_bytes: usize,
     bytes: VecDeque<u8>,
     // Local stream socket pairs use byte capacity and have no pipe pages.
     pages: Option<VecDeque<PipePage>>,
 }
 
 impl PipeBuffer {
-    pub fn len(&self) -> usize { self.bytes.len() }
-    pub fn is_empty(&self) -> bool { self.bytes.is_empty() }
+    pub fn len(&self) -> usize { self.bytes.len() + self.pinned_bytes }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
 
     pub fn occupied_capacity(&self) -> usize {
         self.pages.as_ref().map_or(self.len(), |pages| pages.len() * PAGE_SIZE_4K)
@@ -151,7 +153,7 @@ impl PipeBuffer {
         let mut remaining = fresh;
         while remaining != 0 {
             let n = remaining.min(PAGE_SIZE_4K - offset);
-            pages.push_back(PipePage { end: offset + n, unread: n, source });
+            pages.push_back(PipePage { end: offset + n, unread: n, source, pinned: None });
             remaining -= n;
             offset = 0;
         }
@@ -159,35 +161,68 @@ impl PipeBuffer {
         Ok(count)
     }
 
+    pub fn push_user_page(&mut self, page: axmm::PinnedUserPage, offset: usize, count: usize) -> AxResult<usize> {
+        let pages = self.pages.as_mut().ok_or(AxError::BadFileDescriptor)?;
+        pages.try_reserve(1).map_err(|_| AxError::NoMemory)?;
+        pages.push_back(PipePage {
+            end: offset + count, unread: count, source: PipeWrite::File { offset }, pinned: Some(page),
+        });
+        self.pinned_bytes += count;
+        Ok(count)
+    }
+
+    pub fn first_slot_len(&self) -> usize {
+        self.pages.as_ref().and_then(|p| p.front()).map_or(self.len(), |p| p.unread)
+    }
+
     /// Inspect bytes without consuming a packet or releasing a pipe slot.
     pub fn peek_for_splice(&self, count: usize) -> AxResult<Vec<u8>> {
         let count = count.min(self.len());
         let mut data = Vec::new();
         data.try_reserve_exact(count).map_err(|_| AxError::NoMemory)?;
-        data.extend(self.bytes.iter().take(count).copied());
-        Ok(data)
-    }
-
-    fn advance_splice_pages(pages: &mut VecDeque<PipePage>, mut count: usize) {
-        while count != 0 {
-            let page = pages.front_mut().expect("queued pipe bytes have a page");
-            let advance = count.min(page.unread);
-            page.unread -= advance;
-            count -= advance;
-            if page.unread == 0 {
-                pages.pop_front();
+        if self.pinned_bytes == 0 {
+            data.extend(self.bytes.iter().take(count).copied());
+            return Ok(data);
+        }
+        let mut bytes = self.bytes.iter().copied();
+        for slot in self.pages.as_ref().expect("pinned bytes belong to a pipe") {
+            if data.len() == count { break; }
+            let n = slot.unread.min(count - data.len());
+            if let Some(page) = &slot.pinned {
+                let start = data.len();
+                data.resize(start + n, 0);
+                page.copy_into(slot.end - slot.unread, &mut data[start..]);
+            } else {
+                data.extend(bytes.by_ref().take(n));
             }
         }
+        Ok(data)
     }
 
     /// Consume only the bytes that the destination accepted.
     pub fn consume_for_splice(&mut self, count: usize, capacity: usize) -> bool {
         let was_full = self.occupied_capacity() == capacity;
-        self.bytes.drain(..count);
-        if let Some(pages) = &mut self.pages {
-            Self::advance_splice_pages(pages, count);
-        }
+        self.discard_front(count);
         was_full && self.occupied_capacity() < capacity
+    }
+
+    fn discard_front(&mut self, count: usize) {
+        let mut ordinary = count;
+        if let Some(pages) = &mut self.pages {
+            let mut remaining = count;
+            while remaining != 0 {
+                let page = pages.front_mut().expect("queued pipe bytes have a page");
+                let advance = remaining.min(page.unread);
+                if page.pinned.is_some() {
+                    ordinary -= advance;
+                    self.pinned_bytes -= advance;
+                }
+                page.unread -= advance;
+                remaining -= advance;
+                if page.unread == 0 { pages.pop_front(); }
+            }
+        }
+        self.bytes.drain(..ordinary);
     }
 
     pub fn move_splice_to(&mut self, output: &mut Self, capacity: usize, count: usize) -> AxResult<usize> {
@@ -198,39 +233,40 @@ impl PipeBuffer {
             if space == 0 {
                 break;
             }
-            let mut count = (limit - copied).min(space);
-            let mut descriptor = None;
-            if output.pages.is_some() {
-                descriptor = Some(if let Some(page) = self.pages.as_ref().and_then(|p| p.front()) {
-                    count = count.min(page.unread);
-                    let start = page.end - page.unread;
-                    let source = if count == page.unread || matches!(page.source, PipeWrite::Packet) {
-                        page.source
-                    } else {
-                        PipeWrite::File { offset: start }
-                    };
-                    PipePage { end: start + count, unread: count, source }
-                } else {
-                    count = count.min(PAGE_SIZE_4K);
-                    PipePage { end: count, unread: count, source: PipeWrite::File { offset: 0 } }
-                });
-            }
-            // Reserve destination space before consuming source bytes, including on a short transfer.
-            if output.bytes.try_reserve(count).is_err()
-                || output.pages.as_mut().is_some_and(|pages| pages.try_reserve(1).is_err())
+            let count = (limit - copied).min(space).min(self.first_slot_len());
+            // A stream socket has no page descriptors. Split its bytes into slots
+            // when splicing to a pipe, and materialize a source pin when splicing to a socket.
+            let count = if self.pages.is_none() && output.pages.is_some() {
+                count.min(PAGE_SIZE_4K)
+            } else { count };
+            let front = self.pages.as_ref().and_then(|p| p.front());
+            let pin = front.and_then(|p| p.pinned.as_ref());
+            let start = front.map_or(0, |p| p.end - p.unread);
+            let keep_pin = pin.is_some() && output.pages.is_some();
+            if (!keep_pin && output.bytes.try_reserve(count).is_err())
+                || output.pages.as_mut().is_some_and(|p| p.try_reserve(1).is_err())
             {
-                if copied == 0 {
-                    return Err(AxError::NoMemory);
-                }
+                if copied == 0 { return Err(AxError::NoMemory); }
                 break;
             }
-            if let (Some(pages), Some(page)) = (&mut output.pages, descriptor) {
-                pages.push_back(page);
+            if let Some(pages) = &mut output.pages {
+                let source = front.filter(|p| count == p.unread || matches!(p.source, PipeWrite::Packet))
+                    .map_or(PipeWrite::File { offset: start }, |p| p.source);
+                pages.push_back(PipePage {
+                    end: start + count, unread: count, source, pinned: pin.cloned(),
+                });
             }
-            output.bytes.extend(self.bytes.drain(..count));
-            if let Some(pages) = &mut self.pages {
-                Self::advance_splice_pages(pages, count);
+            match pin {
+                Some(_) if keep_pin => output.pinned_bytes += count,
+                Some(page) => {
+                    // VecDeque can wrap. The destination reservation above covers all bytes.
+                    let old = output.bytes.len();
+                    output.bytes.resize(old + count, 0);
+                    page.copy_into(start, &mut output.bytes.make_contiguous()[old..]);
+                }
+                None => output.bytes.extend(self.bytes.iter().take(count).copied()),
             }
+            self.discard_front(count);
             copied += count;
         }
         Ok(copied)
@@ -253,7 +289,7 @@ impl PipeBuffer {
                 break;
             }
             let size = page.unread.min(count - duplicated);
-            if output.bytes.try_reserve(size).is_err() || output_pages.try_reserve(1).is_err() {
+            if (page.pinned.is_none() && output.bytes.try_reserve(size).is_err()) || output_pages.try_reserve(1).is_err() {
                 if duplicated == 0 {
                     return Err(AxError::NoMemory);
                 }
@@ -265,8 +301,12 @@ impl PipeBuffer {
             } else {
                 PipeWrite::File { offset: start }
             };
-            output.bytes.extend(source.by_ref().take(size));
-            output_pages.push_back(PipePage { end: start + size, unread: size, source: kind });
+            if page.pinned.is_some() {
+                output.pinned_bytes += size;
+            } else {
+                output.bytes.extend(source.by_ref().take(size));
+            }
+            output_pages.push_back(PipePage { end: start + size, unread: size, source: kind, pinned: page.pinned.clone() });
             duplicated += size;
         }
         Ok(duplicated)
@@ -275,28 +315,24 @@ impl PipeBuffer {
     /// Return whether removing the data makes more write space available to
     /// a blocked writer or an edge-triggered observer.
     pub fn read(&mut self, count: usize, capacity: usize) -> AxResult<(Vec<u8>, bool)> {
-        let mut out = Vec::new();
         let limit = count.min(self.len());
-        out.try_reserve(limit).map_err(|_| AxError::NoMemory)?;
-        let Some(pages) = &mut self.pages else {
-            out.extend(self.bytes.drain(..limit));
-            return Ok((out, limit > 0));
-        };
-        let was_full = pages.len() * PAGE_SIZE_4K == capacity;
-        while out.len() < limit {
-            let page = pages.front_mut().expect("queued pipe bytes have a page");
-            let n = page.unread.min(limit - out.len());
-            out.extend(self.bytes.drain(..n));
-            page.unread -= n;
-            if matches!(page.source, PipeWrite::Packet) {
-                self.bytes.drain(..page.unread);
-                pages.pop_front();
-                break;
+        let mut take = limit;
+        let mut consume = limit;
+        if let Some(pages) = &self.pages {
+            let mut before = 0;
+            for page in pages {
+                if before >= limit { break; }
+                if matches!(page.source, PipeWrite::Packet) {
+                    consume = before + page.unread;
+                    take = limit.min(consume);
+                    break;
+                }
+                before += page.unread;
             }
-            if page.unread == 0 { pages.pop_front(); }
         }
-        let newly_writable = was_full && pages.len() * PAGE_SIZE_4K < capacity;
-        Ok((out, newly_writable))
+        let data = self.peek_for_splice(take)?;
+        let newly_writable = self.consume_for_splice(consume, capacity);
+        Ok((data, newly_writable || self.pages.is_none() && consume != 0))
     }
 }
 

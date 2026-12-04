@@ -38,6 +38,37 @@ pub struct AddrSpace {
     compressed_read_next: Option<VirtAddr>,
 }
 
+/// A readable user frame held independently of its original virtual mapping.
+pub struct PinnedUserPage(PhysAddr);
+
+impl PinnedUserPage {
+    fn retain(frame: PhysAddr) -> Self {
+        if frame != zero_frame() {
+            cow::retain(frame, cow::FrameReference::Pin);
+        }
+        Self(frame)
+    }
+
+    /// Copy a range of this frame to kernel memory.
+    pub fn copy_into(&self, offset: usize, dest: &mut [u8]) {
+        assert!(offset <= PAGE_SIZE_4K && dest.len() <= PAGE_SIZE_4K - offset);
+        // SAFETY: the pin owns a live frame reference and the range stays in that frame.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                phys_to_virt(self.0 + offset).as_ptr(), dest.as_mut_ptr(), dest.len(),
+            );
+        }
+    }
+}
+
+impl Clone for PinnedUserPage {
+    fn clone(&self) -> Self { Self::retain(self.0) }
+}
+
+impl Drop for PinnedUserPage {
+    fn drop(&mut self) { crate::backend::release_frame(self.0, cow::FrameReference::Pin); }
+}
+
 /// Kernel accounting for one user VMA. Page counts exclude the permanent
 /// zero page and nonresident compressed pages.
 pub struct MappingStats {
@@ -82,6 +113,23 @@ impl AddrSpace {
     /// Queries the mapping of `vaddr` (physical address, flags, page size).
     pub fn query(&self, vaddr: VirtAddr) -> AxResult<(PhysAddr, MappingFlags, axhal::paging::PageSize)> {
         self.pt.query(vaddr).map_err(|_| AxError::BadAddress)
+    }
+
+    /// Retain the readable RAM page containing a user address, faulting it in if needed.
+    pub fn pin_user_page(&mut self, addr: VirtAddr) -> AxResult<PinnedUserPage> {
+        let area = self.areas.find(addr).ok_or(AxError::BadAddress)?;
+        let access = MappingFlags::READ | MappingFlags::USER;
+        if !arch_access_flags(area.flags()).contains(access) || matches!(area.backend(), Backend::Linear { .. }) {
+            return Err(AxError::BadAddress);
+        }
+        let page = addr.align_down_4k();
+        if self.pt.query(page).is_err() && !self.handle_page_fault(page, access) {
+            return Err(AxError::BadAddress);
+        }
+        match self.pt.query(page) {
+            Ok((frame, flags, PageSize::Size4K)) if flags.contains(access) => Ok(PinnedUserPage::retain(frame)),
+            _ => Err(AxError::BadAddress),
+        }
     }
 
     /// Identifies a word inside an object shared by multiple address spaces.
@@ -957,8 +1005,8 @@ impl AddrSpace {
                 else {
                     return Err(AxError::BadState);
                 };
-                if frame == zero_frame() || self.cow_pages.contains(&page.as_usize())
-                    || self.locked_pages.contains(&page)
+                if frame == zero_frame() || cow::is_pinned(frame)
+                    || self.cow_pages.contains(&page.as_usize()) || self.locked_pages.contains(&page)
                 {
                     continue;
                 }

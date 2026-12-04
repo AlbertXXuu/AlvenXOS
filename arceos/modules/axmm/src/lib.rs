@@ -10,7 +10,7 @@ mod aspace;
 mod backend;
 mod cow;
 
-pub use self::aspace::{AddrSpace, MappingStats};
+pub use self::aspace::{AddrSpace, MappingStats, PinnedUserPage};
 pub use self::backend::{Backend, FileBusError, FileMapping, PageSource, PageQuota, SharedPages};
 pub use self::cow::ref_count as frame_ref_count;
 

@@ -95,6 +95,10 @@ pub(super) fn map_zeroed_page(
 /// (see [`crate::cow`]); it must only go back to the allocator once the last
 /// one lets go. `put_frame` reports whether somebody else still maps it.
 pub(crate) fn dealloc_frame(frame: PhysAddr) {
+    release_frame(frame, cow::FrameReference::Owner);
+}
+
+pub(crate) fn release_frame(frame: PhysAddr, reference: cow::FrameReference) {
     if frame == super::zero_frame() {
         return;
     }
@@ -114,7 +118,7 @@ pub(crate) fn dealloc_frame(frame: PhysAddr) {
         );
         return;
     }
-    if cow::put_frame(frame) {
+    if cow::put_frame(frame, reference) {
         debug!(
             "cow: frame {:#x} still shared, not freed",
             frame.as_usize()

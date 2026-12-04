@@ -347,3 +347,154 @@ pub(super) fn transfer(
     }
     Ok(n as isize)
 }
+
+/// Pin ordinary user pages while their slots are queued. MOVE, MORE and GIFT
+/// do not require the consumer to steal the page; our consumers retain or copy it.
+fn user_to_pipe(pipe: &MemPipe, vectors: &[(usize, usize)], nonblocking: bool) -> AxResult<usize> {
+    use memory_addr::{PAGE_SIZE_4K, VirtAddr};
+
+    let aspace = current_pcb().lock().aspace.clone();
+    let flags = if nonblocking { O_NONBLOCK } else { 0 };
+    let count = with_pipe_space(pipe, flags, |queue, capacity| {
+        let mut aspace = aspace.lock();
+        let mut done = 0;
+        for &(mut address, mut remaining) in vectors {
+            while remaining != 0 {
+                if queue.occupied_capacity() >= capacity {
+                    return Ok(done);
+                }
+                let offset = address % PAGE_SIZE_4K;
+                let count = remaining.min(PAGE_SIZE_4K - offset);
+                let appended = aspace
+                    .pin_user_page(VirtAddr::from_usize(address))
+                    .map_err(AxError::from)
+                    .and_then(|page| queue.push_user_page(page, offset, count));
+                match appended {
+                    Ok(n) => {
+                        done += n;
+                        remaining -= n;
+                        address += n;
+                    }
+                    Err(_) if done != 0 => return Ok(done),
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(done)
+    })?;
+    pipe.notify_readers();
+    Ok(count)
+}
+
+fn pipe_to_user(
+    pipe: &MemPipe,
+    vectors: &[(usize, usize)],
+    total: usize,
+    nonblocking: bool,
+) -> AxResult<usize> {
+    use axhal::paging::MappingFlags;
+    use memory_addr::VirtAddr;
+
+    let aspace = current_pcb().lock().aspace.clone();
+    loop {
+        let generation = pipe.read_generation.load(Ordering::Acquire);
+        let mut queue = pipe.buffer.lock();
+        if queue.is_empty() {
+            if pipe.writers.load(Ordering::Acquire) == 0 {
+                return Ok(0);
+            }
+            drop(queue);
+            if nonblocking {
+                return Err(AxError::WouldBlock);
+            }
+            wait_for_io(&pipe.read_wait, &pipe.read_generation, generation)?;
+            continue;
+        }
+
+        let mut index = 0;
+        let mut offset = 0;
+        let mut done = 0;
+        let mut wake_writers = false;
+        let mut aspace = aspace.lock();
+        // Linux's pipe-to-user actor commits one pipe slot at a time. A fault
+        // halfway through a slot leaves that slot available for a retry.
+        let result = (|| -> AxResult<usize> {
+            while done < total && !queue.is_empty() {
+                let count = queue.first_slot_len().min(total - done);
+                let data = queue.peek_for_splice(count)?;
+                let mut consumed = 0;
+                while consumed < count {
+                    while offset == vectors[index].1 {
+                        index += 1;
+                        offset = 0;
+                    }
+                    let (base, length) = vectors[index];
+                    let address = VirtAddr::from_usize(base + offset);
+                    let page_left =
+                        memory_addr::PAGE_SIZE_4K - (base + offset) % memory_addr::PAGE_SIZE_4K;
+                    let n = (length - offset).min(count - consumed).min(page_left);
+                    super::prepare_user_buffer(&mut aspace, address, n, MappingFlags::WRITE)?;
+                    aspace.write(address, &data[consumed..consumed + n])?;
+                    consumed += n;
+                    offset += n;
+                }
+                wake_writers |= queue.consume_for_splice(count, pipe.capacity());
+                done += count;
+            }
+            Ok(done)
+        })();
+        drop(aspace);
+        drop(queue);
+        if wake_writers {
+            pipe.notify_writers();
+        }
+        return if done != 0 { Ok(done) } else { result };
+    }
+}
+
+pub(super) fn user_vectors(fd: usize, iov: usize, count: usize, flags: u32) -> AxResult<isize> {
+    if flags & !SPLICE_VALID_FLAGS != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let pcb = current_pcb();
+    let task = pcb.lock();
+    let table = task.fd_table.lock();
+    let entry = table.get(fd).cloned();
+    if entry.as_ref().is_some_and(|e| e.flags & O_PATH != 0)
+        || (entry.is_none() && table.get_socket(fd).is_none())
+    {
+        return Err(AxError::BadFileDescriptor);
+    }
+    drop(table);
+    drop(task);
+
+    let mut vectors = super::read_iovecs(iov, count)?;
+    let mut total = 0;
+    for (address, len) in &mut vectors {
+        if *len > isize::MAX as usize {
+            return Err(AxError::InvalidInput);
+        }
+        if address
+            .checked_add(*len)
+            .is_none_or(|end| end > crate::uaccess::USER_SPACE_END)
+        {
+            return Err(AxError::BadAddress);
+        }
+        *len = (*len).min(crate::uaccess::MAX_RW_COUNT - total);
+        total += *len;
+    }
+    if total == 0 {
+        return Ok(0);
+    }
+
+    let entry = entry.ok_or(AxError::BadFileDescriptor)?;
+    let nonblocking = flags & SPLICE_NONBLOCK != 0;
+    let n = match &entry.kind {
+        FdKind::PipeRead(pipe) => pipe_to_user(pipe, &vectors, total, nonblocking)?,
+        FdKind::PipeWrite(pipe) | FdKind::PipeReadWrite(pipe) => {
+            user_to_pipe(pipe, &vectors, nonblocking)?
+        }
+        _ => return Err(AxError::BadFileDescriptor),
+    };
+    Ok(n as isize)
+}
