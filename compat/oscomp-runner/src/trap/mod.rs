@@ -34,6 +34,26 @@ fn handle_memory_fault(code: usize, address: usize, access: axhal::paging::Mappi
     current_add_signal(signal);
 }
 
+/// `sigreturn` 跳板字节码（架构层唯一一份定义）。
+///
+/// 装信号处理函数时，内核把这 8 个字节写进 `layout::sigtrampoline()` 页；
+/// 用户态处理函数返回时跳到 `layout::sigtrampoline()`，由这段字节发起
+/// `rt_sigreturn`(139) 系统调用。
+///
+/// 这里（连同 `trap_la64` 的同名函数）是**唯一**来源：以前
+/// `process.rs` / `test_elf_runner.rs` / `syscall.rs` 的 `execve` 各抄了一份，
+/// 而 `execve` 那份写死了 RISC-V 字节 —— 龙芯上任何走 `execve` +
+/// 带 `SA_RESTORER` 信号处理函数的程序都会在跳板里执行 RISC-V 指令而 SIGILL。
+/// 现在三个调用点都取 `crate::trap::sigreturn_trampoline()`，
+/// `arch_contract` 会强制每个架构都提供它。
+#[inline]
+pub fn sigreturn_trampoline() -> [u8; 8] {
+    [
+        0x93, 0x08, 0xb0, 0x08, // li a7, 139  (rt_sigreturn)
+        0x73, 0x00, 0x00, 0x00, // ecall
+    ]
+}
+
 /// Map trampoline code into the kernel page table at the TRAMPOLINE address.
 ///
 /// The trap.S code (__alltraps, __restore) is linked at a kernel virtual

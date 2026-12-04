@@ -2820,22 +2820,15 @@ pub fn create_init_process(
                 MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER,
                 true,
             )?;
-            #[cfg(target_arch = "riscv64")]
-            let sigreturn_code: [u8; 8] = [
-                0x93, 0x08, 0xb0, 0x08, // li a7, 139
-                0x73, 0x00, 0x00, 0x00, // ecall
-            ];
-            #[cfg(target_arch = "loongarch64")]
-            let sigreturn_code: [u8; 8] = [
-                0x0b, 0x2c, 0x82, 0x14, // addi.d $a7 ($r11), $zero, 139
-                0x00, 0x00, 0x2b, 0x00, // syscall 0
-            ];
-            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-            let sigreturn_code: [u8; 8] = [0; 8];
-            aspace.write(layout::sigtrampoline(), &sigreturn_code)?;
+            // 跳板机器码由架构层提供**唯一**一份（`crate::trap::sigreturn_trampoline`）。
+            // 以前这里、`test_elf_runner.rs` 和 `syscall.rs` 的 `execve` 里
+            // 各抄了一份，其中 `execve` 那份写死了 RISC-V 字节 —— 龙芯上任何
+            // 走 `execve` + 信号处理函数（`SA_RESTORER`）的程序都会在跳板里
+            // 执行 RISC-V 指令而 SIGILL。
+            aspace.write(layout::sigtrampoline(), &crate::trap::sigreturn_trampoline())?;
 
             // Initialize trap context in user space
-            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            #[cfg(has_user_trap)]
             {
                 let trap_ctx = crate::trap::TrapContext::app_init_context(
                     entry_point.as_usize(),

@@ -17,34 +17,52 @@ mod ext4_vfs;
 mod myfs;
 mod trace;
 
-// RISC-V only modules (trap handling, board, etc.)
+// ============================================================
+// 架构层（arch layer）
+// ============================================================
+//
+// 这里的 `cfg` 只写两种东西：
+//
+//  * **能力**（`has_user_trap` / `has_external_irq`）——由 `build.rs` 按
+//    `target_arch` 发出，表达"这个架构提供什么"。架构无关的代码（`fork`、
+//    `execve`、`read(0,..)`）一律只认能力，不再枚举架构名，见
+//    `docs/dual-arch.md`。
+//  * **身份**（`target_arch = "..."`）——"这块汇编/这组 CSR 属于谁"，
+//    只出现在架构层内部。
 #[cfg(target_arch = "riscv64")]
 mod board;
 #[cfg(target_arch = "riscv64")]
 mod core_dump;
 #[cfg(target_arch = "riscv64")]
-mod trap;
-#[cfg(target_arch = "riscv64")]
-mod timer;
-#[cfg(target_arch = "loongarch64")]
-mod timer;
-#[cfg(target_arch = "riscv64")]
 mod sbi;
-// PLIC interrupt controller + external interrupt dispatch (UART0 RX).
+// PLIC 中断控制器 + 外部中断分发（UART0 接收）。
 #[cfg(target_arch = "riscv64")]
 mod plic;
 #[cfg(target_arch = "riscv64")]
 mod irq;
 
-// Stub trap module for the architectures this runner does not support yet.
-#[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-#[path = "trap_stub.rs"]
+// 定时器 + 用户态陷入层：只有提供用户态陷入实现的架构才需要。
+#[cfg(has_user_trap)]
+mod timer;
+
+// RISC-V：`src/trap/`（trampoline 页 + `sret`）。
+#[cfg(target_arch = "riscv64")]
 mod trap;
 
-// LoongArch64 trap entry / context save-restore.
+// LoongArch64：`src/trap_la64/`（DMW2 直映、无 trampoline、`ertn` 返回）。
 #[cfg(target_arch = "loongarch64")]
 #[path = "trap_la64/mod.rs"]
 mod trap;
+
+// 其它架构：空实现 + 运行时显式 panic，保证仍能编译。
+#[cfg(not(has_user_trap))]
+#[path = "trap_stub.rs"]
+mod trap;
+
+// 双架构"契约"：把上面这些模块必须提供的 API 固定成一条 trait，
+// 任一架构漏实现 / 改签名都在**编译期**报错（见该文件的说明）。
+#[cfg(has_user_trap)]
+mod arch_contract;
 
 // Multi-process support modules
 mod process;
@@ -182,6 +200,16 @@ use axhal::power::system_off;
 fn main() {
     println!("==== oscomp-runner start ====");
 
+    // LoongArch64: keep the per-trap trace off by default.
+    //
+    // Recording every trap prints ~3 lines to the 16550 UART, and one line of
+    // output already costs more than the 10 ms tick period on this platform.
+    // With tracing on, the trap handler spends the whole tick writing to the
+    // console and user mode never gets to run (the guest clock barely
+    // advances).  The switch is still there: `trace::set_verbose(true)`.
+    #[cfg(target_arch = "loongarch64")]
+    crate::trace::set_verbose(false);
+
     // Initialize the process manager
     crate::process::process_manager();
 
@@ -193,7 +221,7 @@ fn main() {
     );
 
     // Initialize trap handling
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(has_user_trap)]
     {
         println!("Initializing trap handling...");
         // RISC-V: map the trampoline code into the kernel page table at
@@ -212,7 +240,7 @@ fn main() {
     }
 
     // Enable timer before running tests
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(has_user_trap)]
     {
         crate::trap::enable_timer_interrupt();
         crate::timer::set_next_trigger();

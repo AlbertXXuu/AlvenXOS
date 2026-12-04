@@ -29,13 +29,13 @@ use core::arch::{asm, global_asm};
 
 use memory_addr::VirtAddr;
 
-use crate::syscall::syscall_dispatch;
+use crate::syscall::{SYS_RT_SIGRETURN, SYS_WAITID, SYS_WAITPID, syscall_dispatch};
 use crate::task::{
     check_fatal_signals, current_add_signal, current_trap_cx, current_trap_cx_user_va,
     current_user_token, deliver_signal, exit_current_and_run_next_by_signal,
     suspend_current_and_run_next, SIGBUS, SIGILL, SIGSEGV,
 };
-use crate::timer::{check_timer, set_next_trigger};
+use crate::timer::{check_timer, poll_real_timers};
 
 pub use context::TrapContext;
 
@@ -62,6 +62,41 @@ const ECODE_IPE: usize = 0xe; // privileged instruction error
 
 // `ECFG` line numbers.
 const ECFG_TIMER_LINE: usize = 11;
+
+/// `ESTAT` bits 12:0 are the pending interrupt lines (13 of them).
+const ESTAT_INT_MASK: usize = 0x1fff;
+
+/// The only defined bit of `TICLR`: `TI`, write 1 to acknowledge the timer.
+const TICLR_TI: usize = 1 << 0;
+
+/// Exception code extracted from `ESTAT[21:16]`.
+#[inline]
+const fn exception_code(estat: usize) -> usize {
+    (estat >> ESTAT_ECODE_SHIFT) & ESTAT_ECODE_MASK
+}
+
+/// Whether any interrupt line is pending (`ESTAT[12:0] != 0`).
+#[inline]
+const fn has_pending_interrupt(estat: usize) -> bool {
+    estat & ESTAT_INT_MASK != 0
+}
+
+// 编译期不变量（`ESTAT` 的位含义、`ECFG` 行号、`TICLR` 只有 bit0）：
+//
+// * `ESTAT_IS_TIMER` 与 `ECFG_TIMER_LINE` 出自手册同一张中断线表格，改一个
+//   就必须改另一个，否则"使能的线"和"识别的线"错位。
+// * `TICLR` **只有 bit0 (`TI`) 有定义**。以前这里写 `1 << 11`（错把 `ESTAT`
+//   的行号当成 `TICLR` 的位号），于是定时器中断永远清不掉：`ertn` 之后立刻
+//   再陷入，内核态中断风暴，用户态一次都跑不到（QEMU `-d int` 里 40 秒
+//   1300 万行 `vector = 11`，`ertn` 到 PLV3 的计数为 0）。
+const _: () = {
+    assert!(ESTAT_IS_TIMER == 1 << ECFG_TIMER_LINE);
+    assert!(TICLR_TI == 1);
+    assert!(exception_code(ECODE_SYS << ESTAT_ECODE_SHIFT) == ECODE_SYS);
+    assert!(exception_code(0) == 0);
+    assert!(has_pending_interrupt(ESTAT_IS_TIMER));
+    assert!(!has_pending_interrupt(ECODE_SYS << ESTAT_ECODE_SHIFT));
+};
 
 #[inline]
 fn read_estat() -> usize {
@@ -103,6 +138,26 @@ fn write_csr_entry(csr: usize, value: usize) {
     }
 }
 
+/// Enables the base floating-point unit (`EUEN.FPE`) for user mode.
+///
+/// `EUEN.FPE` is zero after reset, and LoongArch raises an `FPD` exception
+/// (exception code `0xf`) for *every* floating-point instruction while it is
+/// clear.  The kernel itself is built for
+/// `loongarch64-unknown-none-softfloat`, so nothing else turns the FPU on and
+/// the first FP instruction glibc executes in a test binary (quite early:
+/// `printf`/`memcpy` both use it) traps.
+///
+/// The SIMD bit (`EUEN.SXE`) is deliberately **not** set: `trap.S` saves the
+/// 32 architectural FPRs as 64-bit values, which is only a complete context
+/// for base floating point.  Enabling LSX would silently drop the upper 64
+/// bits of every vector register on a task switch.
+fn enable_fpu() {
+    let mut euen: usize;
+    unsafe { asm!("csrrd {0}, 0x2", out(reg) euen) };
+    euen |= 1 << 0; // EUEN.FPE
+    unsafe { asm!("csrwr {0}, 0x2", inout(reg) euen => _) };
+}
+
 /// Installs the exception and TLB-refill entry points.
 ///
 /// Both must be 4 KiB aligned; `trap.S` guarantees that with `.balign 4096`.
@@ -114,6 +169,7 @@ pub fn init() {
         fn oscomp_trap_entry();
         fn oscomp_tlb_refill();
     }
+    enable_fpu();
     write_csr_entry(0xc, oscomp_trap_entry as usize);
     write_csr_entry(0x88, oscomp_tlb_refill as usize);
     axlog::info!(
@@ -130,7 +186,7 @@ pub fn init() {
 pub fn enable_timer_interrupt() {
     let mut ecfg: usize;
     unsafe { asm!("csrrd {0}, 0x4", out(reg) ecfg) };
-    ecfg &= !0b111; // VS = 0: line-based interrupts
+    ecfg &= !(0b111 << 16); // ECFG.VS[18:16] = 0: line-based interrupts
     ecfg |= 1 << ECFG_TIMER_LINE;
     unsafe { asm!("csrwr {0}, 0x4", inout(reg) ecfg => _) };
     // The first deadline is armed by `timer::set_next_trigger()`.
@@ -138,11 +194,17 @@ pub fn enable_timer_interrupt() {
 
 /// Acknowledges the timer interrupt.
 ///
-/// LoongArch keeps the timer line asserted until `TICLR` is written; `TCFG`
-/// only arms the next deadline.
+/// LoongArch keeps the timer line asserted until `TICLR` is written.  Only
+/// **bit 0 (`TI`)** is defined in that register ("the software clears the
+/// timed interrupt signal set by the timer by writing 1 to bit 0"), so the
+/// value is `1`, *not* `1 << 11` — bit 11 is the line number in `ESTAT`, and
+/// writing it here clears nothing.  A stale pending bit then re-enters the
+/// trap right after every `ertn`, which starves user mode completely (the
+/// symptom: the guest re-traps every few hundred microseconds on the same
+/// user PC and never advances).
 #[inline]
 pub fn clear_timer_interrupt() {
-    let v = 1usize << ECFG_TIMER_LINE;
+    let v = TICLR_TI;
     unsafe { asm!("csrwr {0}, 0x44", inout(reg) v => _) };
 }
 
@@ -155,6 +217,23 @@ pub fn clear_timer_interrupt() {
 pub fn map_trampoline() {}
 
 pub fn map_trampoline_to_user(_aspace: &mut axmm::AddrSpace) {}
+
+/// `sigreturn` 跳板字节码（LoongArch64 版，架构层唯一一份定义）。
+///
+/// 与 RISC-V 版的唯一区别是指令编码：`addi.d $a7 ($r11), $zero, 139`
+/// 后跟 `syscall 0`。LoongArch 的系统调用号在 `$a7`(r11) 里，返回值在
+/// `$a0`(r4) 里——与 `trap_handler` 的 `ECODE_SYS` 分支一致。
+///
+/// `arch_contract` 会强制每个架构都提供这个函数，避免调用点各自抄一份
+/// （`execve` 曾经抄的是 RISC-V 字节）。
+#[inline]
+pub fn sigreturn_trampoline() -> [u8; 8] {
+    unsafe extern "C" {
+        static oscomp_la64_sigreturn: [u8; 8];
+    }
+    // The linker symbol denotes the two instructions assembled in trap.S.
+    unsafe { oscomp_la64_sigreturn }
+}
 
 /// Kernel virtual address of the current task's trap-context frame.
 ///
@@ -186,7 +265,7 @@ fn trap_frame_kernel_va() -> usize {
 #[unsafe(no_mangle)]
 pub fn trap_handler() -> ! {
     let estat = read_estat();
-    let ecode = (estat >> ESTAT_ECODE_SHIFT) & ESTAT_ECODE_MASK;
+    let ecode = exception_code(estat);
     let badv = read_badv();
 
     {
@@ -203,15 +282,14 @@ pub fn trap_handler() -> ! {
         }
     }
 
-    if ecode == ESTAT_INT && estat & 0x1fff != 0 {
+    let mut restart_wait = None;
+    if ecode == ESTAT_INT && has_pending_interrupt(estat) {
         // ------------------------------------------------------ interrupt
         if estat & ESTAT_IS_TIMER != 0 {
-            // Re-arm before handling: the code below may block.
-            set_next_trigger();
             clear_timer_interrupt();
             check_timer();
-            suspend_current_and_run_next();
             crate::task::account_cpu_time(true, 1);
+            suspend_current_and_run_next();
         } else {
             // Only the timer line is enabled in `ECFG`, so anything else means
             // the line state and the configuration disagree.
@@ -222,28 +300,29 @@ pub fn trap_handler() -> ! {
         let writeback_needed;
         match ecode {
             ECODE_SYS => {
-                let cx = current_trap_cx();
-                cx.sepc += 4; // `syscall` is a 4-byte instruction
-                let sys_num = cx.x[17];
-                let args = [
-                    cx.x[10], cx.x[11], cx.x[12], cx.x[13], cx.x[14], cx.x[15],
-                ];
-
-                let is_sigreturn = sys_num == crate::syscall::SYS_SIGRETURN
-                    || sys_num == crate::syscall::SYS_RT_SIGRETURN;
-
+                let (cx, syscall_pc, sys_num, args) = {
+                    let cx = current_trap_cx();
+                    let syscall_pc = cx.sepc;
+                    cx.sepc += 4; // `syscall` is a 4-byte instruction
+                    let sys_num = cx.x[17];
+                    let args = [cx.x[10], cx.x[11], cx.x[12], cx.x[13], cx.x[14], cx.x[15]];
+                    (cx, syscall_pc, sys_num, args)
+                };
                 let result = syscall_dispatch(sys_num, args);
+                if matches!(sys_num, SYS_WAITPID | SYS_WAITID)
+                    && result == -(axerrno::LinuxError::EINTR.code() as isize)
+                {
+                    restart_wait = Some((syscall_pc, args[0]));
+                }
 
-                if is_sigreturn {
-                    // `do_sigreturn` rewrote the whole context in the
-                    // trap-context page, so nothing needs fixing up here: the
-                    // write-back below copies that page back verbatim.
+                if sys_num == SYS_RT_SIGRETURN {
+                    // The syscall restored the backing frame. Reload the cache
+                    // before returning so it does not overwrite that frame.
+                    current_trap_cx();
                 } else {
-                    // Keep `cx` (with `sepc += 4`): re-reading here would undo
-                    // the advance and the `syscall` would loop forever.
                     cx.x[10] = result as usize;
                 }
-                writeback_needed = true;
+                writeback_needed = sys_num != SYS_RT_SIGRETURN;
             }
             _ => {
                 writeback_needed = handle_exception(ecode, badv, estat);
@@ -254,6 +333,9 @@ pub fn trap_handler() -> ! {
             crate::task::write_current_trap_cx();
         }
     }
+
+    crate::task::flush_kernel_ticks();
+    poll_real_timers();
 
     // Thread-group exit requested by another thread's `exit_group()`.
     if let Some(exit_code) = crate::task::pending_group_exit_code() {
@@ -275,19 +357,17 @@ pub fn trap_handler() -> ! {
         exit_current_and_run_next_by_signal(signum);
     }
 
-    crate::task::flush_kernel_ticks();
     crate::task::stop_self_if_requested();
 
     {
-        let mut cx = current_trap_cx();
-        if deliver_signal(&mut cx, None) {
+        let cx = current_trap_cx();
+        if deliver_signal(cx, restart_wait) {
             crate::task::write_current_trap_cx();
         }
     }
 
     trap_return();
 }
-
 
 /// Page faults, breakpoints and the other synchronous exceptions.
 ///
@@ -427,6 +507,9 @@ pub fn trap_return() -> ! {
         cx.kernel_sp = sp;
         cx.kernel_tp = tp;
         cx.kernel_gp = r21;
+        // A signal frame lives in writable user memory. PRMD is kernel-owned
+        // even when the general registers come from rt_sigreturn.
+        cx.sstatus = context::PRMD_USER;
     }
     crate::task::write_current_trap_cx();
 
@@ -447,11 +530,10 @@ pub fn trap_return() -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn la64_trap_from_kernel(_cx: *mut TrapContext) {
     let estat = read_estat();
-    let ecode = (estat >> ESTAT_ECODE_SHIFT) & ESTAT_ECODE_MASK;
+    let ecode = exception_code(estat);
 
-    if ecode == ESTAT_INT && estat & 0x1fff != 0 {
+    if ecode == ESTAT_INT && has_pending_interrupt(estat) {
         if estat & ESTAT_IS_TIMER != 0 {
-            set_next_trigger();
             clear_timer_interrupt();
             check_timer();
             // Unlocked accounting only: this may interrupt any lock-holding

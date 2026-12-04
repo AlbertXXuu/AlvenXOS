@@ -65,9 +65,10 @@ pub fn unregister(irq: usize) {
 
 /// 中断处理函数里调用：给 `irq` 的计数加一。
 ///
-/// RISC-V 上由 `crate::irq::handle_external` 调用；LoongArch 还没有外部
-/// 中断源（只使能了时钟线），所以那边编译时它是死代码。
-#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+/// 有外部中断控制器（`has_external_irq`）时由 `crate::irq::handle_external`
+/// 调用；LoongArch 还没有外部中断源（只使能了时钟线），所以那边编译时它是
+/// 死代码。
+#[cfg_attr(not(has_external_irq), allow(dead_code))]
 pub fn bump(irq: usize) {
     if let Some(slot) = COUNTS.get(irq) {
         slot.fetch_add(1, Ordering::Relaxed);
@@ -80,7 +81,7 @@ pub fn bump_timer() {
 }
 
 /// 没有处理函数就被交付的中断。
-#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+#[cfg_attr(not(has_external_irq), allow(dead_code))]
 pub fn bump_unhandled() {
     UNHANDLED.fetch_add(1, Ordering::Relaxed);
 }

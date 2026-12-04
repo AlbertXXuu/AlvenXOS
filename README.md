@@ -46,6 +46,8 @@ FS_IMG=/path/to/sdcard-la.img MEM=1G SMP=1 make run-system arch=loongarch64
 
 未设置 `FS_IMG` 时使用根目录对应架构的 `sdcard-rv.img` 或 `sdcard-la.img`。`AUX_IMG` 指定可选附加盘，缺省分别检查 `disk.img` 和 `disk-la-extra.img`。RV64 使用 VirtIO MMIO，LoongArch64 使用 VirtIO PCI。专项 C 探针可独立编成静态 RV64 ELF，再放入测试镜像副本。现有 `compat/tools/run_probe_1g.sh` 会改写所指定镜像的 `/glibc/basic/brk`，只对专用副本使用。
 
+LoongArch64 的 QEMU 入口按 QEMU 10.0.2 virt 与 1 GiB 内存验证。`make kernel-la` 将跳板放在内核已加载段之后的 RAM，避免和 QEMU 固件闪存冲突。
+
 整机验收使用上面的 `run-system` 入口，并读取串口中的来宾结果。`make suite` 和 `make suite-all` 通过宿主机的用户态 QEMU 运行外部测例。它们以及本地测例盘的构建需要另备根目录下的 `testsuits-for-oskernel/` 源码树。固定测试盘保存在仓库外，`FS_IMG` 指向本次运行副本。`make clean` 会清理仓库根目录中的默认镜像。
 
 ## 候选证据

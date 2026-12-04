@@ -218,11 +218,11 @@ struct TtyDev;
 
 impl TtyDev {
     fn read_console(buf: &mut [u8]) -> usize {
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(has_external_irq)]
         {
             crate::irq::read_stdin(buf)
         }
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(not(has_external_irq))]
         {
             // LoongArch 上 UART 接收中断还没有接管（`axplat` 的串口只写了
             // 输出路径），所以这里如实返回"没有数据"而不是假装读过。

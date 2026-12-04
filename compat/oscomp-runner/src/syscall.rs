@@ -705,7 +705,7 @@ fn current_tgid() -> Pid {
 /// file descriptor table, and other resources.
 /// Returns 0 to the child, child's PID to the parent.
 fn sys_fork() -> AxResult<isize> {
-    sys_fork_with_stack(0, crate::task::SIGCHLD, 0, 0, 0, None)
+    sys_fork_with_stack(0, crate::task::SIGCHLD, 0, 0, 0, None, None)
 }
 
 fn copy_user_pages(
@@ -733,8 +733,27 @@ fn copy_user_pages(
     Ok(())
 }
 
+fn child_trap_context(stack: usize, tls: Option<usize>) -> TrapContext {
+    // The saved frame contains only register values and owns no resources.
+    let mut context = unsafe { core::ptr::read(crate::task::current_trap_cx_cached()) };
+    context.x[10] = 0; // fork and clone return zero in the child.
+    if stack != 0 {
+        context.set_sp(stack);
+    }
+    if let Some(tls) = tls {
+        context.x[4] = tls; // Both trap implementations save the thread pointer here.
+    }
+    context
+}
+
 fn sys_fork_with_stack(
-    stack: usize, parent_signal: usize, flags: usize, ptid: usize, ctid: usize, vfork: Option<Arc<process::VforkCompletion>>,
+    stack: usize,
+    parent_signal: usize,
+    flags: usize,
+    ptid: usize,
+    ctid: usize,
+    tls: Option<usize>,
+    vfork: Option<Arc<process::VforkCompletion>>,
 ) -> AxResult<isize> {
     // 阶段 5：孩子属于"进程"，所以子进程的 `ppid` 是父进程的 TGID（从 worker
     // 线程 fork 出来的孩子，父进程仍然是整个线程组）。资源仍然从调用者自己的
@@ -792,21 +811,14 @@ fn sys_fork_with_stack(
         attachments.fork(child_pid as i32)
     };
 
-    let mut trap_ctx_bytes = [0u8; core::mem::size_of::<TrapContext>()];
-    let cur = crate::task::current_trap_cx_cached();
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            cur as *const TrapContext as *const u8,
-            trap_ctx_bytes.as_mut_ptr(),
-            trap_ctx_bytes.len(),
-        );
-    }
-    let trap_ctx = unsafe { &mut *(trap_ctx_bytes.as_mut_ptr() as *mut TrapContext) };
-    trap_ctx.x[10] = 0; // child returns 0 from fork()
-    if stack != 0 {
-        trap_ctx.x[2] = stack;
-    }
-    child_space.lock().write(trap_ctx_vaddr, &trap_ctx_bytes)?;
+    let trap_context = child_trap_context(stack, tls);
+    let trap_context_bytes = unsafe {
+        core::slice::from_raw_parts(
+            &trap_context as *const TrapContext as *const u8,
+            core::mem::size_of::<TrapContext>(),
+        )
+    };
+    child_space.lock().write(trap_ctx_vaddr, trap_context_bytes)?;
 
     let page_table_root = child_space.lock().page_table_root().as_usize() as u64;
 
@@ -879,11 +891,19 @@ fn sys_fork_with_stack(
         move || {
             // The child process starts here in kernel mode.
             // trap_return() will restore the trap context from the child's
-            // address space and return to user mode, where fork() returns 0.
-            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            // address space and sret/ertn to user mode, where fork() returns 0.
+            //
+            // `trap_return()` only depends on the per-thread trap context page
+            // and the architecture's own return path (`sret` on RISC-V,
+            // `ertn` on LoongArch64), so both arches share this entry.
+            #[cfg(has_user_trap)]
             crate::trap::trap_return();
-            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-            axtask::exit(1);
+
+            #[cfg(not(has_user_trap))]
+            {
+                axlog::error!("fork: trap_return not implemented for this arch");
+                axtask::exit(1);
+            }
         },
         alloc::format!("proc-{}", child_pid_for_closure),
         axconfig::TASK_STACK_SIZE,
@@ -979,8 +999,9 @@ fn sys_clone(
         return Err(AxError::InvalidInput);
     }
     let vfork = (flags & CLONE_VFORK as usize != 0).then(|| Arc::new(process::VforkCompletion::new()));
+    let tls = (flags & CLONE_SETTLS != 0).then_some(tls);
     if !is_thread && flags & CLONE_VM as usize == 0 {
-        return sys_fork_with_stack(stack, flags & 0xff, flags, ptid, ctid, vfork);
+        return sys_fork_with_stack(stack, flags & 0xff, flags, ptid, ctid, tls, vfork);
     }
 
     // Thread-like clone: share the address space, fd table and cwd.
@@ -1027,27 +1048,15 @@ fn sys_clone(
         true,
     )?;
 
-    let mut ctx_bytes = [0u8; core::mem::size_of::<TrapContext>()];
-    let cur = crate::task::current_trap_cx_cached();
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            cur as *const TrapContext as *const u8,
-            ctx_bytes.as_mut_ptr(),
-            ctx_bytes.len(),
-        );
-    }
-    unsafe {
-        let ctx = &mut *(ctx_bytes.as_mut_ptr() as *mut TrapContext);
-        ctx.x[10] = 0; // clone() returns 0 in the child
-        if stack != 0 {
-            ctx.x[2] = stack;
-        }
-        if flags & CLONE_SETTLS != 0 {
-            ctx.x[4] = tls;
-        }
-    }
+    let trap_context = child_trap_context(stack, tls);
+    let trap_context_bytes = unsafe {
+        core::slice::from_raw_parts(
+            &trap_context as *const TrapContext as *const u8,
+            core::mem::size_of::<TrapContext>(),
+        )
+    };
     let setup = (|| -> AxResult {
-        aspace.write(tc_addr, &ctx_bytes)?;
+        aspace.write(tc_addr, trap_context_bytes)?;
 
         if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
             write_tid(&mut aspace, ptid, child_pid as u32)?;
@@ -1154,9 +1163,9 @@ fn sys_clone(
                     pid_for_task, cx.sepc, cx.x[2], cx.sstatus
                 );
             }
-            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            #[cfg(has_user_trap)]
             crate::trap::trap_return();
-            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            #[cfg(not(has_user_trap))]
             axtask::exit(1);
         },
         alloc::format!("thread-{}", pid_for_task),
@@ -1415,7 +1424,10 @@ fn find_loader(
         let path = alloc::format!("{dir}/{base}");
         if let Some(loader) = lookup(&path)? { return Ok(loader); }
     }
-    if interp == "/lib/ld-musl-riscv64-sf.so.1" {
+    if matches!(
+        interp,
+        "/lib/ld-musl-riscv64-sf.so.1" | "/lib64/ld-musl-loongarch-lp64d.so.1"
+    ) {
         if let Some(loader) = lookup("/musl/lib/libc.so")? { return Ok(loader); }
     }
     Err(AxError::NotFound)
@@ -1589,10 +1601,9 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER,
         true,
     )?;
-    let sigreturn_code: [u8; 8] = [
-        0x93, 0x08, 0xb0, 0x08, // li a7, 139
-        0x73, 0x00, 0x00, 0x00, // ecall
-    ];
+    // 跳板字节来自架构层（唯一一份；以前这里写死了 RISC-V 的
+    // `li a7,139; ecall`，龙芯上 execve 之后一旦用信号处理函数就 SIGILL）。
+    let sigreturn_code = crate::trap::sigreturn_trampoline();
     new_aspace.write(layout::sigtrampoline(), &sigreturn_code)?;
 
     let trap_ctx = TrapContext::app_init_context(
@@ -2910,9 +2921,9 @@ fn read_console_input(flags: u32, buffer: &mut [u8]) -> AxResult<usize> {
         return Ok(0);
     }
     loop {
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(has_external_irq)]
         let received = crate::irq::read_stdin(buffer);
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(not(has_external_irq))]
         let received = axhal::console::read_bytes(buffer);
         if received > 0 {
             return Ok(received);
@@ -6433,7 +6444,7 @@ fn sys_uname(buf_ptr: usize) -> AxResult<isize> {
     let machine = b"riscv64\0";
     #[cfg(target_arch = "loongarch64")]
     let machine = b"loongarch64\0";
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))] // arch-identity-ok: uname.machine
     let machine = b"unknown\0";
     buf[260..260 + machine.len()].copy_from_slice(machine);
     crate::uaccess::copy_to_user(&mut pcb_guard.aspace.lock(), buf_ptr, &buf)?;

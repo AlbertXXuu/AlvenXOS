@@ -15,7 +15,7 @@ use alloc::format;
 /// 4. Spawns a task to execute the binary
 /// 5. Waits for completion and returns the exit code
 ///
-/// Only available on RISC-V (requires trap module).
+/// Requires an architecture with user-mode trap support.
 pub fn run_elf_test(elf_data: &[u8], test_name: &str, extra_args: &[&str], cwd: &str) -> i32 {
     run_elf_test_inner(
         elf_data,
@@ -51,7 +51,7 @@ pub fn run_tracked_elf(
     (status, clean)
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(has_user_trap)]
 fn run_elf_test_inner(
     elf_data: &[u8],
     test_name: &str,
@@ -141,9 +141,8 @@ fn run_elf_test_inner(
 
     let page_table_root = aspace.page_table_root().as_usize() as u64;
 
-    // TEMP-DBG: 打印初始 entry/sp，确认 brk 的 sp 为什么会跑到 trap_ctx 页
-    axlog::warn!(
-        "[dbg] test={} entry={:#x} sp={:#x} heap={:#x}",
+    axlog::debug!(
+        "loaded test ELF {} entry={:#x} sp={:#x} heap={:#x}",
         test_name, entry_point.as_usize(), user_sp.as_usize(), heap_base.as_usize()
     );
 
@@ -165,19 +164,7 @@ fn run_elf_test_inner(
     if aspace.map_alloc(layout::sigtrampoline(), 4096, MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER, true).is_err() {
         return 1;
     }
-    #[cfg(target_arch = "riscv64")]
-    let sigreturn_code: [u8; 8] = [
-        0x93, 0x08, 0xb0, 0x08, // li a7, 139
-        0x73, 0x00, 0x00, 0x00, // ecall
-    ];
-    #[cfg(target_arch = "loongarch64")]
-    let sigreturn_code: [u8; 8] = [
-        0x0b, 0x2c, 0x82, 0x14, // addi.d $a7 ($r11), $zero, 139
-        0x00, 0x00, 0x2b, 0x00, // syscall 0
-    ];
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-    let sigreturn_code: [u8; 8] = [0; 8];
-    if aspace.write(layout::sigtrampoline(), &sigreturn_code).is_err() {
+    if aspace.write(layout::sigtrampoline(), &crate::trap::sigreturn_trampoline()).is_err() {
         return 1;
     }
 
@@ -338,7 +325,7 @@ fn run_elf_test_inner(
     exit_code
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(has_user_trap)]
 fn suite_pcbs(
     suite_root: usize,
     live_only: bool,
@@ -356,7 +343,7 @@ fn suite_pcbs(
         .collect()
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(has_user_trap)]
 fn stop_suite_processes(
     suite_root: usize,
     name: &str,
@@ -402,8 +389,8 @@ fn stop_suite_processes(
     (leftovers, signalled.len())
 }
 
-/// Fallback for non-RISC-V: run_elf_test returns -1 (not supported)
-#[cfg(not(target_arch = "riscv64"))]
+/// Fallback for architectures without user-mode trap support.
+#[cfg(not(has_user_trap))]
 fn run_elf_test_inner(
     _elf_data: &[u8],
     _test_name: &str,

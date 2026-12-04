@@ -37,6 +37,8 @@ testsuits-for-oskernel/
 *.log
 qemu_out*.txt
 *.bak
+# .axconfig-<arch>.toml 是生成的配置快照（要提交）；*.old.toml 是临时备份（不提交）
+*.old.toml
 
 # ===== 系统文件 =====
 .DS_Store

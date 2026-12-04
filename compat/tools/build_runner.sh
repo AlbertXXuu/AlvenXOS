@@ -35,12 +35,16 @@ CARGO_BIN="$(find_cargo)" || {
 
 case "$ARCH" in
     riscv64)
-        BUS=mmio
         PLAT_CONFIG_FILE="$ROOT/platconfig/riscv64-qemu-virt.toml"
+        # QEMU `virt` exposes virtio-mmio transports on RISC-V.
+        DEFAULT_BUS=mmio
         ;;
     loongarch64)
-        BUS=pci
         PLAT_CONFIG_FILE="$ROOT/platconfig/loongarch64-qemu-virt.toml"
+        # QEMU `virt` exposes virtio-pci devices on LoongArch64; the platform
+        # config has an empty `virtio-mmio-ranges`, so MMIO probing finds
+        # nothing and axfs panics with "No block device found!".
+        DEFAULT_BUS=pci
         ;;
     *)
         echo "unsupported arch: $ARCH" >&2
@@ -48,11 +52,26 @@ case "$ARCH" in
         ;;
 esac
 
+# Allow an explicit override (e.g. BUS=mmio ./build_runner.sh loongarch64 build)
+# but keep the per-architecture default above.
+BUS="${BUS:-$DEFAULT_BUS}"
+case "$BUS" in
+    mmio|pci) ;;
+    *)
+        echo "unsupported BUS: $BUS (expected mmio or pci)" >&2
+        exit 1
+        ;;
+esac
+
+# 分步运行时验证的开关：`RUNNER_ONLY=basic ./build_runner.sh riscv64 build`
+# 只把选中的套件/用例编进去（`test_runner::selected()` 用 `option_env!` 读它，
+# cargo 会因该环境变量变化而自动重建）。留空即跑全部套件。
+export RUNNER_ONLY="${RUNNER_ONLY:-}"
+
 if [[ ! -f "$PLAT_CONFIG_FILE" ]]; then
     echo "platform config file not found: $PLAT_CONFIG_FILE" >&2
     exit 1
 fi
-
 PLAT_CONFIG="$PLAT_CONFIG_FILE"
 
 make -C "$ARCEOS_DIR" \

@@ -1,4 +1,4 @@
-//! Runs the RV64 competition image's glibc or musl suite entries.
+//! Runs the competition image's glibc or musl suite entries.
 
 use alloc::format;
 use alloc::string::String;
@@ -154,6 +154,27 @@ fn read_text(path: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+// RUNNER_ONLY also accepts the suite/case syntax used by the architecture
+// smoke tests. ALVENX_TEST_SUITES can restrict the suite list independently.
+fn selects_case(suite: &str, case: &str) -> bool {
+    let Some(spec) = option_env!("RUNNER_ONLY").map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    spec.split(',').map(str::trim).any(|item| {
+        if let Some((group, test)) = item.split_once('/') {
+            group == suite && (test == "*" || test == case)
+        } else {
+            item == suite || item == case
+        }
+    })
+}
+
+fn basic_list(script: &str) -> Option<&str> {
+    let (_, tail) = script.split_once("tests=\"")?;
+    let (tests, _) = tail.split_once('"')?;
+    Some(tests)
+}
+
 fn plan(case: &str) {
     println!("[SUITE-PLAN] {case}");
 }
@@ -194,8 +215,7 @@ impl Suite<'_> {
         ltp: bool,
     ) -> bool {
         println!("[SUITE-CASE-START] {case}");
-        let stock_ltp_markers = ltp && cfg!(target_arch = "riscv64");
-        if stock_ltp_markers {
+        if ltp {
             println!("RUN LTP CASE {name}");
         }
         let (code, clean) = crate::test_elf_runner::run_tracked_elf(
@@ -206,7 +226,7 @@ impl Suite<'_> {
             cwd,
             Duration::from_secs(seconds),
         );
-        if stock_ltp_markers {
+        if ltp {
             // The disk's ltp_testcode.sh uses this closing marker for every
             // exit code. The public judge obtains the counts from guest stdout.
             println!("FAIL LTP CASE {name} : {code}");
@@ -304,14 +324,14 @@ impl Suite<'_> {
         let Some(script) = self.original("basic/run-all.sh") else {
             return true;
         };
-        let Some((tests, _)) = script
-            .split_once("tests=\"")
-            .and_then(|(_, tail)| tail.split_once('"'))
-        else {
+        let Some(tests) = basic_list(&script) else {
             println!("[test_runner] cannot read original basic test list");
             return true;
         };
-        let cases: Vec<_> = tests.split_whitespace().collect();
+        let cases: Vec<_> = tests
+            .split_whitespace()
+            .filter(|case| selects_case("basic", case))
+            .collect();
         for case in &cases {
             plan(case);
         }
@@ -491,22 +511,11 @@ impl Suite<'_> {
     }
 
     fn ltp(&self) -> bool {
-        // The stock umbrella script also visits helper and security regression
-        // executables. Select reviewed conformance cases by actual basename.
-        let selected = option_env!("ALVENX_LTP_CASES").unwrap_or(DEFAULT_LTP);
-        // Plain "name:seconds" selects an ELF. A named invocation can include
-        // arguments, e.g. "isolation=sem_nstest -m unshare:60".
-        let cases: Vec<_> = selected.split(',').filter_map(|entry| {
-            let (spec, seconds) = entry.rsplit_once(':')?;
-            let seconds = seconds.parse::<u64>().ok()?;
-            let (label, command) = spec.split_once('=').unwrap_or((spec,spec));
-            let mut words = command.split_ascii_whitespace();
-            let executable = words.next()?;
-            let valid_name = |name: &str| !name.is_empty()
-                && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
-            if seconds == 0 || !valid_name(label) || !valid_name(executable) { return None; }
-            Some((label, executable, words.collect::<Vec<_>>(), seconds))
-        }).collect();
+        let cases: Vec<_> = ltp_cases()
+            .filter(|(label, executable, _, _)| {
+                selects_case("ltp", label) || selects_case("ltp", executable)
+            })
+            .collect();
         for (label, _, _, _) in &cases { plan(label); }
         cases.iter().all(|(label, executable, args, seconds)| {
             self.direct(label, &format!("ltp/testcases/bin/{executable}"), args,
@@ -578,6 +587,44 @@ impl Suite<'_> {
     }
 }
 
+fn ltp_cases() -> impl Iterator<Item = (&'static str, &'static str, Vec<&'static str>, u64)> {
+    // The stock umbrella script also visits helper and security regression
+    // executables. Select reviewed conformance cases by actual basename.
+    let selected = option_env!("ALVENX_LTP_CASES").unwrap_or(DEFAULT_LTP);
+    // Plain "name:seconds" selects an ELF. A named invocation can include
+    // arguments, e.g. "isolation=sem_nstest -m unshare:60".
+    selected.split(',').filter_map(|entry| {
+        let (spec, seconds) = entry.rsplit_once(':')?;
+        let seconds = seconds.parse::<u64>().ok()?;
+        let (label, command) = spec.split_once('=').unwrap_or((spec, spec));
+        let mut words = command.split_ascii_whitespace();
+        let executable = words.next()?;
+        let valid_name = |name: &str| {
+            !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        };
+        if seconds == 0 || !valid_name(label) || !valid_name(executable) {
+            return None;
+        }
+        Some((label, executable, words.collect::<Vec<_>>(), seconds))
+    })
+}
+
+fn selects_suite(suite: &str, root: &str) -> bool {
+    if selects_case(suite, suite) {
+        return true;
+    }
+    match suite {
+        "basic" => read_text(&format!("{root}/basic/run-all.sh"))
+            .as_deref()
+            .and_then(basic_list)
+            .is_some_and(|tests| tests.split_whitespace().any(|case| selects_case(suite, case))),
+        "ltp" => ltp_cases().any(|(label, executable, _, _)| {
+            selects_case(suite, label) || selects_case(suite, executable)
+        }),
+        _ => false,
+    }
+}
+
 fn setup_environment(root: &str) -> Vec<(String, String)> {
     // The image entries refer to these paths, but the disk only ships the
     // multicall binary below the selected libc root. Keep aliases in RAM.
@@ -636,13 +683,20 @@ fn run_directory(libc: &str, switch_directory: bool) -> bool {
     let aliases = setup_environment(root);
     crate::trace::set_verbose(option_env!("ALVENX_TEST_TRACE") == Some("1"));
     let selected = option_env!("ALVENX_TEST_SUITES");
+    let legacy = option_env!("RUNNER_ONLY");
     let runner = Suite {
         root,
         busybox: &busybox,
     };
-    println!("[test_runner] RV64 original disk suite ABI={libc} filter={selected:?}");
+    let arch = if cfg!(target_arch = "loongarch64") { "LoongArch64" } else { "RV64" };
+    println!("[test_runner] {arch} original disk suite ABI={libc} filter={selected:?}");
+    if let Some(spec) = legacy.map(str::trim).filter(|s| !s.is_empty()) {
+        println!("[test_runner] RUNNER_ONLY={spec} (subset mode)");
+    }
     for suite in SUITE_NAMES {
-        if selected.is_some_and(|list| !list.split(',').any(|name| name == *suite)) {
+        if selected.is_some_and(|list| !list.split(',').any(|name| name == *suite))
+            || !selects_suite(suite, root)
+        {
             continue;
         }
         let group = format!("{suite}-{libc}");
@@ -668,7 +722,7 @@ fn run_directory(libc: &str, switch_directory: bool) -> bool {
 }
 
 pub fn run_all_tests() {
-    let default_abi = if cfg!(target_arch = "riscv64") { "both" } else { "glibc" };
+    let default_abi = if cfg!(has_user_trap) { "both" } else { "glibc" };
     let abis: &[&str] = match option_env!("ALVENX_TEST_ABI").unwrap_or(default_abi) {
         "both" => &["glibc", "musl"],
         "glibc" => &["glibc"],

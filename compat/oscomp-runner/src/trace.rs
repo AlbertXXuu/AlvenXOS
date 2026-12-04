@@ -1,7 +1,7 @@
 //! 阶段 0：执行流可观测性（trap / 系统调用 / 进程生命周期 / 任务切换）。
 //!
-//! 这里提供一个**全局**的跟踪日志开关，输出走 `println!`（同步串口），
-//! 因此不受 `axlog` 编译期日志等级（`LOG=warn` 等）的影响。
+//! 这里提供全局的跟踪日志开关。`axlog::print_fmt` 直接输出到串口，
+//! 不受 `LOG=warn` 等编译期日志等级影响。
 //! 所有输出都带 `[TRACE]` 前缀，方便从串口日志里过滤：
 //!
 //! ```text
@@ -40,12 +40,12 @@ pub fn set_verbose(on: bool) {
 
 /// `[TRACE]` 前缀的日志宏，只在 [`verbose()`] 为真时输出。
 ///
-/// 用法与 `println!` 相同：`trace_log!("switch: {} -> {}", a, b);`
+/// 陷阱和任务切换钩子也会调用它。`axlog::print_fmt` 缓冲整条记录并使用
+/// 禁用中断的自旋锁，避免重入标准输出的休眠锁。
 #[macro_export]
 macro_rules! trace_log {
     ($($arg:tt)*) => {
         if $crate::trace::verbose() {
-            // Trap and task-switch hooks cannot take the stdio task mutex.
             let _ = axlog::print_fmt(format_args!("[TRACE] {}\n", format_args!($($arg)*)));
         }
     };
