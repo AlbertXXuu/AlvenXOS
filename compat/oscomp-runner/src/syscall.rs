@@ -7402,12 +7402,13 @@ fn sys_sigaction(
     oldact_ptr: usize,
     sigset_size: usize,
 ) -> AxResult<isize> {
-    // RV64 has no sa_restorer field and uses the kernel-supplied trampoline.
-    const HAS_RESTORER: bool = !cfg!(target_arch = "riscv64");
+    // RISC-V and LoongArch use a kernel-supplied trampoline. The signal
+    // mask immediately follows the flags in their rt_sigaction ABI.
+    const HAS_RESTORER: bool = !cfg!(any(target_arch = "riscv64", target_arch = "loongarch64"));
     const MASK_OFFSET: usize = if HAS_RESTORER { 24 } else { 16 };
     const ACTION_SIZE: usize = MASK_OFFSET + size_of::<u64>();
 
-    if cfg!(target_arch = "riscv64") && sigset_size != size_of::<u64>() {
+    if !HAS_RESTORER && sigset_size != size_of::<u64>() {
         return Err(AxError::InvalidInput);
     }
     if signum == 0 || signum > process::MAX_SIGNUM {
