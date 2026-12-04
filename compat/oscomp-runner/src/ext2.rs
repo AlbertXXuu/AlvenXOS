@@ -638,11 +638,12 @@ impl File {
         Ok(output)
     }
 
-    pub fn write(&self, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
+    pub fn write(&self, offset: Option<u64>, data: &[u8], limit: &crate::memfs::FileSizeLimit) -> AxResult<(usize, u64)> {
         let mut state = self.volume.state.lock();
         let info = state.fs.inode(self.ino).map_err(fs_error)?;
         InodeFlags(info.flags.bits()).check_write(offset.is_none())?;
         let offset = offset.unwrap_or(info.size);
+        let data = &data[..limit.allowed(offset, data.len())?];
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(AxError::InvalidInput)?;

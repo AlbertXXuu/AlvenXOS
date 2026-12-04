@@ -27,6 +27,25 @@ pub struct DirectoryRecord {
     pub ino: Option<u64>,
 }
 
+/// Bound regular-file writes at their actual offset, including atomic append.
+pub struct FileSizeLimit {
+    pub bytes: u64,
+    pub exceeded: core::cell::Cell<bool>,
+}
+
+impl FileSizeLimit {
+    pub fn new(bytes: u64) -> Self { Self { bytes, exceeded: core::cell::Cell::new(false) } }
+
+    pub fn allowed(&self, offset: u64, count: usize) -> AxResult<usize> {
+        if count == 0 || self.bytes == u64::MAX { return Ok(count); }
+        if offset >= self.bytes {
+            self.exceeded.set(true);
+            return Err(LinuxError::EFBIG.into());
+        }
+        Ok((self.bytes - offset).min(count as u64) as usize)
+    }
+}
+
 pub type Timestamp = (i64, u32);
 
 pub fn timestamp() -> Timestamp {
@@ -476,12 +495,13 @@ impl FileHandle {
         }
     }
 
-    pub fn write_at(&self, offset: Option<u64>, bytes: &[u8]) -> AxResult<(usize, u64)> {
+    pub fn write_at(&self, offset: Option<u64>, bytes: &[u8], limit: &FileSizeLimit) -> AxResult<(usize, u64)> {
         let mut file = self.0.lock();
         if file.executors != 0 { return Err(LinuxError::ETXTBSY.into()); }
-        if let FileData::Ext2(disk) = &file.data { return disk.write(offset, bytes); }
+        if let FileData::Ext2(disk) = &file.data { return disk.write(offset, bytes, limit); }
         file.flags.check_write(offset.is_none())?;
         let offset = offset.unwrap_or(file.meta.size);
+        let bytes = &bytes[..limit.allowed(offset, bytes.len())?];
         let start = usize::try_from(offset).map_err(|_| AxError::InvalidInput)?;
         if bytes.is_empty() {
             return Ok((0, offset));
@@ -2001,8 +2021,12 @@ impl FileSystem {
     }
 
     pub fn write_at(&self, path: &str, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
+        self.write_limited(path, offset, data, &FileSizeLimit::new(u64::MAX))
+    }
+
+    pub fn write_limited(&self, path: &str, offset: Option<u64>, data: &[u8], limit: &FileSizeLimit) -> AxResult<(usize, u64)> {
         if let Some((volume, relative)) = self.vfat_path(path) {
-            return volume.write_at(relative, offset, data);
+            return volume.write_at(relative, offset, data, limit);
         }
         let file = if let Some(file) = self.open_file(path) {
             file
@@ -2010,7 +2034,7 @@ impl FileSystem {
             self.create_file(path, false)?;
             self.open_file(path).ok_or(AxError::NotFound)?
         };
-        file.write_at(offset, data)
+        file.write_at(offset, data, limit)
     }
 
     pub fn truncate(&self, path: &str, len: usize) -> AxResult {

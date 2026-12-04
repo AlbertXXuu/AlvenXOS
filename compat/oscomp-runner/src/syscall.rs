@@ -2919,15 +2919,38 @@ fn require_file_write(entry: &process::FdEntry) -> AxResult {
     entry.file_system.require_writable()
 }
 
+fn with_file_size_limit<T>(operation: impl FnOnce(&memfs::FileSizeLimit) -> AxResult<T>) -> AxResult<T> {
+    let (tid, sender, soft) = {
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let soft = guard.model.rlimits.lock().get(crate::cred::RLIMIT_FSIZE).unwrap().cur;
+        (guard.pid, crate::cred::SigInfo::user(crate::task::SIGXFSZ as i32, guard.tgid as i32, guard.model.cred.uid), soft)
+    };
+    let limit = memfs::FileSizeLimit::new(soft);
+    let result = operation(&limit);
+    // Queue the signal after releasing the file and offset locks.
+    if limit.exceeded.get() { let _ = crate::task::send_signal_info_to(tid, crate::task::SIGXFSZ, Some(sender)); }
+    result
+}
+
 fn sendfile_to_file(input: &process::FdEntry, output: &process::FdEntry,
-                    explicit: Option<u64>, count: usize) -> AxResult<usize> {
+                    explicit: Option<u64>, count: usize, limit: &memfs::FileSizeLimit) -> AxResult<usize> {
     require_file_write(output)?;
     let transfer = |start, dest: &mut u64| {
         if *dest > (i64::MAX as u64).saturating_sub(count as u64) { return Err(AxError::InvalidInput); }
         sendfile_chunks(input, start, count, false, |data, _| {
-            let (n, end) = output.write_file_at(Some(*dest), data)?;
-            *dest = end;
-            Ok(n)
+            // splice can retry a partial destination write with input still
+            // available. Preserve progress if the retry hits a limit or ENOSPC.
+            let mut copied = 0;
+            while copied < data.len() {
+                match output.write_file_limited(Some(*dest), &data[copied..], limit) {
+                    Ok((0, _)) => break,
+                    Ok((n, end)) => { copied += n; *dest = end; }
+                    Err(error) if copied == 0 => return Err(error),
+                    Err(_) => break,
+                }
+            }
+            Ok(copied)
         })
     };
     if let Some(start) = explicit { return transfer(start, &mut output.offset.lock()); }
@@ -2964,7 +2987,7 @@ fn transfer_file(out_fd: usize, in_fd: usize, explicit: Option<i64>, count: usiz
     let explicit = explicit.map(|pos| pos as u64);
     let count = count.min(0x7fff_f000);
     match &output.kind {
-        FdKind::File => sendfile_to_file(&input, &output, explicit, count),
+        FdKind::File => with_file_size_limit(|limit| sendfile_to_file(&input, &output, explicit, count, limit)),
         FdKind::SocketPair { tx, .. } if tx.datagrams.is_some() => {
             let messages = tx.datagrams.as_ref().unwrap();
             let send = |pos| sendfile_chunks(&input, pos, count, true, |bytes, done| {
@@ -3430,29 +3453,42 @@ fn write_file_vectors(
     if count == 0 {
         return Ok(0);
     }
-    let data = gather_vector_data(&iovecs, count)?;
-    let copied = data.len();
-    let mut cursor = (offset == -1).then(|| entry.offset.lock());
-    if let FdKind::Block(node) = entry.kind {
-        let start = cursor.as_deref().copied().unwrap_or(offset as u64);
-        let n = node.write_at(start, &data)?;
-        if let Some(cursor) = &mut cursor { **cursor += n as u64; }
-        return Ok(n as isize);
+    if matches!(entry.kind, FdKind::File) {
+        return write_regular(&entry, &iovecs, count, (offset >= 0).then_some(offset as u64), append);
     }
-    let position = if append || entry.flags & O_APPEND != 0 {
-        None
-    } else {
-        let start = cursor.as_deref().copied().unwrap_or(offset as u64);
-        if start > (i64::MAX as u64).saturating_sub(copied as u64) {
+    let data = gather_vector_data(&iovecs, count)?;
+    let mut cursor = (offset == -1).then(|| entry.offset.lock());
+    let start = cursor.as_deref().copied().unwrap_or(offset as u64);
+    let FdKind::Block(node) = entry.kind else { return Err(AxError::BadFileDescriptor); };
+    let n = node.write_at(start, &data)?;
+    if let Some(cursor) = &mut cursor { **cursor += n as u64; }
+    Ok(n as isize)
+}
+
+/// Copy only the usable user prefix. Recheck against the final offset under the
+/// inode lock so concurrent appenders and aliases obey the same size boundary.
+fn write_regular(entry: &process::FdEntry, iovecs: &[(usize, usize)], count: usize,
+                 explicit: Option<u64>, force_append: bool) -> AxResult<isize> {
+    with_file_size_limit(|limit| {
+        let append = force_append || entry.flags & O_APPEND != 0;
+        let count = if limit.bytes == u64::MAX || crate::procfs::is_writable_sysctl(&entry.path) {
+            count
+        } else {
+            let start = if append { entry.file_metadata().ok_or(AxError::NotFound)?.size }
+                else { explicit.unwrap_or_else(|| *entry.offset.lock()) };
+            limit.allowed(start, count)?
+        };
+        if count == 0 { return Ok(0); }
+        let data = gather_vector_data(iovecs, count)?;
+        let mut cursor = explicit.is_none().then(|| entry.offset.lock());
+        let position = if append { None } else { explicit.or_else(|| cursor.as_deref().copied()) };
+        if position.is_some_and(|start| start > (i64::MAX as u64).saturating_sub(data.len() as u64)) {
             return Err(AxError::InvalidInput);
         }
-        Some(start)
-    };
-    let (written, end) = entry.write_file_at(position, &data[..copied])?;
-    if let Some(cursor) = &mut cursor {
-        **cursor = end;
-    }
-    Ok(written as isize)
+        let (n, end) = entry.write_file_limited(position, &data, limit)?;
+        if let Some(cursor) = &mut cursor { **cursor = end; }
+        Ok(n as isize)
+    })
 }
 
 fn gather_vector_data(iovecs: &[(usize, usize)], count: usize) -> AxResult<Vec<u8>> {
@@ -3584,6 +3620,11 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
     if let FdKind::SocketPair { tx, .. } = &entry.kind {
         if let Some(messages) = &tx.datagrams { messages.check_send_len(tx.capacity(), count)?; }
     }
+    if matches!(entry.kind, FdKind::File) {
+        if entry.flags & (O_WRONLY | O_RDWR) == 0 { return Err(AxError::BadFileDescriptor); }
+        require_file_write(&entry)?;
+        return write_regular(&entry, &[(buf_ptr, count)], count, None, false);
+    }
     let pcb = current_pcb();
     let pcb_guard = pcb.lock();
     // eventfd, like Linux 5.x, consumes just the first native-endian u64.
@@ -3611,18 +3652,7 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             drop(pcb_guard);
             write_buffered_stream(&tx, entry.flags, &buf)
         }
-        FdKind::File => {
-            if entry.flags & O_WRONLY as u32 == 0 && entry.flags & O_RDWR as u32 == 0 {
-                return Err(AxError::BadFileDescriptor);
-            }
-            drop(pcb_guard);
-            require_file_write(&entry)?;
-            let mut offset = entry.offset.lock();
-            let pos = (entry.flags & O_APPEND == 0).then_some(*offset);
-            let (written, end) = entry.write_file_at(pos, &buf)?;
-            *offset = end;
-            Ok(written as isize)
-        }
+        FdKind::File => unreachable!(),
         FdKind::Dir => Err(AxError::IsADirectory),
         // 阶段 8：字符设备的写路径（null/zero 丢弃、full 返回 ENOSPC、
         // tty/console 输出到串口）。
@@ -3676,12 +3706,11 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
     if entry.flags & (O_WRONLY | O_RDWR) == 0 {
         return Err(AxError::BadFileDescriptor);
     }
-    let pcb = current_pcb();
-    let buf = read_user_vec(&pcb.lock(), buf_ptr, count)?;
-    if let FdKind::Block(node) = entry.kind { return Ok(node.write_at(offset as u64, &buf)? as isize); }
-    let position = (entry.flags & O_APPEND == 0).then_some(offset as u64);
-    let (written, _) = entry.write_file_at(position, &buf)?;
-    Ok(written as isize)
+    if let FdKind::Block(node) = entry.kind {
+        let data = read_user_vec(&current_pcb().lock(), buf_ptr, count)?;
+        return Ok(node.write_at(offset as u64, &data)? as isize);
+    }
+    write_regular(&entry, &[(buf_ptr, count)], count, Some(offset as u64), false)
 }
 
 fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
@@ -5552,21 +5581,16 @@ fn sys_fchown(fd: usize, owner: usize, group: usize) -> AxResult<isize> {
 fn truncate_inode(fs: &memfs::FileSystem, path: &str, pinned: Option<&memfs::FileHandle>, length: usize, fat: Option<&crate::vfat::FatFile>)
     -> AxResult<isize>
 {
-    let pcb = current_pcb();
-    let (tid, limit) = {
-        let guard = pcb.lock();
-        (guard.pid, guard.model.rlimits.lock().get(crate::cred::RLIMIT_FSIZE).unwrap().cur)
-    };
-    let mut over_limit = false;
-    let check_growth = |size| {
-        if length as u64 > size && length as u64 > limit {
-            over_limit = true;
-            Err(LinuxError::EFBIG.into())
-        } else { Ok(()) }
-    };
-    let result = if let Some(file) = fat { file.truncate(length,check_growth) } else { fs.truncate_checked(path,pinned,length,check_growth) };
-    if over_limit { crate::task::send_signal_to(tid, crate::task::SIGXFSZ); }
-    result?;
+    with_file_size_limit(|limit| {
+        let check_growth = |size| {
+            if length as u64 > size && length as u64 > limit.bytes {
+                limit.exceeded.set(true);
+                Err(LinuxError::EFBIG.into())
+            } else { Ok(()) }
+        };
+        if let Some(file) = fat { file.truncate(length, check_growth) }
+        else { fs.truncate_checked(path, pinned, length, check_growth) }
+    })?;
     Ok(0)
 }
 

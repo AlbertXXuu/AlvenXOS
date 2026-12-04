@@ -217,10 +217,10 @@ impl FatFile {
         )
         .ok()
     }
-    pub fn write_at(&self, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
+    pub fn write_at(&self, offset: Option<u64>, data: &[u8], limit: &crate::memfs::FileSizeLimit) -> AxResult<(usize, u64)> {
         self.with(
-            |v, p| v.write_at(p, offset, data),
-            |f| f.write_at(offset, data),
+            |v, p| v.write_at(p, offset, data, limit),
+            |f| f.write_at(offset, data, limit),
         )
     }
     pub fn set_times(&self, update: &TimeUpdate, cred: &crate::cred::Cred) -> AxResult {
@@ -394,11 +394,12 @@ impl Volume {
         Ok(bytes)
     }
 
-    pub fn write_at(&self, path: &str, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
+    pub fn write_at(&self, path: &str, offset: Option<u64>, data: &[u8], limit: &crate::memfs::FileSizeLimit) -> AxResult<(usize, u64)> {
         let fs = self.fs.lock();
         let mut file = fs.root_dir().open_file(path).map_err(as_fs_error)?;
         let size = file.seek(SeekFrom::End(0)).map_err(as_fs_error)?;
         let offset = offset.unwrap_or(size);
+        let data = &data[..limit.allowed(offset, data.len())?];
         if data.is_empty() {
             return Ok((0, offset));
         }

@@ -596,15 +596,20 @@ impl FdEntry {
     }
 
     pub fn write_file_at(&self, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
+        // Block-device backing writes run on behalf of the filesystem.
+        self.write_file_limited(offset, data, &crate::memfs::FileSizeLimit::new(u64::MAX))
+    }
+
+    pub fn write_file_limited(&self, offset: Option<u64>, data: &[u8], limit: &crate::memfs::FileSizeLimit) -> AxResult<(usize, u64)> {
         if crate::procfs::is_writable_sysctl(&self.path) {
             if offset.unwrap_or(0) != 0 { return Err(AxError::InvalidInput); }
             if !data.is_empty() { crate::procfs::write_sysctl(self.proc_ipc.as_ref().ok_or(AxError::BadFileDescriptor)?, &self.path, data)?; }
             return Ok((data.len(), data.len() as u64));
         }
-        if let Some(file) = &self.fat_file { return file.write_at(offset,data); }
+        if let Some(file) = &self.fat_file { return file.write_at(offset,data,limit); }
         match &self.file {
-            Some(file) => file.write_at(offset, data),
-            None => self.file_system.write_at(&self.path, offset, data),
+            Some(file) => file.write_at(offset, data, limit),
+            None => self.file_system.write_limited(&self.path, offset, data, limit),
         }
     }
 
