@@ -666,8 +666,10 @@ pub struct ProcModel {
     pub session: Arc<Mutex<Session>>,
     /// Suite runner that started this process tree, including detached daemons.
     pub suite_root: Option<usize>,
-    /// `prctl(PR_SET_CHILD_SUBREAPER)`：本进程是否愿意收养孤儿。
-    pub subreaper: bool,
+    /// Per-thread name set by prctl or the latest exec.
+    pub task_comm: Option<[u8; crate::process::TASK_COMM_LEN]>,
+    pub timer_slack_ns: usize,
+    pub default_timer_slack_ns: usize,
     /// `nice` 值（-20..=19）。只做记账与上报，不改变 axtask 的调度。
     pub nice: i32,
     pub scheduling: SchedSettings,
@@ -710,7 +712,9 @@ impl Default for ProcModel {
             rlimits: Arc::new(Mutex::new(Rlimits::new())),
             session: Arc::new(Mutex::new(Session::new(0, 0))),
             suite_root: None,
-            subreaper: false,
+            task_comm: None,
+            timer_slack_ns: 50_000,
+            default_timer_slack_ns: 50_000,
             nice: 0,
             scheduling: SchedSettings::default(),
             task_ref: axtask::WeakTaskRef::new(),
@@ -738,7 +742,7 @@ impl ProcModel {
 
     /// `fork`/`clone` 的复制规则：
     ///
-    /// * 凭证、rlimit、nice、subreaper、dumpable、pdeath_signal 复制一份；
+    /// * 凭证、rlimit、nice、dumpable 和线程名继承，父进程死亡信号清空；
     /// * 会话 **共享** `Arc`（同一会话的 ctty 与前台组必须看到同一份数据）；
     /// * 实时信号队列新建（pending 信号不继承，Linux 语义）；
     /// * 停机/ptrace 状态清空（子进程不是被追踪者，除非显式 `PTRACE_TRACEME`）。
@@ -750,12 +754,14 @@ impl ProcModel {
             rlimits: if share_limits { self.rlimits.clone() } else { Arc::new(Mutex::new(*self.rlimits.lock())) },
             session: self.session.clone(),
             suite_root: self.suite_root,
-            subreaper: self.subreaper,
+            task_comm: self.task_comm,
+            timer_slack_ns: self.timer_slack_ns,
+            default_timer_slack_ns: self.timer_slack_ns,
             nice: if self.scheduling.reset_on_fork { self.nice.max(0) } else { self.nice },
             scheduling: self.scheduling.for_child(),
             task_ref: axtask::WeakTaskRef::new(),
             dumpable: Arc::new(core::sync::atomic::AtomicBool::new(self.dumpable.load(core::sync::atomic::Ordering::Acquire))),
-            pdeath_signal: self.pdeath_signal,
+            pdeath_signal: 0,
             stop_signal: 0,
             continue_events: 0,
             ptrace: Ptrace::new(),
@@ -777,7 +783,9 @@ impl ProcModel {
             rlimits: self.rlimits.clone(),
             session: self.session.clone(),
             suite_root: self.suite_root,
-            subreaper: self.subreaper,
+            task_comm: None,
+            timer_slack_ns: self.timer_slack_ns,
+            default_timer_slack_ns: self.default_timer_slack_ns,
             nice: self.nice,
             scheduling: self.scheduling,
             task_ref: self.task_ref.clone(),

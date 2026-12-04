@@ -117,29 +117,32 @@ fn split<'a>(
     Some((name, is_thread))
 }
 
-/// Parse a numeric directory or public stat file belonging to another leader.
+/// Parse a numeric directory or public process metadata file for another leader.
 fn other_entry<'a>(guard: &ProcessControlBlock, path: &'a str) -> Option<(usize, &'a str)> {
     let rest = path.strip_prefix("/proc/")?;
     let (component, name) = rest.split_once('/').unwrap_or((rest, ""));
     let pid = component.parse::<usize>().ok()?;
-    if pid == guard.tgid || component != pid.to_string() || !(name.is_empty() || name == "stat") {
+    if pid == guard.tgid || component != pid.to_string() || !matches!(name, "" | "stat" | "comm") {
         return None;
     }
     Some((pid, name))
 }
 
-/// The program name as `/proc/<pid>/comm` reports it: the basename of the
-/// executable, at most 15 characters (like Linux' `TASK_COMM_LEN - 1`).
-fn comm_of(guard: &MutexGuard<'_, ProcessControlBlock>) -> String {
-    let exe = guard.exe_path.lock().clone();
-    let base = exe.rsplit('/').next().unwrap_or(&exe);
-    let mut name = String::from(base);
-    let mut end = name.len().min(15);
-    while !name.is_char_boundary(end) {
-        end -= 1;
-    }
-    name.truncate(end);
-    name
+fn comm_len(name: &[u8]) -> usize {
+    name.iter().position(|&byte| byte == 0).unwrap_or(name.len())
+}
+
+fn comm_content(pcb: &ProcessControlBlock) -> Vec<u8> {
+    let name = pcb.task_comm();
+    let mut bytes = name[..comm_len(&name)].to_vec();
+    bytes.push(b'\n');
+    bytes
+}
+
+fn same_group_task(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option<usize> {
+    let (name, _) = split(guard, path)?;
+    let task_id: usize = name.strip_prefix("task/")?.parse().ok()?;
+    guard.thread_group.lock().threads.contains(&task_id).then_some(task_id)
 }
 
 /// `true` when `path` is the `/proc/<self>/exe` magic symlink of the caller.
@@ -226,6 +229,9 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         });
     }
     if path == "/proc/sysvipc/shm" || is_writable_sysctl(path) {
+        return Some(ProcEntry { is_dir: false, size: 0 });
+    }
+    if path.strip_suffix("/comm").and_then(|dir| same_group_task(guard, dir)).is_some() {
         return Some(ProcEntry { is_dir: false, size: 0 });
     }
     // 维度五：`/proc/sys/kernel` 目录链。
@@ -372,6 +378,9 @@ pub fn entries(
         names.push((String::from("interrupts"), false));
         return Some(names);
     }
+    if same_group_task(guard, path).is_some() {
+        return Some(alloc::vec![(String::from("comm"), false)]);
+    }
     // 维度五：`/proc/<pid>/task` 列出线程组里的每个 TID（`ps -T` 的输入）。
     if let Some(rest) = task_rest(path) {
         if rest.is_empty() {
@@ -414,7 +423,7 @@ pub fn entries(
     }
     if let Some((pid, "")) = other_entry(guard, path) {
         return crate::process::proc_pid_exists(pid)
-            .then(|| alloc::vec![(String::from("stat"), false)]);
+            .then(|| alloc::vec![(String::from("stat"), false), (String::from("comm"), false)]);
     }
     let (name, _) = split(guard, path)?;
     if name == "fd" {
@@ -446,6 +455,27 @@ pub fn read_content(path: &str) -> axerrno::AxResult<Option<Vec<u8>>> {
         return Ok(None);
     }
     let caller = crate::task::current_pcb();
+    if let Some(dir) = path.strip_suffix("/comm") {
+        let (pid, expected_group) = {
+            let guard = caller.lock();
+            if let Some((_, is_thread)) = split(&guard, path).filter(|(name, _)| *name == "comm") {
+                (Some(if is_thread { guard.pid } else { guard.tgid }), Some(guard.tgid))
+            } else if let Some(tid) = same_group_task(&guard, dir) {
+                (Some(tid), Some(guard.tgid))
+            } else {
+                (other_entry(&guard, path).map(|(pid, _)| pid), None)
+            }
+        };
+        if let Some(pid) = pid {
+            let target = crate::process::process_manager().lock().get(pid)
+                .ok_or(axerrno::AxError::NotFound)?;
+            let target = target.lock();
+            if expected_group.is_some_and(|tgid| target.tgid != tgid) {
+                return Err(axerrno::AxError::NotFound);
+            }
+            return Ok(Some(comm_content(&target)));
+        }
+    }
     let (pid, reader) = {
         let guard = caller.lock();
         match other_entry(&guard, path) {
@@ -515,7 +545,9 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
     // `/proc/self` is the process, `/proc/thread-self` the calling thread: they
     // only differ in the PID field (a thread's TID instead of the TGID).
     let pid = if is_thread { guard.pid } else { guard.tgid };
-    let comm = comm_of(guard);
+    let comm = guard.task_comm();
+    let name_bytes = &comm[..comm_len(&comm)];
+    let mut prefix = Vec::new();
     let threads = guard.thread_group.lock().threads.len().max(1);
     let mut out = String::new();
     match name {
@@ -531,10 +563,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
             }
             return Some(bytes);
         }
-        "comm" => {
-            out.push_str(&comm);
-            out.push('\n');
-        }
+        "comm" => return Some(comm_content(guard)),
         "stat" => {
             // proc(5): `pid (comm) state ppid pgrp session ...`，共 52 个字段。
             //
@@ -565,14 +594,14 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
             };
             let pending = guard.pending_signals.lock().bits();
             let blocked = guard.signal_mask.lock().bits();
+            prefix = alloc::format!("{pid} (").into_bytes();
+            prefix.extend_from_slice(name_bytes);
             out.push_str(&alloc::format!(
-                "{pid} ({comm}) {st} {ppid} {pgrp} {sid} {ctty} {fg} 0 0 0 0 0 \
+                ") {st} {ppid} {pgrp} {sid} {ctty} {fg} 0 0 0 0 0 \
                  {utime} {stime} 0 0 {prio} {nice} {threads} 0 {starttime} \
                  {vsize} {rss} 18446744073709551615 0 0 {stack} 0 0 {pending} \
                  {blocked} 0 0 0 0 0 17 0 {rt} {policy} 0 {heap} {brk} {heap} {args} {args} \
                  {args} {args} 0",
-                pid = pid,
-                comm = comm,
                 st = state_ch,
                 ppid = ppid,
                 pgrp = pgrp,
@@ -636,9 +665,16 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                 (ig, cg)
             };
             let st = state_char(guard);
+            prefix.extend_from_slice(b"Name:\t");
+            for &byte in name_bytes {
+                match byte {
+                    b'\\' => prefix.extend_from_slice(b"\\\\"),
+                    b'\n' => prefix.extend_from_slice(b"\\n"),
+                    other => prefix.push(other),
+                }
+            }
             out.push_str(&alloc::format!(
-                "Name:\t{comm}\n\
-                 State:\t{st}\n\
+                "\nState:\t{st}\n\
                  Tgid:\t{tgid}\n\
                  Ngid:\t0\n\
                  Pid:\t{pid}\n\
@@ -659,7 +695,6 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                  SigBlk:\t{blocked:016x}\n\
                  SigIgn:\t{sig_ign:016x}\n\
                  SigCgt:\t{sig_cgt:016x}\n",
-                comm = comm,
                 st = st,
                 tgid = guard.tgid,
                 pid = pid,
@@ -696,7 +731,8 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
         }
         _ => return None,
     }
-    Some(out.into_bytes())
+    prefix.extend_from_slice(out.as_bytes());
+    Some(prefix)
 }
 
 /// Contents of `/proc/meminfo`.

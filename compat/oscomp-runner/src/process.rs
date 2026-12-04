@@ -895,6 +895,8 @@ pub struct ThreadGroup {
     pub pgid: Pid,
     /// Successful exec closes the parent's setpgid window.
     pub has_execed: bool,
+    /// Child subreaper status is shared by all threads in the process.
+    pub subreaper: bool,
     /// 阶段 8: session ID (`getsid()`).
     ///
     /// A new session is created by `setsid()`, which also makes the caller the
@@ -941,6 +943,7 @@ impl ThreadGroup {
             pgid,
             sid,
             has_execed: false,
+            subreaper: false,
             threads: alloc::vec![tgid],
             exit_group: false,
             group_exit_code: 0,
@@ -1544,7 +1547,21 @@ pub fn spawn_user_task(mut task: axtask::TaskInner, pcb: &Arc<Mutex<ProcessContr
     });
 }
 
+pub const TASK_COMM_LEN: usize = 16;
+
+pub fn executable_comm(path: &str) -> [u8; TASK_COMM_LEN] {
+    let base = path.rsplit('/').next().unwrap_or(path).as_bytes();
+    let mut name = [0; TASK_COMM_LEN];
+    let size = base.len().min(TASK_COMM_LEN - 1);
+    name[..size].copy_from_slice(&base[..size]);
+    name
+}
+
 impl ProcessControlBlock {
+    pub fn task_comm(&self) -> [u8; TASK_COMM_LEN] {
+        self.model.task_comm.unwrap_or_else(|| executable_comm(&self.exe_path.lock()))
+    }
+
     /// RLIMIT_NOFILE belongs to the calling thread group, independently of
     /// which tasks share its file table.
     pub fn nofile_limit(&self) -> usize {
@@ -1865,7 +1882,8 @@ impl ProcessManager {
             };
             let (is_sub, next) = {
                 let p = pcb.lock();
-                (p.model.subreaper, p.ppid)
+                let group = p.thread_group.lock();
+                (group.subreaper && !group.threads.is_empty(), p.ppid)
             };
             if is_sub {
                 return cur;

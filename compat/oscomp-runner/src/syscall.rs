@@ -1612,6 +1612,7 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         // exec 后的 SIGTRAP"的基础）。
         let kept = guard.model.exec_keep();
         guard.model = kept;
+        guard.model.task_comm = Some(process::executable_comm(&execfn));
         #[cfg(target_arch = "riscv64")]
         {
             let ordinary = match &backing {
@@ -6414,16 +6415,21 @@ fn sys_prctl(option: usize, arg2: usize, _arg3: usize, _arg4: usize) -> AxResult
     const PR_GET_PDEATHSIG: usize = 2;
     const PR_GET_DUMPABLE: usize = 3;
     const PR_SET_DUMPABLE: usize = 4;
+    const PR_GET_TIMING: usize = 13;
+    const PR_SET_TIMING: usize = 14;
     const PR_SET_NAME: usize = 15;
     const PR_GET_NAME: usize = 16;
     const PR_SET_SECCOMP: usize = 22;
     const PR_CAPBSET_READ: usize = 23;
     const PR_CAPBSET_DROP: usize = 24;
+    const PR_SET_TIMERSLACK: usize = 29;
+    const PR_GET_TIMERSLACK: usize = 30;
     const PR_SET_CHILD_SUBREAPER: usize = 36;
     const PR_GET_CHILD_SUBREAPER: usize = 37;
 
     match option {
         PR_SET_PDEATHSIG => {
+            if arg2 > process::MAX_SIGNUM { return Err(AxError::InvalidInput); }
             let pcb = current_pcb();
             let mut guard = pcb.lock();
             guard.model.pdeath_signal = arg2;
@@ -6448,33 +6454,59 @@ fn sys_prctl(option: usize, arg2: usize, _arg3: usize, _arg4: usize) -> AxResult
             let guard = pcb.lock();
             Ok(if guard.model.dumpable.load(Ordering::Acquire) { 1 } else { 0 })
         }
-        PR_SET_NAME | PR_GET_NAME => {
-            let pcb = current_pcb();
-            let guard = pcb.lock();
-            let mut name = [0u8; 16];
-            if option == PR_SET_NAME {
-                let s = read_user_string(&guard, arg2, 16)?;
-                let b = s.as_bytes();
-                name[..b.len().min(15)].copy_from_slice(&b[..b.len().min(15)]);
-            } else {
-                let s = guard.argv.lock().first().cloned().unwrap_or_default();
-                let b = s.as_bytes();
-                name[..b.len().min(15)].copy_from_slice(&b[..b.len().min(15)]);
-            }
-            write_user_bytes(&guard, arg2, &name)?;
-            Ok(0)
-        }
-        // 维度一：subreaper —— 孤儿进程的收养者从 init 换成"最近的 subreaper"。
-        PR_SET_CHILD_SUBREAPER => {
+        PR_GET_TIMING => Ok(0),
+        PR_SET_TIMING if arg2 == 0 => Ok(0),
+        PR_SET_NAME => {
             let pcb = current_pcb();
             let mut guard = pcb.lock();
-            guard.model.subreaper = arg2 != 0;
+            let mut name = [0; process::TASK_COMM_LEN];
+            {
+                let mut space = guard.aspace.lock();
+                let end = name.len() - 1;
+                let mut pos = 0;
+                while pos < end {
+                    let pointer = arg2.checked_add(pos).ok_or(AxError::BadAddress)?;
+                    let size = (end - pos).min(PAGE_SIZE_4K - (pointer % PAGE_SIZE_4K));
+                    crate::uaccess::check_user_range(pointer, size)?;
+                    let start = VirtAddr::from_usize(pointer);
+                    prepare_user_buffer(&mut space, start, size, MappingFlags::READ)?;
+                    let chunk = &mut name[pos..pos + size];
+                    space.read(start, chunk)?;
+                    if let Some(nul) = chunk.iter().position(|&byte| byte == 0) {
+                        chunk[nul..].fill(0);
+                        break;
+                    }
+                    pos += size;
+                }
+            }
+            guard.model.task_comm = Some(name);
+            Ok(0)
+        }
+        PR_GET_NAME => {
+            let pcb = current_pcb();
+            let guard = pcb.lock();
+            write_user_bytes(&guard, arg2, &guard.task_comm())?;
+            Ok(0)
+        }
+        PR_SET_TIMERSLACK => {
+            let pcb = current_pcb();
+            let mut guard = pcb.lock();
+            let policy = guard.model.scheduling.policy as usize;
+            if !matches!(policy, SCHED_FIFO | SCHED_RR | SCHED_DEADLINE) {
+                guard.model.timer_slack_ns = if arg2 == 0 { guard.model.default_timer_slack_ns } else { arg2 };
+            }
+            Ok(0)
+        }
+        PR_GET_TIMERSLACK => Ok(current_pcb().lock().model.timer_slack_ns as isize),
+        PR_SET_CHILD_SUBREAPER => {
+            current_pcb().lock().thread_group.lock().subreaper = arg2 != 0;
             Ok(0)
         }
         PR_GET_CHILD_SUBREAPER => {
             let pcb = current_pcb();
             let guard = pcb.lock();
-            write_user_u32(&guard, arg2, if guard.model.subreaper { 1 } else { 0 })?;
+            let enabled = guard.thread_group.lock().subreaper;
+            write_user_u32(&guard, arg2, u32::from(enabled))?;
             Ok(0)
         }
         // 维度六：seccomp 不做，明确拒绝而不是假装成功。
@@ -6490,7 +6522,7 @@ fn sys_prctl(option: usize, arg2: usize, _arg3: usize, _arg4: usize) -> AxResult
                 Err(linux_err(LinuxError::EPERM))
             }
         }
-        _ => Err(AxError::Unsupported),
+        _ => Err(AxError::InvalidInput),
     }
 }
 
