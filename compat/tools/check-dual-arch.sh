@@ -8,8 +8,8 @@
 #      架构层的关键定义是否只有一份。
 #   2. **构建**（分钟级）：两个架构各编一遍。`src/arch_contract.rs` 里的
 #      契约 trait 会在这里把"某个架构漏实现 / 改了签名"变成编译错误。
-#   3. **实跑**（`--run`，十分钟级）：两个架构各跑一次 QEMU，用
-#      `arch-baseline.tsv` 里的 PASS/FAIL 基线比对。
+#   3. **实跑**（`--run`）：在每个架构的 QEMU 临时写层中运行 basic，
+#      核对 glibc 和 musl 原版各 32 项以及来宾清场。
 #
 # 用法：
 #   compat/tools/check-dual-arch.sh              # 静态 + 构建
@@ -17,6 +17,8 @@
 #   compat/tools/check-dual-arch.sh --run --arch loongarch64
 #   compat/tools/check-dual-arch.sh --static-only
 #
+# 用 FS_IMG_RV、FS_IMG_LA 指定实际测试盘。可用 QEMU_BIN_RV、QEMU_BIN_LA
+# 指定模拟器，QEMU_DATA 指定其固件目录。各次运行证据另存到临时目录。
 # 退出码：0 = 全绿；1 = 有检查失败（可直接用于 pre-commit / CI）。
 
 set -uo pipefail
@@ -135,10 +137,14 @@ run_static_checks() {
 
 build_arch() {
     local arch="$1" target log
-    target="kernel-$([[ "$arch" == riscv64 ]] && echo rv || echo la)"
+    local -a build=(make -C "$ROOT")
+    target="kernel-$(arch_prefix "$arch")"
+    if [[ "$RUN" -eq 1 ]]; then
+        build=(env ALVENX_TEST_ABI=both ALVENX_TEST_SUITES=basic RUNNER_ONLY= "${build[@]}")
+    fi
     log="/tmp/check-dual-build-$arch.log"
     printf '  [....] 构建 %s（日志：%s）\n' "$arch" "$log"
-    if make -C "$ROOT" "$target" >"$log" 2>&1; then
+    if "${build[@]}" "$target" >"$log" 2>&1; then
         ok "构建 $arch"
     else
         fail "构建 $arch 失败，日志末尾："
@@ -156,9 +162,6 @@ run_builds() {
 
 # ---------------------------------------------------------------- 3. 实跑
 #
-# 只有两个约束：必须跑到 "All test suites completed!"（说明整套跑到了结尾，
-# 而不是中途 panic / 卡死），并且 PASS/FAIL 数不低于基线。
-
 arch_prefix() {
     case "$1" in
         riscv64) echo rv ;;
@@ -167,67 +170,153 @@ arch_prefix() {
 }
 
 find_fs_img() {
-    local name dir
-    name="sdcard-$(arch_prefix "$1").img"
+    local prefix="$1" name dir override
+    if [[ "$prefix" == rv ]]; then
+        override="${FS_IMG_RV:-}"
+    else
+        override="${FS_IMG_LA:-}"
+    fi
+    if [[ -z "$override" && "${#ARCHES[@]}" -eq 1 ]]; then
+        override="${FS_IMG:-}"
+    fi
+    if [[ -n "$override" ]]; then
+        [[ -f "$override" && -s "$override" && -r "$override" ]] && realpath -e -- "$override"
+        return
+    fi
+    name="sdcard-$prefix.img"
     for dir in "$ROOT" "$ROOT/testsuits-for-oskernel"; do
-        if [[ -f "$dir/$name" ]]; then
-            printf '%s\n' "$dir/$name"
-            return 0
+        if [[ -f "$dir/$name" && -s "$dir/$name" && -r "$dir/$name" ]]; then
+            realpath -e -- "$dir/$name"
+            return
         fi
     done
     return 1
 }
 
-baseline_for() {
-    # 输出 "<min_pass> <max_fail>"；没有基线则输出空。
-    [[ -f "$BASELINE" ]] || return 0
-    awk -v a="$1" '$1 == a && $0 !~ /^#/ { print $2, $3 }' "$BASELINE"
+check_basic_receipt() {
+    python3 - "$ROOT/compat/tools/rv64-suite-report.py" "$BASELINE" "$1" <<'PY_VERIFY'
+import json
+from pathlib import Path
+import runpy
+import sys
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+reporter, baseline, output = map(Path, sys.argv[1:])
+names = [
+    line.strip() for line in baseline.read_text().splitlines()
+    if line.strip() and not line.lstrip().startswith("#")
+]
+expected = set(names)
+require(len(names) == len(expected) == 32, "basic 清单必须包含 32 个不同的原版用例")
+build_report = runpy.run_path(str(reporter))["build_report"]
+
+previous_end = 0
+for libc in ("glibc", "musl"):
+    group_name = f"basic-{libc}"
+    try:
+        report = build_report(libc, [output], multi_abi=True)
+    except (OSError, TypeError, ValueError) as error:
+        raise SystemExit(f"{group_name}: {error}")
+
+    (output / f"{libc}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    run, = report["runs"]
+    require(run["host_exit"] == 0, f"{group_name}: 宿主退出值 {run['host_exit']}")
+    require(run["selection"]["suites"] == ["basic"], f"{group_name}: 实际构建未限定 basic")
+    require(run["runner_stop"] is None, f"{group_name}: 来宾运行器提前停止")
+    require(not run["input_changes"], f"{group_name}: 运行期间输入文件改变")
+    group = report["groups"][group_name]
+    require(len(group["start"]) == len(group["end"]) == 1,
+            f"{group_name}: 缺少唯一组起止标记")
+    start, end = group["start"][0]["line"], group["end"][0]["line"]
+    require(previous_end < start < end, f"{group_name}: 组起止次序错误")
+    previous_end = end
+
+    cases = group["cases"]
+    require(cases.keys() == expected,
+            f"{group_name}: 缺少 {sorted(expected - cases.keys())}，多出 {sorted(cases.keys() - expected)}")
+    cleanup = group["cleanup"]
+    require(len(cleanup) == 32 and {row.get("case") for row in cleanup} == expected
+            and all(row["remaining"] == 0 for row in cleanup),
+            f"{group_name}: 需要 32 条逐例零残留记录")
+    cleanups = {row["case"]: row["line"] for row in cleanup}
+    for name in names:
+        case = cases[name]
+        results = case["result_history"]
+        require(len(case["planned"]) == len(case["started"]) == len(results) == 1
+                and case["status"] == "pass" and case["exit_code"] == 0,
+                f"{group_name}/{name}: 需要唯一实跑回执且退出 0，实际 {case['status']} / {case['exit_code']}")
+        require(start < case["planned"][0]["line"] < case["started"][0]["line"]
+                < cleanups[name] < results[0]["line"] < end,
+                f"{group_name}/{name}: 计划、执行、清场、结果和组结束的次序错误")
+    print(f"{group_name}: 32/32，逐例零残留")
+
+completed, sweep = run["runner_completed"], run["final_sweep"]
+require(run["only_init"] and completed and previous_end < completed["line"] < sweep["line"],
+        "两组结束后须有运行器完成标记，终场只剩 init")
+PY_VERIFY
 }
 
 run_arch() {
-    local arch="$1" prefix log img baseline min_pass max_fail pass fail_count rc
+    local arch="$1" prefix kernel img aux qemu_bin qemu_version out rc verdict
     prefix="$(arch_prefix "$arch")"
-    log="/tmp/check-dual-run-$arch.log"
-
-    if ! img="$(find_fs_img "$arch")"; then
-        fail "$arch：找不到 sdcard-$prefix.img（先 make disk-$prefix）"
+    kernel="$ROOT/kernel-$prefix"
+    if ! img="$(find_fs_img "$prefix")"; then
+        fail "$arch：需要原版测试盘及挂载测试使用的 FAT 分区，参见 FS_IMG_RV / FS_IMG_LA"
         return
     fi
 
-    printf '  [....] 运行 %s（镜像 %s，超时 %ss，日志 %s）\n' \
-        "$arch" "${img#"$ROOT"/}" "$TIMEOUT_SEC" "$log"
-    FS_IMG="$img" timeout "$TIMEOUT_SEC" \
-        "$ROOT/compat/tools/run-system-qemu.sh" "$arch" >"$log" 2>&1
-    rc=$?
-    # 124 = 被 timeout 掐掉（卡死）；QEMU 自己正常关机时 rc=0。
-    if [[ "$rc" -eq 124 ]]; then
-        fail "$arch：跑超时（${TIMEOUT_SEC}s），最后 15 行："
-        tail -n 15 "$log" | sed 's/^/         /'
-        return
-    fi
-
-    pass="$(grep -c '\[PASS\]' "$log")"
-    fail_count="$(grep -c '\[FAIL\]' "$log")"
-
-    if ! grep -q 'All test suites completed!' "$log"; then
-        fail "$arch：没有跑到 \"All test suites completed!\"（qemu rc=$rc），最后 15 行："
-        tail -n 15 "$log" | sed 's/^/         /'
-        return
-    fi
-
-    baseline="$(baseline_for "$arch")"
-    if [[ -z "$baseline" ]]; then
-        info "$arch 实跑完成：PASS=$pass FAIL=$fail_count（没有基线，未判定）"
-        info "确认这轮结果可接受后，把它写进 ${BASELINE#"$ROOT"/}"
-        return
-    fi
-    read -r min_pass max_fail <<<"$baseline"
-    if [[ "$pass" -ge "$min_pass" && "$fail_count" -le "$max_fail" ]]; then
-        ok "$arch：PASS=$pass (>= $min_pass)，FAIL=$fail_count (<= $max_fail)"
+    if [[ "$prefix" == rv ]]; then
+        aux="${AUX_IMG:-$ROOT/disk.img}"
+        qemu_bin="${QEMU_BIN_RV:-qemu-system-riscv64}"
     else
-        fail "$arch：回归！PASS=$pass（基线 >= $min_pass），FAIL=$fail_count（基线 <= $max_fail）"
-        info "失败用例（供比对）："
-        grep '\[FAIL\]' "$log" | head -n 40 | sed 's/^/         /'
+        aux="${AUX_IMG:-$ROOT/disk-la-extra.img}"
+        qemu_bin="${QEMU_BIN_LA:-qemu-system-loongarch64}"
+    fi
+    if ! qemu_version="$("$qemu_bin" --version)"; then
+        fail "$arch：无法运行模拟器 $qemu_bin"
+        return
+    fi
+    if ! out="$(mktemp -d "${TMPDIR:-/tmp}/check-dual-$arch.XXXXXXXX")"; then
+        fail "$arch：无法创建运行证据目录"
+        return
+    fi
+    local -a inputs=("$kernel" "$img")
+    [[ -f "$aux" ]] && inputs+=("$aux")
+    printf 'arch=%s\nkernel=%s\nrun_disk=%s\n' "$arch" "$kernel" "$img" >"$out/context.txt"
+    printf 'worktree_head=%s\nqemu=%s\nqemu_bin=%s\nqemu_data=%s\n' \
+        "$(git -C "$ROOT" rev-parse HEAD)" "${qemu_version%%$'\n'*}" "$qemu_bin" "${QEMU_DATA:-}" >>"$out/context.txt"
+    if ! sha256sum -- "${inputs[@]}" >"$out/input.sha256"; then
+        fail "$arch：无法记录内核和测试盘散列"
+        return
+    fi
+
+    printf '  [....] 运行 %s（镜像 %s，超时 %ss，证据 %s）\n' \
+        "$arch" "$img" "$TIMEOUT_SEC" "$out"
+    rc=0
+    MEM=1G SMP=1 FS_IMG="$img" AUX_IMG="$aux" QEMU_BIN="$qemu_bin" QEMU_SNAPSHOT=1 \
+        timeout --kill-after=10s "${TIMEOUT_SEC}s" "$ROOT/compat/tools/run-system-qemu.sh" "$arch" \
+        </dev/null >"$out/serial.log" 2>&1 || rc=$?
+    printf '%s\n' "$rc" >"$out/host-status.txt"
+    if ! sha256sum -- "${inputs[@]}" >"$out/output.sha256" \
+        || ! cmp -s "$out/input.sha256" "$out/output.sha256"; then
+        fail "$arch：输入文件散列未保持一致，见 $out"
+        return
+    fi
+    if [[ "$rc" -ne 0 ]]; then
+        fail "$arch：宿主退出 $rc，见 $out/serial.log"
+        tail -n 15 "$out/serial.log" | sed 's/^/         /'
+        return
+    fi
+    if verdict="$(check_basic_receipt "$out" 2>&1)"; then
+        ok "$arch：双目录 basic 64/64，终场仅 init"
+    else
+        fail "$arch：basic 验收失败，见 $out"
+        printf '%s\n' "$verdict" | sed 's/^/         /'
     fi
 }
 
@@ -245,7 +334,7 @@ printf '双架构检查：arch=%s 构建=%s 实跑=%s\n' "${ARCHES[*]}" "$BUILD"
 
 run_static_checks
 [[ "$BUILD" -eq 1 ]] && run_builds
-[[ "$RUN" -eq 1 ]] && run_archs
+[[ "$RUN" -eq 1 && "$FAILURES" -eq 0 ]] && run_archs
 
 printf '\n'
 if [[ "$FAILURES" -eq 0 ]]; then

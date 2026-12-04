@@ -82,6 +82,16 @@ if [[ ! -f "$fs_img" ]]; then
     exit 1
 fi
 
+if [[ -n "${QEMU_BIN:-}" ]]; then
+    exec_cmd[0]="$QEMU_BIN"
+fi
+if [[ -n "${QEMU_DATA:-}" ]]; then
+    exec_cmd+=(-L "$QEMU_DATA")
+fi
+if [[ "${QEMU_SNAPSHOT:-0}" == 1 ]]; then
+    exec_cmd+=(-snapshot)
+fi
+
 printf 'running system qemu:'
 printf ' %q' "${exec_cmd[@]}"
 printf '\n'
