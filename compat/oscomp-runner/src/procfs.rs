@@ -723,6 +723,16 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
                 sig_cgt = sig_cgt,
             ));
             use core::fmt::Write;
+            let caps = c.capabilities;
+            let _ = write!(
+                out,
+                "CapInh:\t{:016x}\n\
+                 CapPrm:\t{:016x}\n\
+                 CapEff:\t{:016x}\n\
+                 CapBnd:\t{:016x}\n\
+                 CapAmb:\t0000000000000000\n",
+                caps.inheritable, caps.permitted, caps.effective, caps.bounding,
+            );
             out.push_str("Groups:\t");
             for gid in c.groups.iter() {
                 let _ = write!(out, "{gid} ");

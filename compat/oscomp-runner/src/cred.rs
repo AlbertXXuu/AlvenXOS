@@ -26,13 +26,136 @@ extern crate alloc;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
+use axerrno::LinuxError;
 use axstd::sync::Mutex;
 
 // ============================================================
 // 凭证（Credentials）
 // ============================================================
 
-/// Linux 的 `struct cred`（简化版：只保留整数 ID）。
+pub(crate) const CAP_SETGID: usize = 6;
+pub(crate) const CAP_SETUID: usize = 7;
+pub(crate) const CAP_SETPCAP: usize = 8;
+pub(crate) const CAP_LAST: usize = 40;
+const CAP_VALID_MASK: u64 = (1 << (CAP_LAST + 1)) - 1;
+// Linux CAP_FS_SET, including CAP_LINUX_IMMUTABLE.
+const CAP_FS_MASK: u64 = (1 << 0)  // CAP_CHOWN
+    | (1 << 1)                    // CAP_DAC_OVERRIDE
+    | (1 << 2)                    // CAP_DAC_READ_SEARCH
+    | (1 << 3)                    // CAP_FOWNER
+    | (1 << 4)                    // CAP_FSETID
+    | (1 << 9)                    // CAP_LINUX_IMMUTABLE
+    | (1 << 27)                   // CAP_MKNOD
+    | (1 << 32);                  // CAP_MAC_OVERRIDE
+const SECURE_NOROOT: u32 = 1;
+const SECURE_NO_SETUID_FIXUP: u32 = 1 << 2;
+const SECURE_KEEP_CAPS: u32 = 1 << 4;
+const SECURE_KEEP_CAPS_LOCKED: u32 = SECURE_KEEP_CAPS << 1;
+const SECURE_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
+const SECURE_ALL_BITS: u32 =
+    SECURE_NOROOT | SECURE_NO_SETUID_FIXUP | SECURE_KEEP_CAPS | SECURE_NO_CAP_AMBIENT_RAISE;
+const SECURE_ALL_LOCKS: u32 = SECURE_ALL_BITS << 1;
+
+/// Capability sets belong to a task's credentials, independently of a shared VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    pub(crate) effective: u64,
+    pub(crate) permitted: u64,
+    pub(crate) inheritable: u64,
+    pub(crate) bounding: u64,
+    securebits: u32,
+}
+
+impl Capabilities {
+    fn root() -> Self {
+        Self {
+            effective: CAP_VALID_MASK,
+            permitted: CAP_VALID_MASK,
+            inheritable: 0,
+            bounding: CAP_VALID_MASK,
+            securebits: 0,
+        }
+    }
+
+    pub(crate) fn has(self, capability: usize) -> bool {
+        capability <= CAP_LAST && self.effective & (1 << capability) != 0
+    }
+
+    pub(crate) fn set(
+        &mut self,
+        effective: u64,
+        permitted: u64,
+        inheritable: u64,
+    ) -> Result<(), LinuxError> {
+        let effective = effective & CAP_VALID_MASK;
+        let permitted = permitted & CAP_VALID_MASK;
+        let inheritable = inheritable & CAP_VALID_MASK;
+        let additions = inheritable & !self.inheritable;
+        if permitted & !self.permitted != 0
+            || effective & !permitted != 0
+            || additions & !self.bounding != 0
+            || (!self.has(CAP_SETPCAP) && additions & !self.permitted != 0)
+        {
+            return Err(LinuxError::EPERM);
+        }
+        self.effective = effective;
+        self.permitted = permitted;
+        self.inheritable = inheritable;
+        Ok(())
+    }
+
+    pub(crate) fn read_bounding(self, capability: usize) -> Result<bool, LinuxError> {
+        if capability > CAP_LAST {
+            return Err(LinuxError::EINVAL);
+        }
+        Ok(self.bounding & (1 << capability) != 0)
+    }
+
+    pub(crate) fn drop_bounding(&mut self, capability: usize) -> Result<(), LinuxError> {
+        if !self.has(CAP_SETPCAP) {
+            return Err(LinuxError::EPERM);
+        }
+        if capability > CAP_LAST {
+            return Err(LinuxError::EINVAL);
+        }
+        self.bounding &= !(1 << capability);
+        Ok(())
+    }
+
+    pub(crate) fn securebits(self) -> u32 {
+        self.securebits
+    }
+
+    pub(crate) fn set_securebits(&mut self, bits: usize) -> Result<(), LinuxError> {
+        if !self.has(CAP_SETPCAP) || bits & !((SECURE_ALL_BITS | SECURE_ALL_LOCKS) as usize) != 0 {
+            return Err(LinuxError::EPERM);
+        }
+        let bits = bits as u32;
+        let locked = self.securebits & SECURE_ALL_LOCKS;
+        if locked & !bits != 0 || (locked >> 1) & (self.securebits ^ bits) != 0 {
+            return Err(LinuxError::EPERM);
+        }
+        self.securebits = bits;
+        Ok(())
+    }
+
+    pub(crate) fn keep_caps(self) -> bool {
+        self.securebits & SECURE_KEEP_CAPS != 0
+    }
+
+    pub(crate) fn set_keep_caps(&mut self, keep: usize) -> Result<(), LinuxError> {
+        if keep > 1 {
+            return Err(LinuxError::EINVAL);
+        }
+        if self.securebits & SECURE_KEEP_CAPS_LOCKED != 0 {
+            return Err(LinuxError::EPERM);
+        }
+        self.securebits = (self.securebits & !SECURE_KEEP_CAPS) | (keep as u32 * SECURE_KEEP_CAPS);
+        Ok(())
+    }
+}
+
+/// Linux task credentials and their capability sets.
 ///
 /// `fsuid`/`fsgid` 单独存是因为文件访问检查用的是它们而不是 `euid`/`egid`
 /// （`setfsuid(2)` 的存在意义），本项目在 `open`/`faccessat` 的权限检查里
@@ -48,6 +171,7 @@ pub struct Cred {
     pub fsuid: u32,
     pub fsgid: u32,
     pub groups: Arc<alloc::vec::Vec<u32>>,
+    pub capabilities: Capabilities,
 }
 
 /// Real IDs may switch to the old real or effective value. Effective IDs may
@@ -94,6 +218,7 @@ impl Cred {
             fsuid: 0,
             fsgid: 0,
             groups: Arc::new(alloc::vec![0]),
+            capabilities: Capabilities::root(),
         }
     }
 
@@ -103,10 +228,61 @@ impl Cred {
 
 
 
-    /// `setuid(2)`：root 一次改三个 ID；非 root 只能设成已有的
+    /// Apply capability fixups after a real/effective/saved UID transition.
+    pub(crate) fn fixup_uid_capabilities(&mut self, previous: &Self) {
+        if self.capabilities.securebits & SECURE_NO_SETUID_FIXUP != 0 {
+            return;
+        }
+        let had_root = [previous.uid, previous.euid, previous.suid].contains(&0);
+        let has_root = [self.uid, self.euid, self.suid].contains(&0);
+        if had_root && !has_root && !self.capabilities.keep_caps() {
+            self.capabilities.permitted = 0;
+            self.capabilities.effective = 0;
+        }
+        match (previous.euid == 0, self.euid == 0) {
+            (true, false) => self.capabilities.effective = 0,
+            (false, true) => self.capabilities.effective = self.capabilities.permitted,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn set_fsuid(&mut self, uid: u32) {
+        if self.capabilities.securebits & SECURE_NO_SETUID_FIXUP == 0 {
+            match (self.fsuid == 0, uid == 0) {
+                (true, false) => self.capabilities.effective &= !CAP_FS_MASK,
+                (false, true) => {
+                    self.capabilities.effective |= self.capabilities.permitted & CAP_FS_MASK;
+                }
+                _ => {}
+            }
+        }
+        self.fsuid = uid;
+    }
+
+    fn for_exec(&self) -> Self {
+        let mut next = self.clone();
+        next.suid = next.euid;
+        next.fsuid = next.euid;
+        next.sgid = next.egid;
+        next.fsgid = next.egid;
+        let caps = &mut next.capabilities;
+        caps.securebits &= !SECURE_KEEP_CAPS;
+        // Plain images cannot grant new authority in this runtime. Linux's
+        // legacy root exec may refill sets from the bounding mask; ours only
+        // reduces authority until the full privileged-exec model is available.
+        if caps.securebits & SECURE_NOROOT != 0 || (next.uid != 0 && next.euid != 0) {
+            caps.permitted = 0;
+        } else {
+            caps.permitted &= caps.bounding;
+        }
+        caps.effective &= if next.euid == 0 { caps.permitted } else { 0 };
+        next
+    }
+
+    /// `setuid(2)`：有 CAP_SETUID 可以改三个 ID；否则只能设成已有的
     /// `uid`/`euid`/`suid` 之一。
     pub fn set_uid(&mut self, uid: u32) -> Result<(), ()> {
-        if self.euid == 0 {
+        if self.capabilities.has(CAP_SETUID) {
             self.uid = uid;
             self.euid = uid;
             self.suid = uid;
@@ -123,7 +299,7 @@ impl Cred {
 
     /// `seteuid(2)`：非 root 只能切回 `uid`/`suid`。
     pub fn set_euid(&mut self, euid: u32) -> Result<(), ()> {
-        if self.euid == 0 || euid == self.uid || euid == self.suid || euid == self.euid {
+        if self.capabilities.has(CAP_SETUID) || [self.uid, self.euid, self.suid].contains(&euid) {
             self.euid = euid;
             self.fsuid = euid;
             Ok(())
@@ -134,7 +310,7 @@ impl Cred {
 
     pub fn set_reuid(&mut self, ruid: u32, euid: u32) -> Result<(), ()> {
         [self.uid, self.euid, self.suid] = update_real_effective(
-            self.euid == 0, [self.uid, self.euid, self.suid], ruid, euid,
+            self.capabilities.has(CAP_SETUID), [self.uid, self.euid, self.suid], ruid, euid,
         )?;
         self.fsuid = self.euid;
         Ok(())
@@ -144,7 +320,7 @@ impl Cred {
     /// `{uid, euid, suid}` 里。
     pub fn set_resuid(&mut self, ruid: u32, euid: u32, suid: u32) -> Result<(), ()> {
         let allowed = |v: u32| v == u32::MAX || v == self.uid || v == self.euid || v == self.suid;
-        if self.euid != 0 && !(allowed(ruid) && allowed(euid) && allowed(suid)) {
+        if !self.capabilities.has(CAP_SETUID) && !(allowed(ruid) && allowed(euid) && allowed(suid)) {
             return Err(());
         }
         if ruid != u32::MAX {
@@ -161,7 +337,7 @@ impl Cred {
     }
 
     pub fn set_gid(&mut self, gid: u32) -> Result<(), ()> {
-        if self.euid == 0 {
+        if self.capabilities.has(CAP_SETGID) {
             self.gid = gid;
             self.egid = gid;
             self.sgid = gid;
@@ -177,7 +353,7 @@ impl Cred {
     }
 
     pub fn set_egid(&mut self, egid: u32) -> Result<(), ()> {
-        if self.euid == 0 || egid == self.gid || egid == self.sgid || egid == self.egid {
+        if self.capabilities.has(CAP_SETGID) || [self.gid, self.egid, self.sgid].contains(&egid) {
             self.egid = egid;
             self.fsgid = egid;
             Ok(())
@@ -188,7 +364,7 @@ impl Cred {
 
     pub fn set_regid(&mut self, rgid: u32, egid: u32) -> Result<(), ()> {
         [self.gid, self.egid, self.sgid] = update_real_effective(
-            self.euid == 0, [self.gid, self.egid, self.sgid], rgid, egid,
+            self.capabilities.has(CAP_SETGID), [self.gid, self.egid, self.sgid], rgid, egid,
         )?;
         self.fsgid = self.egid;
         Ok(())
@@ -196,7 +372,7 @@ impl Cred {
 
     pub fn set_resgid(&mut self, rgid: u32, egid: u32, sgid: u32) -> Result<(), ()> {
         let allowed = |v: u32| v == u32::MAX || v == self.gid || v == self.egid || v == self.sgid;
-        if self.euid != 0 && !(allowed(rgid) && allowed(egid) && allowed(sgid)) {
+        if !self.capabilities.has(CAP_SETGID) && !(allowed(rgid) && allowed(egid) && allowed(sgid)) {
             return Err(());
         }
         if rgid != u32::MAX {
@@ -777,7 +953,7 @@ impl ProcModel {
     /// 这正是"追踪器能看到 exec 后的 SIGTRAP"的基础）。
     pub fn exec_keep(&self) -> Self {
         Self {
-            cred: self.cred.clone(),
+            cred: self.cred.for_exec(),
             uts: self.uts.clone(),
             stop_reported: false,
             rlimits: self.rlimits.clone(),

@@ -6463,6 +6463,8 @@ fn sys_prctl(option: usize, arg2: usize, _arg3: usize, _arg4: usize) -> AxResult
     const PR_GET_PDEATHSIG: usize = 2;
     const PR_GET_DUMPABLE: usize = 3;
     const PR_SET_DUMPABLE: usize = 4;
+    const PR_GET_KEEPCAPS: usize = 7;
+    const PR_SET_KEEPCAPS: usize = 8;
     const PR_GET_TIMING: usize = 13;
     const PR_SET_TIMING: usize = 14;
     const PR_SET_NAME: usize = 15;
@@ -6470,6 +6472,8 @@ fn sys_prctl(option: usize, arg2: usize, _arg3: usize, _arg4: usize) -> AxResult
     const PR_SET_SECCOMP: usize = 22;
     const PR_CAPBSET_READ: usize = 23;
     const PR_CAPBSET_DROP: usize = 24;
+    const PR_GET_SECUREBITS: usize = 27;
+    const PR_SET_SECUREBITS: usize = 28;
     const PR_SET_TIMERSLACK: usize = 29;
     const PR_GET_TIMERSLACK: usize = 30;
     const PR_SET_CHILD_SUBREAPER: usize = 36;
@@ -6559,16 +6563,23 @@ fn sys_prctl(option: usize, arg2: usize, _arg3: usize, _arg4: usize) -> AxResult
         }
         // 维度六：seccomp 不做，明确拒绝而不是假装成功。
         PR_SET_SECCOMP => Err(linux_err(LinuxError::EPERM)),
-        // 维度六：没有 capability 拆分时，能力集"全有"（root 语义）。
-        PR_CAPBSET_READ => Ok(1),
+        PR_CAPBSET_READ => {
+            let caps = current_pcb().lock().model.cred.capabilities;
+            Ok(caps.read_bounding(arg2).map_err(linux_err)? as isize)
+        }
         PR_CAPBSET_DROP => {
-            let pcb = current_pcb();
-            let guard = pcb.lock();
-            if guard.model.cred.is_root() {
-                Ok(0)
-            } else {
-                Err(linux_err(LinuxError::EPERM))
-            }
+            current_pcb().lock().model.cred.capabilities.drop_bounding(arg2).map_err(linux_err)?;
+            Ok(0)
+        }
+        PR_GET_SECUREBITS => Ok(current_pcb().lock().model.cred.capabilities.securebits() as isize),
+        PR_SET_SECUREBITS => {
+            current_pcb().lock().model.cred.capabilities.set_securebits(arg2).map_err(linux_err)?;
+            Ok(0)
+        }
+        PR_GET_KEEPCAPS => Ok(current_pcb().lock().model.cred.capabilities.keep_caps() as isize),
+        PR_SET_KEEPCAPS => {
+            current_pcb().lock().model.cred.capabilities.set_keep_caps(arg2).map_err(linux_err)?;
+            Ok(0)
         }
         _ => Err(AxError::InvalidInput),
     }
@@ -7576,6 +7587,7 @@ where
     if f(&mut cred).is_err() {
         return Err(linux_err(LinuxError::EPERM));
     }
+    cred.fixup_uid_capabilities(&guard.model.cred);
     #[cfg(target_arch = "riscv64")]
     if (cred.euid, cred.egid, cred.fsuid, cred.fsgid) !=
         (guard.model.cred.euid, guard.model.cred.egid, guard.model.cred.fsuid, guard.model.cred.fsgid) {
@@ -7660,12 +7672,11 @@ fn sys_setfsuid(uid: usize) -> AxResult<isize> {
     let mut guard = pcb.lock();
     let old = guard.model.cred.fsuid;
     if uid as u32 == u32::MAX { return Ok(old as isize); }
-    if guard.model.cred.is_root() || uid as u32 == guard.model.cred.uid
-        || uid as u32 == guard.model.cred.euid
-        || uid as u32 == guard.model.cred.suid
+    if guard.model.cred.capabilities.has(crate::cred::CAP_SETUID)
+        || [guard.model.cred.uid, guard.model.cred.euid, guard.model.cred.suid].contains(&(uid as u32))
     {
         if cfg!(target_arch = "riscv64") && old != uid as u32 { guard.model.dumpable.store(false, Ordering::Release); }
-        guard.model.cred.fsuid = uid as u32;
+        guard.model.cred.set_fsuid(uid as u32);
     }
     Ok(old as isize)
 }
@@ -7675,9 +7686,8 @@ fn sys_setfsgid(gid: usize) -> AxResult<isize> {
     let mut guard = pcb.lock();
     let old = guard.model.cred.fsgid;
     if gid as u32 == u32::MAX { return Ok(old as isize); }
-    if guard.model.cred.is_root() || gid as u32 == guard.model.cred.gid
-        || gid as u32 == guard.model.cred.egid
-        || gid as u32 == guard.model.cred.sgid
+    if guard.model.cred.capabilities.has(crate::cred::CAP_SETGID)
+        || [guard.model.cred.gid, guard.model.cred.egid, guard.model.cred.sgid].contains(&(gid as u32))
     {
         if cfg!(target_arch = "riscv64") && old != gid as u32 { guard.model.dumpable.store(false, Ordering::Release); }
         guard.model.cred.fsgid = gid as u32;
@@ -7713,7 +7723,7 @@ fn sys_setgroups(size: usize, list: usize) -> AxResult<isize> {
     const NGROUPS_MAX: usize = 65_536;
     let pcb = current_pcb();
     let mut guard = pcb.lock();
-    if !guard.model.cred.is_root() {
+    if !guard.model.cred.capabilities.has(crate::cred::CAP_SETGID) {
         return Err(linux_err(LinuxError::EPERM));
     }
     let count = size as u32 as usize;
@@ -7738,19 +7748,91 @@ fn sys_setgroups(size: usize, list: usize) -> AxResult<isize> {
 }
 
 // ============================================================
-// 维度六：capability / namespace —— 明确"不支持"
+// Capability ABI and namespace syscalls
 // ============================================================
-//
-// 这两块是"容器那一层"，不是进程模型本身。这里的态度是：能优雅降级的
-// 返回 0，真正需要隔离的返回 `ENOSYS`/`EPERM`，绝不假装成功。
 
-/// `capget`：没有 capability 拆分时，root 拥有全部能力，上报全 0 掩码即可。
-fn sys_capget(_header: usize, _data: usize) -> AxResult<isize> {
+/// Number of ABI rows, or None after writing the preferred version back.
+fn capability_version(
+    pcb: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
+    header: usize,
+) -> AxResult<Option<usize>> {
+    const VERSION_1: u32 = 0x1998_0330;
+    const VERSION_2: u32 = 0x2007_1026;
+    const VERSION_3: u32 = 0x2008_0522;
+    let version = read_user_vec(pcb, header, size_of::<u32>())?;
+    match u32::from_ne_bytes(version.as_slice().try_into().unwrap()) {
+        VERSION_1 => Ok(Some(1)),
+        VERSION_2 | VERSION_3 => Ok(Some(2)),
+        _ => {
+            write_user_bytes(pcb, header, &VERSION_3.to_ne_bytes())?;
+            Ok(None)
+        }
+    }
+}
+
+fn capability_pid(
+    pcb: &axstd::sync::MutexGuard<'_, ProcessControlBlock>,
+    header: usize,
+) -> AxResult<i32> {
+    let ptr = header.checked_add(size_of::<u32>()).ok_or(AxError::BadAddress)?;
+    let pid = read_user_vec(pcb, ptr, size_of::<i32>())?;
+    Ok(i32::from_ne_bytes(pid.as_slice().try_into().unwrap()))
+}
+
+const CAPABILITY_ROW_SIZE: usize = 3 * size_of::<u32>();
+
+fn sys_capget(header: usize, data: usize) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let rows = capability_version(&guard, header)?;
+    if data == 0 {
+        return Ok(0);
+    }
+    let rows = rows.ok_or(AxError::InvalidInput)?;
+    let pid = capability_pid(&guard, header)?;
+    if pid < 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let caps = if pid == 0 || pid as usize == guard.pid {
+        let caps = guard.model.cred.capabilities;
+        drop(guard);
+        caps
+    } else {
+        drop(guard);
+        let target = process::process_manager().lock().get(pid as usize)
+            .ok_or(AxError::NoSuchProcess)?;
+        let caps = target.lock().model.cred.capabilities;
+        caps
+    };
+    let mut packed = [0u8; CAPABILITY_ROW_SIZE * 2];
+    for (index, row) in packed.chunks_exact_mut(CAPABILITY_ROW_SIZE).take(rows).enumerate() {
+        let shift = 32 * index;
+        row[0..4].copy_from_slice(&((caps.effective >> shift) as u32).to_ne_bytes());
+        row[4..8].copy_from_slice(&((caps.permitted >> shift) as u32).to_ne_bytes());
+        row[8..12].copy_from_slice(&((caps.inheritable >> shift) as u32).to_ne_bytes());
+    }
+    write_user_bytes(&pcb.lock(), data, &packed[..rows * CAPABILITY_ROW_SIZE])?;
     Ok(0)
 }
 
-fn sys_capset(_header: usize, _data: usize) -> AxResult<isize> {
-    Err(linux_err(LinuxError::EPERM))
+fn sys_capset(header: usize, data: usize) -> AxResult<isize> {
+    let pcb = current_pcb();
+    let mut guard = pcb.lock();
+    let rows = capability_version(&guard, header)?.ok_or(AxError::InvalidInput)?;
+    let pid = capability_pid(&guard, header)?;
+    if pid != 0 && pid as usize != guard.pid {
+        return Err(linux_err(LinuxError::EPERM));
+    }
+    let data = read_user_vec(&guard, data, rows * CAPABILITY_ROW_SIZE)?;
+    let mut sets = [0u64; 3];
+    for (index, row) in data.chunks_exact(CAPABILITY_ROW_SIZE).enumerate() {
+        for (set, word) in sets.iter_mut().zip(row.chunks_exact(4)) {
+            *set |= (u32::from_ne_bytes(word.try_into().unwrap()) as u64) << (index * 32);
+        }
+    }
+    let [effective, permitted, inheritable] = sets;
+    guard.model.cred.capabilities.set(effective, permitted, inheritable).map_err(linux_err)?;
+    Ok(0)
 }
 
 fn sys_unshare(flags: usize) -> AxResult<isize> {
