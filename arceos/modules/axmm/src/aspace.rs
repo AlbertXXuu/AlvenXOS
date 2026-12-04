@@ -1281,6 +1281,40 @@ impl AddrSpace {
         Ok(())
     }
 
+    /// Release a retired address space's mapping references. The page-table
+    /// destructor will free the table pages themselves, including lower levels.
+    ///
+    /// # Safety
+    /// No CPU may use or reactivate this address space after this call.
+    /// Stale PTEs deliberately remain until the root table is dropped.
+    #[cfg(target_arch = "riscv64")]
+    pub unsafe fn retire_inactive(mut self) {
+        let areas = core::mem::replace(&mut self.areas, MemorySet::new());
+        for area in areas.iter() {
+            let backend = area.backend();
+            let range = VirtAddrRange { start: area.start(), end: area.end() };
+            match backend {
+                Backend::Linear { .. } => {}
+                Backend::Lazy { backing: LazyBacking::Shared { frames, base, offset, .. }, .. } => {
+                    backend.for_each_resident(range, |page| {
+                        frames.unmap_page(offset + (page - *base));
+                        Ok(())
+                    }).expect("invalid shared mapping in retired address space");
+                }
+                _ => {
+                    backend.for_each_resident(range, |page| {
+                        match self.pt.query(page) {
+                            Ok((frame, _, PageSize::Size4K)) => dealloc_frame(frame),
+                            Err(_) if matches!(backend, Backend::Alloc { .. }) => {}
+                            _ => return Err(AxError::BadState),
+                        }
+                        Ok(())
+                    }).expect("invalid private mapping in retired address space");
+                }
+            }
+        }
+    }
+
     /// Removes all mappings in the address space.
     pub fn clear(&mut self) {
         self.areas.clear(&mut self.pt).unwrap();

@@ -2397,6 +2397,14 @@ pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exi
     // Release this task's ownership before reporting exit. CLONE_FILES peers
     // retain the table until the last owning task releases its reference.
     drop(fd_table);
+    #[cfg(target_arch = "riscv64")]
+    if let Ok(space) = Arc::try_unwrap(aspace) {
+        // The trampoline switched to the kernel root before handling the exit.
+        // Every task sharing this mm holds an owning Arc until it has left
+        // userspace. Exclusive ownership therefore rules out another user CPU.
+        unsafe { space.into_inner().retire_inactive(); }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
     drop(aspace);
     if let Some(undo) = undo { undo.exiting(tgid); }
     attachments.lock().record_owner(tgid as i32);

@@ -323,7 +323,6 @@ pub fn trap_handler() -> ! {
 
     // Check for fatal signals (default action = terminate, no handler)
     if let Some((signum, _exit_code)) = check_fatal_signals() {
-        axlog::warn!("[kernel] Fatal signal {} for pid {}", signum, crate::task::current_pid());
         // Records `exit_signal` on the PCB so the parent's `wait4()` reports
         // `WIFSIGNALED(status)` / `WTERMSIG(status) == signum`.
         exit_current_and_run_next_by_signal(signum);
