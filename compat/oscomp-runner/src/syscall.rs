@@ -2033,67 +2033,78 @@ fn sys_mmap(
     fd: usize,
     offset: usize,
 ) -> AxResult<isize> {
+    const MAP_SHARED_VALIDATE: usize = 0x03;
+    const KNOWN_FLAGS: usize = 0x0f | MAP_FIXED | MAP_ANONYMOUS | MAP_POPULATE | MAP_FIXED_NOREPLACE;
+    let anonymous = flags & MAP_ANONYMOUS != 0;
+    let kind = flags & 0x0f;
+    let pcb = current_pcb();
+    let mut pcb_guard = pcb.lock();
+    // Linux obtains the file handle before validating length or permissions.
+    let entry = if anonymous {
+        None
+    } else {
+        let table = pcb_guard.fd_table.lock();
+        let entry = table.get(fd).cloned().ok_or_else(|| {
+            if table.get_socket(fd).is_some() { LinuxError::ENODEV.into() }
+            else { AxError::BadFileDescriptor }
+        })?;
+        if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
+        Some(entry)
+    };
     let aligned_length = mapping_length(length)?;
     let map_flags = user_mapping_flags(prot)?;
-    let is_anonymous = (flags & MAP_ANONYMOUS) != 0;
-    let no_replace = (flags & MAP_FIXED_NOREPLACE) != 0;
-    let is_fixed = (flags & MAP_FIXED) != 0 || no_replace;
-    if !matches!(flags & (MAP_SHARED | MAP_PRIVATE), MAP_SHARED | MAP_PRIVATE) {
+    if !matches!(kind, MAP_PRIVATE | MAP_SHARED | MAP_SHARED_VALIDATE) {
         return Err(AxError::InvalidInput);
     }
-    let fixed_range = if is_fixed {
+    if kind == MAP_SHARED_VALIDATE {
+        if anonymous { return Err(AxError::InvalidInput); }
+        if flags & !KNOWN_FLAGS != 0 { return Err(LinuxError::EOPNOTSUPP.into()); }
+    }
+    let shared = kind != MAP_PRIVATE;
+    let no_replace = flags & MAP_FIXED_NOREPLACE != 0;
+    let fixed_range = if flags & MAP_FIXED != 0 || no_replace {
         Some(user_mapping_range(addr, aligned_length)?)
     } else {
         None
     };
 
-    let pcb = current_pcb();
-    let mut pcb_guard = pcb.lock();
-
     // Validate and stage the file before replacing any existing mapping.
     let mut shared_file = None;
     let mut mapped_file = None;
-    let file = if is_anonymous {
-        None
-    } else {
-        if offset % PAGE_SIZE_4K != 0 {
-            return Err(AxError::InvalidInput);
-        }
-        let entry = pcb_guard
-            .fd_table
-            .lock()
-            .get(fd)
-            .cloned()
-            .ok_or(AxError::BadFileDescriptor)?;
-        if !matches!(entry.kind, FdKind::File) {
-            return Err(AxError::InvalidInput);
-        }
+    let mut file = None;
+    if let Some(entry) = entry {
+        if offset % PAGE_SIZE_4K != 0 { return Err(AxError::InvalidInput); }
         if entry.flags & O_WRONLY != 0
-            || flags & MAP_SHARED != 0 && map_flags.contains(MappingFlags::WRITE) && entry.flags & O_RDWR == 0
+            || shared && map_flags.contains(MappingFlags::WRITE) && entry.flags & O_RDWR == 0
         {
             return Err(AxError::PermissionDenied);
         }
-        offset.checked_add(aligned_length).ok_or(LinuxError::EOVERFLOW)?;
-        mapped_file = Some((entry.file_system.mapping_device(), entry.file_metadata().map_or(0, |m| m.ino),
-                            entry.path.clone(), entry.file_access.clone()));
-        if flags & MAP_SHARED == 0 {
-            Some(entry.read_file_at(offset as u64, aligned_length)?)
-        } else {
-            let write_check = entry.check_attr_change();
-            if map_flags.contains(MappingFlags::WRITE) { write_check?; }
-            let may_write = entry.flags & O_RDWR != 0 && write_check.is_ok();
-            match &entry.file {
-                Some(inode) => shared_file = Some((inode.shared_pages(may_write)?, offset, may_write)),
-                // Devices without a mapping backend cannot accept shared file writes.
-                None if map_flags.contains(MappingFlags::WRITE) => return Err(LinuxError::ENODEV.into()),
-                None => {
-                    let bytes = entry.read_file_at(offset as u64, aligned_length)?;
-                    shared_file = Some((Arc::new(axmm::SharedPages::from_bytes(bytes)), 0, false));
+        if matches!(entry.kind, FdKind::Char(node) if node.name == "zero") {
+            // Every /dev/zero mmap installs a fresh zero-initialized mapping.
+        } else if matches!(entry.kind, FdKind::File) {
+            offset.checked_add(aligned_length).ok_or(LinuxError::EOVERFLOW)?;
+            mapped_file = Some((entry.file_system.mapping_device(), entry.file_metadata().map_or(0, |m| m.ino),
+                                entry.path.clone(), entry.file_access.clone()));
+            if !shared {
+                file = Some(entry.read_file_at(offset as u64, aligned_length)?);
+            } else {
+                let write_check = entry.check_attr_change();
+                if map_flags.contains(MappingFlags::WRITE) { write_check?; }
+                let may_write = entry.flags & O_RDWR != 0 && write_check.is_ok();
+                match &entry.file {
+                    Some(inode) => shared_file = Some((inode.shared_pages(may_write)?, offset, may_write)),
+                    // Devices without a mapping backend cannot accept shared file writes.
+                    None if map_flags.contains(MappingFlags::WRITE) => return Err(LinuxError::ENODEV.into()),
+                    None => {
+                        let bytes = entry.read_file_at(offset as u64, aligned_length)?;
+                        shared_file = Some((Arc::new(axmm::SharedPages::from_bytes(bytes)), 0, false));
+                    }
                 }
             }
-            None
+        } else {
+            return Err(LinuxError::ENODEV.into());
         }
-    };
+    }
 
     let mut attachments = pcb_guard.shm_attachments.lock();
     let mut aspace = pcb_guard.aspace.lock();
@@ -2154,7 +2165,7 @@ fn sys_mmap(
         if shared && flags & MAP_POPULATE != 0 && map_flags != MappingFlags::USER {
             aspace.prefault_shared(start, aligned_length);
         }
-    } else if flags & MAP_SHARED != 0 {
+    } else if shared {
         aspace.map_shared(start, aligned_length, map_flags)?;
     } else {
         aspace.map_alloc(start, aligned_length, map_flags, file.is_some())?;
@@ -3908,7 +3919,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
         if flags & O_DIRECTORY != 0 {
             return Err(AxError::NotADirectory);
         }
-        let snapshot = crate::procfs::smaps_snapshot(&pcb_guard, &path)?;
+        let snapshot = crate::procfs::mapping_snapshot(&pcb_guard, &path)?;
         let fd = {
             let mut fd_table = pcb_guard.fd_table.lock();
             let fd = fd_table.alloc_entry(flags, path, FdKind::File);

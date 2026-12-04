@@ -36,14 +36,18 @@ use crate::process::ProcessControlBlock;
 
 /// Take a coherent VMA snapshot for one open file description. Generating
 /// it on every short read would move line boundaries under the shared cursor.
-pub fn smaps_snapshot(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str)
+pub fn mapping_snapshot(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str)
     -> axerrno::AxResult<Option<alloc::sync::Arc<Vec<u8>>>>
 {
     use axhal::paging::MappingFlags as F;
     use memory_addr::MemoryAddr;
     use crate::process::layout;
     use core::fmt::Write;
-    if !matches!(split(guard, path), Some(("smaps", _))) { return Ok(None); }
+    let detailed = match split(guard, path) {
+        Some(("smaps", _)) => true,
+        Some(("maps", _)) => false,
+        _ => return Ok(None),
+    };
     let mut out = String::new();
     for area in guard.aspace.lock().mapping_stats()? {
         let start = area.start.as_usize();
@@ -65,6 +69,7 @@ pub fn smaps_snapshot(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str)
         let _ = writeln!(out, "{start:08x}-{end:08x} {}{}{}{} {offset:08x} {major:02x}:{minor:02x} {ino} {}",
             perm(F::READ, 'r'), perm(F::WRITE, 'w'), perm(F::EXECUTE, 'x'),
             if area.shared { 's' } else { 'p' }, name.replace('\n', "\\012"));
+        if !detailed { continue; }
         let _ = writeln!(out, "Size: {} kB\nRss: {} kB", (end - start) / 1024, area.resident * 4);
         if let Some(pages) = area.private_dirty { let _ = writeln!(out, "Private_Dirty: {} kB", pages * 4); }
         if let Some(pages) = area.shared_dirty { let _ = writeln!(out, "Shared_Dirty: {} kB", pages * 4); }
@@ -247,7 +252,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         // 也是 0。这里返回 0 而不是真的去生成一份内容来数字节 —— 生成过程会
         // 去读 fd 表、信号掩码等（`FDSize`/`SigBlk`），在 `open` 的调用栈上
         // 持有 PCB 锁时调用很容易变成重入。真正的内容由 `read` 生成。
-        "cmdline" | "comm" | "mounts" | "smaps" | "stat" | "status" => Some(ProcEntry {
+        "cmdline" | "comm" | "mounts" | "maps" | "smaps" | "stat" | "status" => Some(ProcEntry {
             is_dir: false,
             size: 0,
         }),
@@ -410,6 +415,7 @@ pub fn entries(
         (String::from("mounts"), false),
         (String::from("stat"), false),
         (String::from("status"), false),
+        (String::from("maps"), false),
         (String::from("smaps"), false),
     ])
 }
