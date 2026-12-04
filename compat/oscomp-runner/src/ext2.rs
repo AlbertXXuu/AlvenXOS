@@ -236,6 +236,13 @@ impl Volume {
     pub fn metadata(&self, path: &str) -> Option<Meta> {
         self.state.lock().lookup(path).ok().map(meta)
     }
+    pub fn flags(&self, path: &str) -> AxResult<InodeFlags> {
+        self.state
+            .lock()
+            .lookup(path)
+            .map(|info| InodeFlags(info.flags.bits()))
+    }
+
     pub fn sync(&self) -> AxResult {
         self.state.lock().fs.sync().map_err(fs_error)
     }

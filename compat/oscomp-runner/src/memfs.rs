@@ -1524,6 +1524,9 @@ impl FileSystem {
     }
 
     pub fn inode_flags(&self, path: &str) -> InodeFlags {
+        if let Some((volume, relative)) = self.ext2_path(path) {
+            return volume.flags(relative).unwrap_or_default();
+        }
         if !self.overlay().lock().disk_hardlinks.is_empty() {
             self.pin_disk_hardlink(path);
         }
@@ -1606,6 +1609,7 @@ impl FileSystem {
     #[cfg(target_arch = "riscv64")]
     pub fn write_core(&self, path: &str, cred: &crate::cred::Cred, data: Vec<u8>) -> AxResult {
         self.require_overlay_mutation()?;
+        if self.ext2_path(path).is_some() { return Err(AxError::OperationNotSupported); }
         let _mount_writer = self.open_writer()?;
         // Hydrate ordinary lower-layer metadata through the existing inode cache.
         // The final entry is checked again under the overlay lock.
@@ -1654,6 +1658,7 @@ impl FileSystem {
         let directory = matches!(kind, CreateKind::Directory);
         if matches!(kind, CreateKind::Special { .. }) {
             self.require_overlay_mutation()?;
+            if self.ext2_path(path).is_some() { return Err(AxError::OperationNotSupported); }
         }
         let parent = self.metadata(parent_of(path)).ok_or(AxError::NotFound)?;
         if !parent.is_dir {
