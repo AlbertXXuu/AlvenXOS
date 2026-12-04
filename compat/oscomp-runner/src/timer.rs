@@ -82,6 +82,9 @@ pub(crate) fn update_real_timer<E>(
     };
     if value.is_zero() {
         timers.remove(&tgid);
+        if timers.is_empty() {
+            NEXT_REAL_EXPIRY.store(u64::MAX, Ordering::Release);
+        }
         return Ok(());
     }
     let expires = now.saturating_add(value);
@@ -105,7 +108,10 @@ fn real_timer_worker() {
     let tick = Duration::from_nanos(TICK_INTERVAL_NANOS);
     loop {
         axtask::sleep(tick);
-        poll_real_timers();
+        // Drop weak entries from processes that exit with long alarms armed.
+        if NEXT_REAL_EXPIRY.load(Ordering::Acquire) != u64::MAX {
+            service_real_timers();
+        }
     }
 }
 
@@ -117,6 +123,10 @@ pub fn poll_real_timers() {
     if deadline == u64::MAX || axhal::time::monotonic_time_nanos() < deadline {
         return;
     }
+    service_real_timers();
+}
+
+fn service_real_timers() {
     let mut expired = Vec::new();
     {
         let mut timers = REAL_TIMERS.lock();
