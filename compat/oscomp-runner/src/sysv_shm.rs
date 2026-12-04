@@ -44,7 +44,7 @@ const SHM_LOCKED: u32 = 0o2000;
 const SHM_HUGETLB: usize = 0o4000;
 const SHMID_DS_SIZE: usize = 112;
 
-static SEGMENTS: Mutex<SegmentTable> = Mutex::new(SegmentTable {
+impl Default for SegmentTable {fn default() -> Self { Self {
     next_id: 1,
     by_slot: BTreeMap::new(),
     reserved_pages: 0,
@@ -52,7 +52,7 @@ static SEGMENTS: Mutex<SegmentTable> = Mutex::new(SegmentTable {
     max_bytes: None,
     max_pages: usize::MAX / PAGE_SIZE_4K,
     records: BTreeMap::new(),
-});
+} } }
 
 struct Segment {
     key: i32,
@@ -155,7 +155,7 @@ impl Segment {
     }
 }
 
-struct SegmentTable {
+pub(crate) struct SegmentTable {
     next_id: i32,
     by_slot: BTreeMap<i32, i32>,
     reserved_pages: usize,
@@ -205,6 +205,7 @@ impl SegmentTable {
 
 #[derive(Clone)]
 struct Attachment {
+    namespace: Arc<crate::ipc::Namespace>,
     id: i32,
     writable: bool,
     ranges: Vec<Range<usize>>,
@@ -219,14 +220,12 @@ pub struct AttachmentSet {
 
 impl AttachmentSet {
     pub fn fork(&self, child_pid: i32) -> Self {
-        if !self.entries.is_empty() {
-            let mut table = SEGMENTS.lock();
-            for entry in self.entries.values() {
-                if let Some(segment) = table.records.get_mut(&entry.id) {
-                    segment.nattch += 1;
-                    segment.atime = now();
-                    segment.last_pid = child_pid;
-                }
+        for entry in self.entries.values() {
+            let mut table = entry.namespace.shm.lock();
+            if let Some(segment) = table.records.get_mut(&entry.id) {
+                segment.nattch += 1;
+                segment.atime = now();
+                segment.last_pid = child_pid;
             }
         }
         Self {
@@ -251,12 +250,6 @@ impl AttachmentSet {
     }
 
     pub fn remove_range(&mut self, removed: Range<usize>, pid: i32) {
-        if !self.entries.is_empty() {
-            self.remove_range_with(removed, pid, &mut SEGMENTS.lock());
-        }
-    }
-
-    fn remove_range_with(&mut self, removed: Range<usize>, pid: i32, table: &mut SegmentTable) {
         self.entries.retain(|_, entry| {
             if !entry.ranges.iter().any(|part| overlaps(part, &removed)) {
                 return true;
@@ -276,7 +269,7 @@ impl AttachmentSet {
             }
             entry.ranges = remaining;
             if entry.ranges.is_empty() {
-                table.detach(entry.id, pid);
+                entry.namespace.shm.lock().detach(entry.id, pid);
                 false
             } else {
                 true
@@ -287,11 +280,8 @@ impl AttachmentSet {
 
 impl Drop for AttachmentSet {
     fn drop(&mut self) {
-        if !self.entries.is_empty() {
-            let mut table = SEGMENTS.lock();
-            for entry in self.entries.values() {
-                table.detach(entry.id, self.last_owner);
-            }
+        for entry in self.entries.values() {
+            entry.namespace.shm.lock().detach(entry.id, self.last_owner);
         }
     }
 }
@@ -304,7 +294,7 @@ fn now() -> u64 {
     axhal::time::wall_time_nanos() / 1_000_000_000
 }
 
-pub fn shmget(key: i32, bytes: usize, flags: usize) -> AxResult<isize> {
+pub fn shmget(ns: &crate::ipc::Namespace, key: i32, bytes: usize, flags: usize) -> AxResult<isize> {
     if flags & !(IPC_CREAT | IPC_EXCL | PERMISSIONS | SHM_NORESERVE | SHM_HUGETLB | (0x3f << 26)) != 0 {
         return Err(AxError::InvalidInput);
     }
@@ -313,7 +303,7 @@ pub fn shmget(key: i32, bytes: usize, flags: usize) -> AxResult<isize> {
         let guard = pcb.lock();
         (guard.model.cred.clone(), guard.tgid as i32)
     };
-    let mut table = SEGMENTS.lock();
+    let mut table = ns.shm.lock();
     if key != IPC_PRIVATE {
         if let Some((&id, segment)) = table
             .records
@@ -355,7 +345,7 @@ pub fn shmget(key: i32, bytes: usize, flags: usize) -> AxResult<isize> {
     Ok(id as isize)
 }
 
-pub fn shmat(id: i32, addr: usize, flags: usize) -> AxResult<isize> {
+pub fn shmat(ns: &Arc<crate::ipc::Namespace>, id: i32, addr: usize, flags: usize) -> AxResult<isize> {
     if flags & !(SHM_RDONLY | SHM_RND | SHM_REMAP | SHM_EXEC) != 0
         || addr == 0 && flags & SHM_REMAP != 0
     {
@@ -366,7 +356,7 @@ pub fn shmat(id: i32, addr: usize, flags: usize) -> AxResult<isize> {
     let pid = guard.tgid as i32;
     let mut attachments = guard.shm_attachments.lock();
     let mut aspace = guard.aspace.lock();
-    let mut table = SEGMENTS.lock();
+    let mut table = ns.shm.lock();
     let segment = table.records.get(&id).ok_or(AxError::InvalidInput)?;
     let length = (segment.bytes + (PAGE_SIZE_4K - 1)) & !(PAGE_SIZE_4K - 1);
     let writable = flags & SHM_RDONLY == 0;
@@ -421,39 +411,33 @@ pub fn shmat(id: i32, addr: usize, flags: usize) -> AxResult<isize> {
     }
 
     let frames = segment.frames.clone();
-    if flags & SHM_REMAP != 0 {
-        if attachments
-            .entries
-            .get(&base)
-            .is_some_and(|entry| entry.ranges.iter().any(|part| part.end > base + length))
-        {
-            return Err(AxError::InvalidInput);
-        }
-        // Keep this ID live until the new attachment exists, even when
-        // replacing the final mapping of a marked-for-removal segment.
-        table.records.get_mut(&id).unwrap().nattch += 1;
-        if let Err(error) = aspace.unmap(start, length) {
-            table.detach(id, pid);
-            return Err(error.into());
-        }
-        attachments.remove_range_with(base..base + length, pid, &mut table);
-        if let Err(error) = aspace.map_shared_pages(start, length, mapping_flags, frames) {
-            table.detach(id, pid);
-            return Err(error.into());
-        }
-    } else {
-        if attachments.entries.contains_key(&base) {
-            return Err(AxError::InvalidInput);
-        }
-        aspace.map_shared_pages(start, length, mapping_flags, frames)?;
-        table.records.get_mut(&id).unwrap().nattch += 1;
+    if attachments.entries.get(&base).is_some_and(|entry| flags & SHM_REMAP == 0 ||
+        entry.ranges.iter().any(|part| part.end > base + length)) {
+        return Err(AxError::InvalidInput);
     }
+    // Pin the new segment while replacing mappings. Old mappings may belong
+    // to a different namespace, so release its table before detaching them.
+    table.records.get_mut(&id).unwrap().nattch += 1;
+    drop(table);
+    if flags & SHM_REMAP != 0 {
+        if let Err(error) = aspace.unmap(start, length) {
+            ns.shm.lock().detach(id, pid);
+            return Err(error.into());
+        }
+        attachments.remove_range(base..base + length, pid);
+    }
+    if let Err(error) = aspace.map_shared_pages(start, length, mapping_flags, frames) {
+        ns.shm.lock().detach(id,pid);
+        return Err(error.into());
+    }
+    let mut table = ns.shm.lock();
     let segment = table.records.get_mut(&id).unwrap();
     segment.atime = now();
     segment.last_pid = pid;
     attachments.entries.insert(
         base,
         Attachment {
+            namespace: ns.clone(),
             id,
             writable,
             ranges: vec![base..base + length],
@@ -481,17 +465,17 @@ pub fn shmdt(addr: usize) -> AxResult<isize> {
         .ok_or(AxError::InvalidInput)?;
     let pid = guard.tgid as i32;
     attachments.record_owner(pid);
-    SEGMENTS.lock().detach(entry.id, pid);
+    entry.namespace.shm.lock().detach(entry.id, pid);
     Ok(0)
 }
 
-pub fn shmctl(id: i32, command: usize, buffer: usize) -> AxResult<isize> {
+pub fn shmctl(ns: &crate::ipc::Namespace, id: i32, command: usize, buffer: usize) -> AxResult<isize> {
     let pcb = current_pcb();
     let guard = pcb.lock();
     let cred = guard.model.cred.clone();
     match command & !IPC_64 {
         IPC_INFO | SHM_INFO => {
-            let table = SEGMENTS.lock();
+            let table = ns.shm.lock();
             let highest = table.by_slot.last_key_value().map_or(0, |(&slot, _)| slot);
             let data = if command & !IPC_64 == IPC_INFO {
                 [table.max_segment_bytes(), 1, table.max_ids, table.max_ids, table.max_pages, 0, 0, 0, 0].to_vec()
@@ -505,7 +489,7 @@ pub fn shmctl(id: i32, command: usize, buffer: usize) -> AxResult<isize> {
             return Ok(highest as isize);
         }
         IPC_STAT | SHM_STAT | SHM_STAT_ANY => {
-            let table = SEGMENTS.lock();
+            let table = ns.shm.lock();
             let op = command & !IPC_64;
             let actual = if op == IPC_STAT { id } else {
                 *table.by_slot.get(&id).ok_or(AxError::InvalidInput)?
@@ -519,7 +503,7 @@ pub fn shmctl(id: i32, command: usize, buffer: usize) -> AxResult<isize> {
         }
         SHM_LOCK | SHM_UNLOCK => {
             let limit = guard.model.rlimits.lock().get(crate::cred::RLIMIT_MEMLOCK).unwrap().cur;
-            let mut table = SEGMENTS.lock();
+            let mut table = ns.shm.lock();
             let segment = table.records.get(&id).ok_or(AxError::InvalidInput)?;
             segment.check_owner(cred.clone())?;
             if command & !IPC_64 == SHM_UNLOCK {
@@ -547,7 +531,7 @@ pub fn shmctl(id: i32, command: usize, buffer: usize) -> AxResult<isize> {
                     data[offset + 3],
                 ])
             };
-            let mut table = SEGMENTS.lock();
+            let mut table = ns.shm.lock();
             let segment = table.records.get_mut(&id).ok_or(AxError::InvalidInput)?;
             segment.check_owner(cred)?;
             segment.uid = read_u32(4);
@@ -556,7 +540,7 @@ pub fn shmctl(id: i32, command: usize, buffer: usize) -> AxResult<isize> {
             segment.ctime = now();
         }
         IPC_RMID => {
-            let mut table = SEGMENTS.lock();
+            let mut table = ns.shm.lock();
             let segment = table.records.get_mut(&id).ok_or(AxError::InvalidInput)?;
             segment.check_owner(cred)?;
             if segment.nattch == 0 {
@@ -575,10 +559,10 @@ pub fn is_sysctl(path: &str) -> bool {
     matches!(path, "/proc/sys/kernel/shmmax" | "/proc/sys/kernel/shmall" | "/proc/sys/kernel/shmmni")
 }
 
-pub fn write_sysctl(path: &str, bytes: &[u8]) -> AxResult {
+pub fn write_sysctl(ns: &crate::ipc::Namespace, path: &str, bytes: &[u8]) -> AxResult {
     let value: usize = core::str::from_utf8(bytes).ok().and_then(|s| s.trim().parse().ok())
         .ok_or(AxError::InvalidInput)?;
-    let mut table = SEGMENTS.lock();
+    let mut table = ns.shm.lock();
     match path {
         "/proc/sys/kernel/shmmax" => table.max_bytes = Some(value),
         "/proc/sys/kernel/shmall" => table.max_pages = value,
@@ -588,9 +572,9 @@ pub fn write_sysctl(path: &str, bytes: &[u8]) -> AxResult {
     Ok(())
 }
 
-pub fn proc_content(path: &str) -> Option<Vec<u8>> {
+pub fn proc_content(ns: &crate::ipc::Namespace, path: &str) -> Option<Vec<u8>> {
     if !is_sysctl(path) && path != "/proc/sysvipc/shm" { return None; }
-    let table = SEGMENTS.lock();
+    let table = ns.shm.lock();
     let number = match path {
         "/proc/sys/kernel/shmmax" => Some(table.max_segment_bytes()),
         "/proc/sys/kernel/shmall" => Some(table.max_pages),

@@ -247,6 +247,7 @@ pub const SYS_SOCKETPAIR:  usize = 199;
 
 // Other
 pub const SYS_GETTID:     usize = 178;
+const CLONE_NEWIPC: usize = 0x0800_0000;
 const CLONE_NEWUTS: usize = 0x0400_0000;
 const SYS_SETHOSTNAME: usize = 161;
 const SYS_SETDOMAINNAME: usize = 162;
@@ -390,17 +391,17 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
 
         // Memory
         SYS_BRK        => sys_brk(args[0]),
-        SYS_MSGGET     => crate::sysv_msg::msgget(args[0] as i32, args[1] as u32),
-        SYS_MSGCTL     => crate::sysv_msg::msgctl(args[0] as i32, args[1] as u32, args[2]),
-        SYS_MSGRCV     => crate::sysv_msg::msgrcv(args[0] as i32, args[1], args[2], args[3] as i64, args[4] as u32),
-        SYS_MSGSND     => crate::sysv_msg::msgsnd(args[0] as i32, args[1], args[2], args[3] as u32),
-        SYS_SEMGET => crate::sysv_sem::semget(args[0] as i32,args[1] as i32,args[2]),
-        SYS_SEMCTL => crate::sysv_sem::semctl(args[0] as i32,args[1] as i32,args[2],args[3]),
-        SYS_SEMOP | SYS_SEMTIMEDOP => crate::sysv_sem::semop(args[0] as i32,args[1],args[2],if sys_num == SYS_SEMTIMEDOP { args[3] } else { 0 }),
+        SYS_MSGGET     => crate::sysv_msg::msgget(&crate::ipc::current(), args[0] as i32, args[1] as u32),
+        SYS_MSGCTL     => crate::sysv_msg::msgctl(&crate::ipc::current(), args[0] as i32, args[1] as u32, args[2]),
+        SYS_MSGRCV     => crate::sysv_msg::msgrcv(&crate::ipc::current(), args[0] as i32, args[1], args[2], args[3] as i64, args[4] as u32),
+        SYS_MSGSND     => crate::sysv_msg::msgsnd(&crate::ipc::current(), args[0] as i32, args[1], args[2], args[3] as u32),
+        SYS_SEMGET => crate::sysv_sem::semget(&crate::ipc::current(), args[0] as i32,args[1] as i32,args[2]),
+        SYS_SEMCTL => crate::sysv_sem::semctl(&crate::ipc::current(), args[0] as i32,args[1] as i32,args[2],args[3]),
+        SYS_SEMOP | SYS_SEMTIMEDOP => crate::sysv_sem::semop(&crate::ipc::current(), args[0] as i32,args[1],args[2],if sys_num == SYS_SEMTIMEDOP { args[3] } else { 0 }),
         SYS_FADVISE64  => sys_fadvise64(args[0], args[1] as i64, args[2] as i64, args[3] as u32),
-        SYS_SHMGET     => crate::sysv_shm::shmget(args[0] as i32, args[1], args[2]),
-        SYS_SHMCTL     => crate::sysv_shm::shmctl(args[0] as i32, args[1], args[2]),
-        SYS_SHMAT      => crate::sysv_shm::shmat(args[0] as i32, args[1], args[2]),
+        SYS_SHMGET     => crate::sysv_shm::shmget(&crate::ipc::current(), args[0] as i32, args[1], args[2]),
+        SYS_SHMCTL     => crate::sysv_shm::shmctl(&crate::ipc::current(), args[0] as i32, args[1], args[2]),
+        SYS_SHMAT      => crate::sysv_shm::shmat(&crate::ipc::current(), args[0] as i32, args[1], args[2]),
         SYS_SHMDT      => crate::sysv_shm::shmdt(args[0]),
         SYS_MMAP       => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),
         SYS_MUNMAP     => sys_munmap(args[0], args[1]),
@@ -714,8 +715,9 @@ fn sys_fork_with_stack(
     let child_pid = process::process_manager().lock().alloc_pid();
     let parent_pcb = current_pcb();
     let mut parent = parent_pcb.lock();
+    let parent_ipc = parent.ipc.clone();
     let child_undo = if flags & CLONE_SYSVSEM as usize != 0 {
-        Some(parent.sem_undo.get_or_insert_with(Arc::default).clone())
+        Some(parent.sem_undo.get_or_insert_with(|| Arc::new(crate::sysv_sem::UndoOwner::new(parent_ipc.clone()))).clone())
     } else { None };
 
     // 阶段 8: a forked child stays in the parent's process group and session.
@@ -791,6 +793,7 @@ fn sys_fork_with_stack(
         exit_code: 0,
         exit_signal: 0,
         aspace: child_space,
+        ipc: if flags & CLONE_NEWIPC != 0 { Arc::default() } else { parent_ipc },
         sem_undo: child_undo,
         shm_attachments: Arc::new(axstd::sync::Mutex::new(child_attachments)),
         user_stack_base: parent.user_stack_base,
@@ -927,7 +930,8 @@ fn sys_clone(
     // Flags this implementation cannot honour must be rejected instead of being
     // silently dropped: `CLONE_PIDFD` promises a pidfd in the user buffer, and a
     // caller that believes it got one would `close()`/`poll()` garbage.
-    if flags & CLONE_NEWUTS != 0 && !current_pcb().lock().model.cred.is_root() {
+    if flags & CLONE_NEWIPC != 0 && flags & CLONE_SYSVSEM as usize != 0 { return Err(AxError::InvalidInput); }
+    if flags & (CLONE_NEWIPC | CLONE_NEWUTS) != 0 && !current_pcb().lock().model.cred.is_root() {
         return Err(linux_err(LinuxError::EPERM));
     }
     if flags & CLONE_PIDFD as usize != 0 {
@@ -950,8 +954,9 @@ fn sys_clone(
     let child_pid = process::process_manager().lock().alloc_pid();
     let parent_pcb = current_pcb();
     let mut parent = parent_pcb.lock();
+    let parent_ipc = parent.ipc.clone();
     let child_undo = if flags & CLONE_SYSVSEM as usize != 0 {
-        Some(parent.sem_undo.get_or_insert_with(Arc::default).clone())
+        Some(parent.sem_undo.get_or_insert_with(|| Arc::new(crate::sysv_sem::UndoOwner::new(parent_ipc.clone()))).clone())
     } else { None };
 
     // 阶段 5：线程加入调用者的线程组；`CLONE_VM` 但没带 `CLONE_THREAD` 的进程
@@ -1036,6 +1041,7 @@ fn sys_clone(
         exit_code: 0,
         exit_signal: 0,
         aspace: shared_aspace,
+        ipc: if flags & CLONE_NEWIPC != 0 { Arc::default() } else { parent_ipc },
         sem_undo: child_undo,
         shm_attachments: parent.shm_attachments.clone(),
         user_stack_base: parent.user_stack_base,
@@ -2998,7 +3004,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
             Ok(n as isize)
         }
         FdKind::File => {
-            let content = crate::procfs::read_content(&entry.path)?;
+            let content = crate::procfs::read_fd_content(&entry)?;
             let pcb = current_pcb();
             let guard = pcb.lock();
             let mut offset = entry.offset.lock();
@@ -3110,7 +3116,7 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
             Err(AxError::BadFileDescriptor)
         }
         FdKind::File => {
-            let content = crate::procfs::read_content(&entry.path)?;
+            let content = crate::procfs::read_fd_content(&entry)?;
             let pcb = current_pcb();
             let guard = pcb.lock();
             let n = read_file_into_user(&entry, &guard, content, buf_ptr, count, offset as u64)?;
@@ -3269,7 +3275,7 @@ fn read_file_vectors(
     if count == 0 {
         return Ok(0);
     }
-    let generated = crate::procfs::read_content(&entry.path)?;
+    let generated = crate::procfs::read_fd_content(&entry)?;
     let pcb = current_pcb();
     let guard = pcb.lock();
     // Keep one shared open-file cursor for the complete vector. Preadv
@@ -3871,6 +3877,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
             let mut fd_table = pcb_guard.fd_table.lock();
             let fd = fd_table.alloc_entry(flags, path, FdKind::File);
             if let Some(entry) = fd.and_then(|fd| fd_table.get_mut(fd)) {
+                if crate::procfs::belongs_to_ipc(&entry.path) { entry.proc_ipc=Some(pcb_guard.ipc.clone()); }
                 entry.proc_snapshot = snapshot;
             }
             fd
@@ -7190,12 +7197,22 @@ fn sys_capset(_header: usize, _data: usize) -> AxResult<isize> {
 
 fn sys_unshare(flags: usize) -> AxResult<isize> {
     if flags == 0 { return Ok(0); }
-    if flags != CLONE_NEWUTS { return Err(linux_err(LinuxError::ENOSYS)); }
+    let sem = CLONE_SYSVSEM as usize;
+    if flags & !(CLONE_NEWUTS | CLONE_NEWIPC | sem) != 0 { return Err(AxError::InvalidInput); }
     let pcb = current_pcb();
     let mut guard = pcb.lock();
-    if !guard.model.cred.is_root() { return Err(linux_err(LinuxError::EPERM)); }
-    let names = guard.model.uts.lock().clone();
-    guard.model.uts = Arc::new(Mutex::new(names));
+    if flags & (CLONE_NEWUTS | CLONE_NEWIPC) != 0 && !guard.model.cred.is_root() {
+        return Err(linux_err(LinuxError::EPERM));
+    }
+    if flags & CLONE_NEWUTS != 0 {
+        let names = guard.model.uts.lock().clone();
+        guard.model.uts = Arc::new(Mutex::new(names));
+    }
+    let old_undo = if flags & (CLONE_NEWIPC | sem) != 0 { guard.sem_undo.take() } else { None };
+    if flags & CLONE_NEWIPC != 0 { guard.ipc = Arc::default(); }
+    let tgid = guard.tgid;
+    drop(guard);
+    if let Some(undo) = old_undo { undo.exiting(tgid); }
     Ok(0)
 }
 

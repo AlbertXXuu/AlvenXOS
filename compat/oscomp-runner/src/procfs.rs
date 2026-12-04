@@ -299,13 +299,30 @@ pub fn is_writable_sysctl(path: &str) -> bool {
     crate::sysv_shm::is_sysctl(path) || crate::sysv_msg::is_sysctl(path) || path == "/proc/sys/kernel/sem"
 }
 
-pub fn write_sysctl(path: &str, bytes: &[u8]) -> axerrno::AxResult {
+pub fn belongs_to_ipc(path: &str) -> bool {
+    is_writable_sysctl(path) || matches!(path,"/proc/sysvipc/shm" | "/proc/sysvipc/msg" | "/proc/sysvipc/sem")
+}
+
+pub fn ipc_content(ns: &crate::ipc::Namespace, path: &str) -> Option<Vec<u8>> {
+    if let Some(bytes) = crate::sysv_shm::proc_content(ns,path) { return Some(bytes); }
+    if path == "/proc/sysvipc/sem" { return Some(crate::sysv_sem::proc_table(ns).into_bytes()); }
+    if path == "/proc/sys/kernel/sem" { return Some(crate::sysv_sem::limits_text(ns).into_bytes()); }
+    if path == "/proc/sysvipc/msg" { return Some(crate::sysv_msg::proc_queues(ns)); }
+    crate::sysv_msg::read_sysctl(ns,path).map(|value| alloc::format!("{value}\n").into_bytes())
+}
+
+pub fn read_fd_content(entry: &crate::process::FdEntry) -> axerrno::AxResult<Option<Vec<u8>>> {
+    if let Some(ns) = &entry.proc_ipc { return Ok(ipc_content(ns, &entry.path)); }
+    read_content(&entry.path)
+}
+
+pub fn write_sysctl(ns: &crate::ipc::Namespace, path: &str, bytes: &[u8]) -> axerrno::AxResult {
     if path == "/proc/sys/kernel/sem" {
-        crate::sysv_sem::set_limits(bytes)
+        crate::sysv_sem::set_limits(ns, bytes)
     } else if crate::sysv_msg::is_sysctl(path) {
-        crate::sysv_msg::write_sysctl(path, bytes)
+        crate::sysv_msg::write_sysctl(ns, path, bytes)
     } else {
-        crate::sysv_shm::write_sysctl(path, bytes)
+        crate::sysv_shm::write_sysctl(ns, path, bytes)
     }
 }
 
@@ -425,9 +442,7 @@ pub fn read_content(path: &str) -> axerrno::AxResult<Option<Vec<u8>>> {
 /// Contents of a synthetic `/proc` file.
 fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_addresses: bool) -> Option<Vec<u8>> {
     if path == "/proc/filesystems" { return Some(crate::syscall::mountable_filesystems()); }
-    if let Some(bytes) = crate::sysv_shm::proc_content(path) { return Some(bytes); }
-    if path == "/proc/sysvipc/sem" { return Some(crate::sysv_sem::proc_table().into_bytes()); }
-    if path == "/proc/sys/kernel/sem" { return Some(crate::sysv_sem::limits_text().into_bytes()); }
+    if let Some(bytes) = ipc_content(&guard.ipc, path) { return Some(bytes); }
     // System-wide file, not tied to a process (see `lookup()`).
     if path == "/proc/meminfo" {
         return Some(meminfo());
@@ -446,8 +461,6 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
     if path == "/proc/interrupts" {
         return Some(crate::drivers::irqstat::proc_interrupts().into_bytes());
     }
-    if path == "/proc/sysvipc/msg" { return Some(crate::sysv_msg::proc_queues()); }
-    if let Some(value) = crate::sysv_msg::read_sysctl(path) { return Some(alloc::format!("{value}\n").into_bytes()); }
     if path == "/proc/sys/fs/pipe-user-pages-soft" {
         return Some(alloc::format!("{}\n", crate::process::pipe_soft_pages()).into_bytes());
     }

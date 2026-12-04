@@ -28,7 +28,7 @@ struct Limits {
     sets: usize,
 }
 
-struct Table {
+pub(crate) struct Table {
     limits: Limits,
     sets: BTreeMap<u16, Set>,
     sequence: u16,
@@ -38,19 +38,23 @@ struct Table {
     undo: BTreeMap<(i32, u16, usize), i32>,
 }
 
-static TABLE: Mutex<Table> = Mutex::new(Table {
-    limits: Limits {
-        per_set: 250,
-        total: 32000,
-        per_call: 500,
-        sets: 128,
-    },
-    sets: BTreeMap::new(),
-    sequence: 0,
-    next_slot: 0,
-    total: 0,
-    undo: BTreeMap::new(),
-});
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            limits: Limits {
+                per_set: 250,
+                total: 32000,
+                per_call: 500,
+                sets: 128,
+            },
+            sets: BTreeMap::new(),
+            sequence: 0,
+            next_slot: 0,
+            total: 0,
+            undo: BTreeMap::new(),
+        }
+    }
+}
 
 struct Completion {
     status: Mutex<Option<AxResult<()>>>,
@@ -162,9 +166,9 @@ fn put_user(ptr: usize, data: &[u8]) -> AxResult<isize> {
     Ok(0)
 }
 
-pub fn semget(key: i32, n: i32, flags: usize) -> AxResult<isize> {
+pub fn semget(ns: &Arc<crate::ipc::Namespace>, key: i32, n: i32, flags: usize) -> AxResult<isize> {
     let cred = task::current_pcb().lock().model.cred.clone();
-    let mut table = TABLE.lock();
+    let mut table = ns.sem.lock();
     if n < 0 || n as usize > table.limits.per_set {
         return Err(AxError::InvalidInput);
     }
@@ -232,13 +236,15 @@ pub fn semget(key: i32, n: i32, flags: usize) -> AxResult<isize> {
 static NEXT_OWNER: AtomicUsize = AtomicUsize::new(1);
 
 pub struct UndoOwner {
+    namespace: Arc<crate::ipc::Namespace>,
     id: usize,
     last_pid: AtomicI32,
 }
 
-impl Default for UndoOwner {
-    fn default() -> Self {
+impl UndoOwner {
+    pub fn new(namespace: Arc<crate::ipc::Namespace>) -> Self {
         Self {
+            namespace,
             id: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
             last_pid: AtomicI32::new(0),
         }
@@ -253,7 +259,7 @@ impl UndoOwner {
 
 impl Drop for UndoOwner {
     fn drop(&mut self) {
-        let mut table = TABLE.lock();
+        let mut table = self.namespace.sem.lock();
         let pid = self.last_pid.load(Ordering::Relaxed);
         let mut changed = BTreeSet::new();
         let Table { sets, undo, .. } = &mut *table;
@@ -295,7 +301,13 @@ const SEM_STAT: usize = 18;
 const SEM_INFO: usize = 19;
 const SEM_STAT_ANY: usize = 20;
 
-pub fn semctl(id: i32, num: i32, command: usize, arg: usize) -> AxResult<isize> {
+pub fn semctl(
+    ns: &Arc<crate::ipc::Namespace>,
+    id: i32,
+    num: i32,
+    command: usize,
+    arg: usize,
+) -> AxResult<isize> {
     let g = task::current_pcb();
     let (cred, pid) = {
         let p = g.lock();
@@ -305,7 +317,7 @@ pub fn semctl(id: i32, num: i32, command: usize, arg: usize) -> AxResult<isize> 
     if id < 0 {
         return Err(AxError::InvalidInput);
     }
-    let mut table = TABLE.lock();
+    let mut table = ns.sem.lock();
     if cmd == IPC_INFO || cmd == SEM_INFO {
         let lim = table.limits;
         let usage = cmd == SEM_INFO;
@@ -361,7 +373,7 @@ pub fn semctl(id: i32, num: i32, command: usize, arg: usize) -> AxResult<isize> 
             set.owner(&cred)?;
             drop(table);
             let data = user_bytes(arg, 88)?;
-            let mut table = TABLE.lock();
+            let mut table = ns.sem.lock();
             let set = get_set(&mut table, id)?;
             set.owner(&cred)?;
             let uid = u32::from_le_bytes(data[4..8].try_into().unwrap());
@@ -397,7 +409,7 @@ pub fn semctl(id: i32, num: i32, command: usize, arg: usize) -> AxResult<isize> 
             if values.iter().any(|&v| v > SEMVMX) {
                 return Err(LinuxError::ERANGE.into());
             }
-            let mut table = TABLE.lock();
+            let mut table = ns.sem.lock();
             let set = get_set(&mut table, id)?;
             set.check_access(&cred, 2)?;
             for (sem, value) in set.sems.iter_mut().zip(values) {
@@ -556,11 +568,17 @@ fn apply(
     Ok(None)
 }
 
-pub fn semop(id: i32, ptr: usize, n: usize, timeout: usize) -> AxResult<isize> {
+pub fn semop(
+    ns: &Arc<crate::ipc::Namespace>,
+    id: i32,
+    ptr: usize,
+    n: usize,
+    timeout: usize,
+) -> AxResult<isize> {
     if id < 0 || n == 0 {
         return Err(AxError::InvalidInput);
     }
-    if n > TABLE.lock().limits.per_call {
+    if n > ns.sem.lock().limits.per_call {
         return Err(LinuxError::E2BIG.into());
     }
     let deadline = if timeout == 0 {
@@ -581,7 +599,9 @@ pub fn semop(id: i32, ptr: usize, n: usize, timeout: usize) -> AxResult<isize> {
     let (pid, cred, owner, pending, task_ref) = {
         let mut g = task.lock();
         let owner = if ops.iter().any(|op| op.flags & SEM_UNDO != 0) {
-            g.sem_undo.get_or_insert_with(Arc::default).id
+            g.sem_undo
+                .get_or_insert_with(|| Arc::new(UndoOwner::new(ns.clone())))
+                .id
         } else {
             0
         };
@@ -593,7 +613,7 @@ pub fn semop(id: i32, ptr: usize, n: usize, timeout: usize) -> AxResult<isize> {
             g.model.task_ref.clone(),
         )
     };
-    let mut table = TABLE.lock();
+    let mut table = ns.sem.lock();
     let set = get_set(&mut table, id)?;
     if ops.iter().any(|o| usize::from(o.num) >= set.sems.len()) {
         return Err(LinuxError::EFBIG.into());
@@ -651,7 +671,7 @@ pub fn semop(id: i32, ptr: usize, n: usize, timeout: usize) -> AxResult<isize> {
         }
         pending.lock().io_sleep = None;
         let signal = has_signal();
-        let mut table = TABLE.lock();
+        let mut table = ns.sem.lock();
         if let Some(result) = completion.status.lock().take() {
             return result.map(|_| 0);
         }
@@ -669,8 +689,8 @@ pub fn semop(id: i32, ptr: usize, n: usize, timeout: usize) -> AxResult<isize> {
     }
 }
 
-pub fn limits_text() -> String {
-    let lim = TABLE.lock().limits;
+pub fn limits_text(ns: &crate::ipc::Namespace) -> String {
+    let lim = ns.sem.lock().limits;
     alloc::format!(
         "{}\t{}\t{}\t{}\n",
         lim.per_set,
@@ -680,9 +700,9 @@ pub fn limits_text() -> String {
     )
 }
 
-pub fn set_limits(bytes: &[u8]) -> AxResult<()> {
+pub fn set_limits(ns: &crate::ipc::Namespace, bytes: &[u8]) -> AxResult<()> {
     let text = core::str::from_utf8(bytes).map_err(|_| AxError::InvalidInput)?;
-    let mut table = TABLE.lock();
+    let mut table = ns.sem.lock();
     let l = table.limits;
     let mut values = [l.per_set, l.total, l.per_call, l.sets];
     let mut n = 0;
@@ -709,8 +729,8 @@ pub fn set_limits(bytes: &[u8]) -> AxResult<()> {
     Ok(())
 }
 
-pub fn proc_table() -> String {
-    let table = TABLE.lock();
+pub fn proc_table(ns: &crate::ipc::Namespace) -> String {
+    let table = ns.sem.lock();
     let mut text = String::from(
         "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
     );

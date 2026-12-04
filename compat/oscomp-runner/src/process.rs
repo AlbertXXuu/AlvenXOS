@@ -519,6 +519,7 @@ pub struct FdEntry {
     /// Regular overlay files remain open independently of their names.
     pub file: Option<crate::memfs::FileHandle>,
     pub fat_file: Option<Arc<crate::vfat::FatFile>>,
+    pub proc_ipc: Option<Arc<crate::ipc::Namespace>>,
     pub proc_snapshot: Option<Arc<Vec<u8>>>,
     /// Immutable contents of a symlink opened with O_PATH | O_NOFOLLOW.
     pub link_target: Option<Arc<str>>,
@@ -539,6 +540,7 @@ impl FdEntry {
             file_system: crate::memfs::FileSystem::default(),
             file: None,
             fat_file: None,
+            proc_ipc: None,
             proc_snapshot: None,
             link_target: None,
             directory_flags: None,
@@ -600,7 +602,7 @@ impl FdEntry {
     pub fn write_file_at(&self, offset: Option<u64>, data: &[u8]) -> AxResult<(usize, u64)> {
         if crate::procfs::is_writable_sysctl(&self.path) {
             if offset.unwrap_or(0) != 0 { return Err(AxError::InvalidInput); }
-            if !data.is_empty() { crate::procfs::write_sysctl(&self.path, data)?; }
+            if !data.is_empty() { crate::procfs::write_sysctl(self.proc_ipc.as_ref().ok_or(AxError::BadFileDescriptor)?, &self.path, data)?; }
             return Ok((data.len(), data.len() as u64));
         }
         if let Some(file) = &self.fat_file { return file.write_at(offset,data); }
@@ -644,6 +646,7 @@ impl FdEntry {
             shared_status: self.shared_status.clone(),
             file: self.file.clone(),
             fat_file: self.fat_file.clone(),
+            proc_ipc:self.proc_ipc.clone(),
             proc_snapshot: self.proc_snapshot.clone(),
             link_target: self.link_target.clone(),
             directory_flags: self.directory_flags.clone(),
@@ -994,6 +997,7 @@ pub struct ProcessControlBlock {
     /// Used by [`encode_wait_status`] to report `WIFSIGNALED` to the parent.
     pub exit_signal: usize,
     pub aspace: Arc<Mutex<AddrSpace>>,
+    pub ipc: Arc<crate::ipc::Namespace>,
     pub sem_undo: Option<Arc<crate::sysv_sem::UndoOwner>>,
     pub shm_attachments: Arc<Mutex<crate::sysv_shm::AttachmentSet>>,
     pub user_stack_base: VirtAddr,
@@ -2300,6 +2304,7 @@ pub fn on_process_exit(pcb: Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exi
             Arc::new(Mutex::new(FdTable::detached(limit))),
         );
         let attachments = core::mem::take(&mut guard.shm_attachments);
+        guard.ipc = crate::ipc::initial();
         let aspace = core::mem::replace(&mut guard.aspace, Arc::clone(&EXIT_SPACE));
         (guard.pid, guard.tgid, guard.thread_group.clone(), fd_table, attachments, aspace, guard.sem_undo.take())
     };
@@ -2687,6 +2692,7 @@ pub fn create_init_process(
         exit_code: 0,
         exit_signal: 0,
         aspace: Arc::new(Mutex::new(aspace)),
+        ipc: crate::ipc::initial(),
         sem_undo: None,
         shm_attachments: Arc::default(),
         user_stack_base: VirtAddr::from_usize(

@@ -21,29 +21,41 @@ const MSGMNB: usize = 16_384;
 const INDEX_RANGE: i32 = 32_768;
 // Queue identifiers have a fixed number of slots. msgmax and msgmnb use the
 // nonnegative range of a Linux sysctl int.
-static MAX_QUEUES: AtomicUsize = AtomicUsize::new(MSGMNI);
-static MAX_MESSAGE: AtomicUsize = AtomicUsize::new(MSGMAX);
-static DEFAULT_CAPACITY: AtomicUsize = AtomicUsize::new(MSGMNB);
+pub(crate) struct Namespace {
+    max_queues: AtomicUsize,
+    max_message: AtomicUsize,
+    default_capacity: AtomicUsize,
+    table: Mutex<Table>,
+}
 
-fn sysctl(path: &str) -> Option<(&'static AtomicUsize, usize)> {
+impl Default for Namespace {
+    fn default() -> Self {
+        Self { max_queues: AtomicUsize::new(MSGMNI), max_message: AtomicUsize::new(MSGMAX),
+            default_capacity: AtomicUsize::new(MSGMNB), table: Mutex::new(Table {
+                next_id:0, by_index:BTreeMap::new(), by_key:BTreeMap::new()
+            }) }
+    }
+}
+
+fn sysctl<'a>(ns: &'a crate::ipc::Namespace, path: &str) -> Option<(&'a AtomicUsize, usize)> {
     match path {
-        "/proc/sys/kernel/msgmni" => Some((&MAX_QUEUES, INDEX_RANGE as usize)),
-        "/proc/sys/kernel/msgmax" => Some((&MAX_MESSAGE, i32::MAX as usize)),
-        "/proc/sys/kernel/msgmnb" => Some((&DEFAULT_CAPACITY, i32::MAX as usize)),
+        "/proc/sys/kernel/msgmni" => Some((&ns.msg.max_queues, INDEX_RANGE as usize)),
+        "/proc/sys/kernel/msgmax" => Some((&ns.msg.max_message, i32::MAX as usize)),
+        "/proc/sys/kernel/msgmnb" => Some((&ns.msg.default_capacity, i32::MAX as usize)),
         _ => None,
     }
 }
 
 pub fn is_sysctl(path: &str) -> bool {
-    sysctl(path).is_some()
+    matches!(path, "/proc/sys/kernel/msgmni" | "/proc/sys/kernel/msgmax" | "/proc/sys/kernel/msgmnb")
 }
 
-pub fn read_sysctl(path: &str) -> Option<usize> {
-    sysctl(path).map(|(value, _)| value.load(Ordering::Relaxed))
+pub fn read_sysctl(ns: &crate::ipc::Namespace, path: &str) -> Option<usize> {
+    sysctl(ns, path).map(|(value, _)| value.load(Ordering::Relaxed))
 }
 
-pub fn write_sysctl(path: &str, bytes: &[u8]) -> AxResult {
-    let (limit, ceiling) = sysctl(path).ok_or(AxError::InvalidInput)?;
+pub fn write_sysctl(ns: &crate::ipc::Namespace, path: &str, bytes: &[u8]) -> AxResult {
+    let (limit, ceiling) = sysctl(ns, path).ok_or(AxError::InvalidInput)?;
     let value = core::str::from_utf8(bytes)
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -51,7 +63,7 @@ pub fn write_sysctl(path: &str, bytes: &[u8]) -> AxResult {
         .ok_or(AxError::InvalidInput)?;
     // Serialize publication with admission and queue initialization. Changing
     // a default does not resize an existing queue or wake its senders.
-    let _table = TABLE.lock();
+    let _table = ns.msg.table.lock();
     limit.store(value, Ordering::Relaxed);
     Ok(())
 }
@@ -106,12 +118,6 @@ struct Table {
     by_index: BTreeMap<i32, Arc<Queue>>,
     by_key: BTreeMap<i32, i32>,
 }
-static TABLE: Mutex<Table> = Mutex::new(Table {
-    next_id: 0,
-    by_index: BTreeMap::new(),
-    by_key: BTreeMap::new(),
-});
-
 fn now() -> u64 {
     axhal::time::wall_time().as_secs()
 }
@@ -120,11 +126,11 @@ fn caller() -> (Cred, i32) {
     let p = pcb.lock();
     (p.model.cred.clone(), p.tgid as i32)
 }
-fn existing(id: i32) -> AxResult<Arc<Queue>> {
+fn existing(ns: &crate::ipc::Namespace, id: i32) -> AxResult<Arc<Queue>> {
     if id < 0 {
         return Err(AxError::InvalidInput);
     }
-    let queue = TABLE
+    let queue = ns.msg.table
         .lock()
         .by_index
         .get(&(id % INDEX_RANGE))
@@ -218,9 +224,9 @@ impl State {
     }
 }
 
-pub fn msgget(key: i32, flags: u32) -> AxResult<isize> {
+pub fn msgget(ns: &crate::ipc::Namespace, key: i32, flags: u32) -> AxResult<isize> {
     let (cred, _) = caller();
-    let mut table = TABLE.lock();
+    let mut table = ns.msg.table.lock();
     if key != 0 {
         if let Some(&index) = table.by_key.get(&key) {
             if flags & (IPC_CREAT | IPC_EXCL) == (IPC_CREAT | IPC_EXCL) {
@@ -234,7 +240,7 @@ pub fn msgget(key: i32, flags: u32) -> AxResult<isize> {
             return Err(AxError::NotFound);
         }
     }
-    if table.by_index.len() >= MAX_QUEUES.load(Ordering::Relaxed) {
+    if table.by_index.len() >= ns.msg.max_queues.load(Ordering::Relaxed) {
         return Err(LinuxError::ENOSPC.into());
     }
     let (id, index) = loop {
@@ -258,7 +264,7 @@ pub fn msgget(key: i32, flags: u32) -> AxResult<isize> {
         change_time: now(),
         sender: 0,
         receiver: 0,
-        limit: DEFAULT_CAPACITY.load(Ordering::Relaxed),
+        limit: ns.msg.default_capacity.load(Ordering::Relaxed),
         bytes: 0,
         messages: VecDeque::new(),
         removed: false,
@@ -275,11 +281,11 @@ pub fn msgget(key: i32, flags: u32) -> AxResult<isize> {
     Ok(id as isize)
 }
 
-pub fn msgsnd(id: i32, ptr: usize, size: usize, flags: u32) -> AxResult<isize> {
+pub fn msgsnd(ns: &crate::ipc::Namespace, id: i32, ptr: usize, size: usize, flags: u32) -> AxResult<isize> {
     let pcb = current_pcb();
     let ty = syscall::read_user_vec(&pcb.lock(), ptr, 8)?;
     let kind = i64::from_ne_bytes(ty.try_into().unwrap());
-    if id < 0 || kind <= 0 || size > MAX_MESSAGE.load(Ordering::Relaxed) {
+    if id < 0 || kind <= 0 || size > ns.msg.max_message.load(Ordering::Relaxed) {
         return Err(AxError::InvalidInput);
     }
     let data = if size == 0 {
@@ -292,7 +298,7 @@ pub fn msgsnd(id: i32, ptr: usize, size: usize, flags: u32) -> AxResult<isize> {
         )?
     };
     let (cred, pid) = caller();
-    let queue = existing(id)?;
+    let queue = existing(ns, id)?;
     loop {
         let observed = queue.generation.load(Ordering::Acquire);
         {
@@ -316,7 +322,7 @@ pub fn msgsnd(id: i32, ptr: usize, size: usize, flags: u32) -> AxResult<isize> {
     }
 }
 
-pub fn msgrcv(id: i32, ptr: usize, size: usize, kind: i64, flags: u32) -> AxResult<isize> {
+pub fn msgrcv(ns: &crate::ipc::Namespace, id: i32, ptr: usize, size: usize, kind: i64, flags: u32) -> AxResult<isize> {
     let copy = flags & MSG_COPY != 0;
     if id < 0
         || size > isize::MAX as usize
@@ -325,8 +331,8 @@ pub fn msgrcv(id: i32, ptr: usize, size: usize, kind: i64, flags: u32) -> AxResu
         return Err(AxError::InvalidInput);
     }
     let (cred, pid) = caller();
-    let queue = existing(id)?;
-    let copy_capacity = size.min(MAX_MESSAGE.load(Ordering::Relaxed));
+    let queue = existing(ns, id)?;
+    let copy_capacity = size.min(ns.msg.max_message.load(Ordering::Relaxed));
     let bytes = loop {
         let observed = queue.generation.load(Ordering::Acquire);
         {
@@ -367,8 +373,8 @@ pub fn msgrcv(id: i32, ptr: usize, size: usize, kind: i64, flags: u32) -> AxResu
     Ok((bytes.len() - 8) as isize)
 }
 
-fn info(used: bool) -> (i32, [u8; 32]) {
-    let table = TABLE.lock();
+fn info(ns: &crate::ipc::Namespace, used: bool) -> (i32, [u8; 32]) {
+    let table = ns.msg.table.lock();
     let max_index = table.by_index.last_key_value().map_or(0, |(&i, _)| i);
     let (pool, map, total) = if used {
         let (mut count, mut bytes) = (0usize, 0usize);
@@ -385,9 +391,9 @@ fn info(used: bool) -> (i32, [u8; 32]) {
     for (i, n) in [
         pool,
         map,
-        MAX_MESSAGE.load(Ordering::Relaxed),
-        DEFAULT_CAPACITY.load(Ordering::Relaxed),
-        MAX_QUEUES.load(Ordering::Relaxed),
+        ns.msg.max_message.load(Ordering::Relaxed),
+        ns.msg.default_capacity.load(Ordering::Relaxed),
+        ns.msg.max_queues.load(Ordering::Relaxed),
         16,
         total,
     ]
@@ -400,7 +406,7 @@ fn info(used: bool) -> (i32, [u8; 32]) {
     (max_index, data)
 }
 
-pub fn msgctl(id: i32, cmd: u32, ptr: usize) -> AxResult<isize> {
+pub fn msgctl(ns: &crate::ipc::Namespace, id: i32, cmd: u32, ptr: usize) -> AxResult<isize> {
     if id < 0 {
         return Err(AxError::InvalidInput);
     }
@@ -408,15 +414,15 @@ pub fn msgctl(id: i32, cmd: u32, ptr: usize) -> AxResult<isize> {
     let (cred, _) = caller();
     match cmd {
         IPC_INFO | MSG_INFO => {
-            let (top, data) = info(cmd == MSG_INFO);
+            let (top, data) = info(ns, cmd == MSG_INFO);
             syscall::write_user_bytes(&current_pcb().lock(), ptr, &data)?;
             Ok(top as isize)
         }
         IPC_STAT | MSG_STAT | MSG_STAT_ANY => {
             let q = if cmd == IPC_STAT {
-                existing(id)?
+                existing(ns, id)?
             } else {
-                TABLE
+                ns.msg.table
                     .lock()
                     .by_index
                     .get(&id)
@@ -438,14 +444,14 @@ pub fn msgctl(id: i32, cmd: u32, ptr: usize) -> AxResult<isize> {
         }
         IPC_SET => {
             let input = syscall::read_user_vec(&current_pcb().lock(), ptr, DS_SIZE)?;
-            let q = existing(id)?;
+            let q = existing(ns, id)?;
             let mut s = q.state.lock();
             if s.removed {
                 return Err(LinuxError::EIDRM.into());
             }
             s.check_owner(&cred)?;
             let limit = u64::from_ne_bytes(input[88..96].try_into().unwrap()) as usize;
-            if limit > DEFAULT_CAPACITY.load(Ordering::Relaxed) && !cred.is_root() {
+            if limit > ns.msg.default_capacity.load(Ordering::Relaxed) && !cred.is_root() {
                 return Err(LinuxError::EPERM.into());
             }
             let uid = u32::from_ne_bytes(input[4..8].try_into().unwrap());
@@ -463,7 +469,7 @@ pub fn msgctl(id: i32, cmd: u32, ptr: usize) -> AxResult<isize> {
             Ok(0)
         }
         IPC_RMID => {
-            let mut table = TABLE.lock();
+            let mut table = ns.msg.table.lock();
             let index = id % INDEX_RANGE;
             let q = table
                 .by_index
@@ -491,11 +497,11 @@ pub fn msgctl(id: i32, cmd: u32, ptr: usize) -> AxResult<isize> {
     }
 }
 
-pub fn proc_queues() -> Vec<u8> {
+pub fn proc_queues(ns: &crate::ipc::Namespace) -> Vec<u8> {
     let mut text = String::from(
         "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n",
     );
-    let table = TABLE.lock();
+    let table = ns.msg.table.lock();
     for q in table.by_index.values() {
         let s = q.state.lock();
         let _ = writeln!(
