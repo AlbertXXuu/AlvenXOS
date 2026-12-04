@@ -1606,7 +1606,7 @@ impl ProcessManager {
                 || (flags & WNOTHREAD != 0 && parent_tid != tid) {
                 continue;
             }
-            let traced = child.model.ptrace.tracer == Some(parent);
+            let traced = child.model.ptrace.tracer.is_some_and(|owner| owner == parent || owner == parent_tid || owner == tid);
             if !traced && flags & WALL == 0
                 && (parent_signal != crate::task::SIGCHLD) != (flags & WCLONE != 0) {
                 continue;
@@ -1618,9 +1618,16 @@ impl ProcessManager {
             } else if (flags & WSTOPPED != 0 || traced)
                 && matches!(child.state, ProcessState::Stopped | ProcessState::Traced)
                 && !child.model.stop_reported {
-                let signal = child.model.ptrace.stop_signal.max(child.model.stop_signal);
+                let signal = if child.state == ProcessState::Traced { child.model.ptrace.stop_signal } else { child.model.stop_signal };
                 if signal == 0 { continue; }
-                if flags & WNOWAIT == 0 { child.model.stop_reported = true; }
+                if flags & WNOWAIT == 0 {
+                    child.model.stop_reported = true;
+                    if child.state == ProcessState::Traced {
+                        // wait consumes the stop's exit_code. A dying tracer
+                        // leaves no requested signal after consuming the event.
+                        child.model.ptrace.resume_signal = 0;
+                    }
+                }
                 (if child.state == ProcessState::Traced { 4 } else { 5 }, signal as i32)
             } else if flags & WCONTINUED != 0 && child.model.continue_events != 0 {
                 if flags & WNOWAIT == 0 { child.model.continue_events -= 1; }
@@ -2221,6 +2228,10 @@ fn mark_exited(pcb: &Arc<Mutex<ProcessControlBlock>>, exit_code: i32, exit_signa
                     if child.ppid != pid { continue; }
                     pm.children_by_parent.remove(&(pid, child_pid));
                     pm.children_by_parent.insert((adopter, child_pid));
+                    if child.model.ptrace.tracer == Some(pid) {
+                        child.model.ptrace.detach();
+                        if child.state == ProcessState::Traced { child.state = ProcessState::Ready; }
+                    }
                     child.ppid = adopter;
                     let mut group = child.thread_group.lock();
                     group.parent_tid = adopter;

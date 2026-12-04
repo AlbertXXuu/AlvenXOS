@@ -314,6 +314,11 @@ pub fn trap_handler() -> ! {
 
     crate::timer::poll_real_timers();
 
+    if let Some(caught) = crate::task::deliver_traced_signal(restart_wait) {
+        if caught { crate::task::write_current_trap_cx(); }
+        trap_return();
+    }
+
     // Check for fatal signals (default action = terminate, no handler)
     if let Some((signum, _exit_code)) = check_fatal_signals() {
         axlog::warn!("[kernel] Fatal signal {} for pid {}", signum, crate::task::current_pid());
@@ -322,12 +327,7 @@ pub fn trap_handler() -> ! {
         exit_current_and_run_next_by_signal(signum);
     }
 
-    // 维度二：作业控制 / ptrace 停机。放在"致命信号"之后、"递送信号"之前：
-    // 先让 SIGKILL 杀掉已停住的进程，再挂起（SIGSTOP），恢复后才会跑 handler。
-    //
-    // 在这之前把内核态 tick 入账：此时 syscall 已经返回、手上没有 PCB/fd 锁，
-    // 所以 `pcb.lock()` 安全（不能在 `trap_from_kernel` 里直接记，见
-    // `task::note_kernel_tick` 的说明）。
+    // Charge syscall time here, after releasing PCB/fd locks.
     crate::task::flush_kernel_ticks();
     crate::task::stop_self_if_requested();
 

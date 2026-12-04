@@ -7703,11 +7703,17 @@ fn signal_to_bit(signum: usize) -> u64 {
 // | `GETSIGINFO` / `SETOPTIONS` / `GETEVENTMSG` / `KILL` | ✅ |
 // | `GETREGSET` / `SETREGSET` | 映射到 `GETREGS`/`SETREGS` |
 
-fn ptrace_target(pid: Pid) -> AxResult<Arc<axstd::sync::Mutex<ProcessControlBlock>>> {
-    process::process_manager()
-        .lock()
-        .get(pid)
-        .ok_or(AxError::NoSuchProcess)
+fn ptrace_target(pid: Pid, require_stop: bool) -> AxResult<Arc<axstd::sync::Mutex<ProcessControlBlock>>> {
+    let target = process::process_manager().lock().get(pid).ok_or(AxError::NoSuchProcess)?;
+    let tracer_tid = crate::task::current_tid();
+    {
+        let task = target.lock();
+        if task.model.ptrace.tracer != Some(tracer_tid) || (require_stop
+            && (task.state != ProcessState::Traced || task.model.ptrace.stop == crate::cred::TraceStop::None)) {
+            return Err(AxError::NoSuchProcess);
+        }
+    }
+    Ok(target)
 }
 
 /// 目标进程的 trap context（从它自己的 trap-context 用户页里读）。
@@ -7738,23 +7744,24 @@ fn sys_ptrace(request: usize, pid: usize, addr: usize, data: usize) -> AxResult<
         PTRACE_TRACEME => {
             let pcb = current_pcb();
             let mut g = pcb.lock();
-            let ppid = g.ppid;
-            g.model.ptrace.tracer = Some(ppid);
+            if g.model.ptrace.is_traced() { return Err(linux_err(LinuxError::EPERM)); }
+            let parent_tid = g.thread_group.lock().parent_tid;
+            g.model.ptrace.tracer = Some(if parent_tid == 0 { g.ppid } else { parent_tid });
             g.model.ptrace.stop = TraceStop::None;
             Ok(0)
         }
         PTRACE_ATTACH => {
-            let target = ptrace_target(pid)?;
-            {
-                let target_uid = target.lock().model.cred.uid;
-                let caller_uid = current_pcb().lock().model.cred.uid;
-                if target_uid != 0 && target_uid != caller_uid {
-                    return Err(linux_err(LinuxError::EPERM));
-                }
-            }
+            let target = process::process_manager().lock().get(pid).ok_or(AxError::NoSuchProcess)?;
+            let caller_uid = current_pcb().lock().model.cred.uid;
             {
                 let mut g = target.lock();
-                g.model.ptrace.attach(caller);
+                if g.tgid == caller || g.model.ptrace.is_traced() || g.state == ProcessState::Exited
+                    || (caller_uid != 0 && (g.model.cred.uid != caller_uid
+                        || g.model.cred.suid != caller_uid || g.model.cred.euid != caller_uid
+                        || !g.model.dumpable.load(Ordering::Acquire))) {
+                    return Err(linux_err(LinuxError::EPERM));
+                }
+                g.model.ptrace.attach(crate::task::current_tid());
                 g.state = ProcessState::Traced;
                 g.model.stop_reported = false;
             }
@@ -7765,9 +7772,11 @@ fn sys_ptrace(request: usize, pid: usize, addr: usize, data: usize) -> AxResult<
             Ok(0)
         }
         PTRACE_CONT | PTRACE_SYSCALL | PTRACE_SINGLESTEP | PTRACE_DETACH => {
-            let target = ptrace_target(pid)?;
+            let target = ptrace_target(pid, true)?;
             {
                 let mut g = target.lock();
+                if data > process::MAX_SIGNUM { return Err(linux_err(LinuxError::EIO)); }
+                g.model.ptrace.resume_signal = data;
                 if request == PTRACE_DETACH {
                     g.model.ptrace.detach();
                 } else {
@@ -7786,11 +7795,12 @@ fn sys_ptrace(request: usize, pid: usize, addr: usize, data: usize) -> AxResult<
             Ok(0)
         }
         PTRACE_KILL => {
-            crate::task::send_signal_to(pid, crate::task::SIGKILL);
+            ptrace_target(pid, false)?;
+            crate::task::send_signal_info_to(pid, crate::task::SIGKILL, None)?;
             Ok(0)
         }
         PTRACE_PEEKTEXT | PTRACE_PEEKDATA => {
-            let target = ptrace_target(pid)?;
+            let target = ptrace_target(pid, true)?;
             let mut buf = [0u8; 8];
             {
                 let g = target.lock();
@@ -7803,7 +7813,7 @@ fn sys_ptrace(request: usize, pid: usize, addr: usize, data: usize) -> AxResult<
             Ok(u64::from_le_bytes(buf) as isize)
         }
         PTRACE_POKETEXT | PTRACE_POKEDATA => {
-            let target = ptrace_target(pid)?;
+            let target = ptrace_target(pid, true)?;
             {
                 let g = target.lock();
                 crate::uaccess::copy_to_user_u64(
@@ -7826,7 +7836,7 @@ fn ptrace_regs_and_info(request: usize, pid: usize, addr: usize, data: usize) ->
 
     match request {
         PTRACE_GETREGS | PTRACE_GETREGSET => {
-            let target = ptrace_target(pid)?;
+            let target = ptrace_target(pid, true)?;
             let cx = target_trap_cx(&target)?;
             // RISC-V `user_regs_struct`：pc 在前，然后 x1..x31 顺序。
             let mut raw = [0u8; 32 * 8];
@@ -7847,7 +7857,7 @@ fn ptrace_regs_and_info(request: usize, pid: usize, addr: usize, data: usize) ->
                 let guard = pcb.lock();
                 read_user_vec(&guard, src, 32 * 8)?
             };
-            let target = ptrace_target(pid)?;
+            let target = ptrace_target(pid, true)?;
             let mut cx = target_trap_cx(&target)?;
             cx.sepc = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
             for i in 1..32 {
@@ -7868,33 +7878,27 @@ fn ptrace_regs_and_info(request: usize, pid: usize, addr: usize, data: usize) ->
             Ok(0)
         }
         PTRACE_GETSIGINFO => {
-            let target = ptrace_target(pid)?;
-            let signo = {
+            let target = ptrace_target(pid, true)?;
+            let info = {
                 let g = target.lock();
-                match g.model.ptrace.stop {
-                    TraceStop::Signal(s) => s as i32,
-                    _ => 0,
+                match (g.model.ptrace.delivery, g.model.ptrace.stop) {
+                    (Some(info), _) => info,
+                    (_, TraceStop::Signal(s)) => crate::cred::SigInfo::user(s as i32, 0, 0),
+                    _ => return Err(linux_err(LinuxError::EINVAL)),
                 }
             };
-            if signo == 0 {
-                return Err(linux_err(LinuxError::EINVAL));
-            }
             let pcb = current_pcb();
-            let guard = pcb.lock();
-            write_siginfo(
-                &guard,
-                data,
-                &crate::cred::SigInfo::new(signo, crate::cred::SigInfo::SI_USER, 0, 0, 0),
-            )?;
+            write_siginfo(&pcb.lock(), data, &info)?;
             Ok(0)
         }
         PTRACE_SETOPTIONS => {
-            let target = ptrace_target(pid)?;
+            let target = ptrace_target(pid, true)?;
             let mut g = target.lock();
             g.model.ptrace.options = data as u32;
             Ok(0)
         }
         PTRACE_GETEVENTMSG => {
+            ptrace_target(pid, true)?;
             let pcb = current_pcb();
             let guard = pcb.lock();
             write_user_bytes(&guard, data, &0u64.to_le_bytes())?;

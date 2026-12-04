@@ -320,12 +320,15 @@ fn prepare_job_signal(tgid: Pid, signum: usize) -> bool {
     if signum == SIGCONT {
         continue_group(tgid);
     } else if signal_stops(signum) {
-        for (_, member) in process::process_manager().lock().threads_of(tgid) {
+        let members = process::process_manager().lock().threads_of(tgid);
+        let mut traced = false;
+        for (_, member) in &members {
             let guard = member.lock();
+            traced |= guard.model.ptrace.observes_signal_delivery();
             guard.pending_signals.lock().remove(SIGCONT as i32);
             guard.model.rt_pending.lock().clear(SIGCONT as i32);
         }
-        if signum == SIGSTOP {
+        if signum == SIGSTOP && !traced {
             stop_group(tgid, signum);
             return true;
         }
@@ -379,7 +382,7 @@ pub fn send_signal_info_to(pid: Pid, signum: usize, info: Option<crate::cred::Si
     if g.state == process::ProcessState::Exited { return Err(AxError::NoSuchProcess); }
     if let Some(info) = info {
         let handler = g.signal_actions.lock()[signum - 1].handler;
-        if handler == SIG_IGN && !g.signal_mask.lock().contains(signum as i32) { return Ok(()); }
+        if handler == SIG_IGN && !g.model.ptrace.observes_signal_delivery() && !g.signal_mask.lock().contains(signum as i32) { return Ok(()); }
         enqueue_private(&g, info)?;
     } else {
         g.pending_signals.lock().add(signum as i32);
@@ -404,7 +407,7 @@ pub fn send_group_info(tgid: Pid, info: crate::cred::SigInfo) -> AxResult<()> {
         let pcb = task.lock();
         pcb.state != process::ProcessState::Exited && !pcb.signal_mask.lock().contains(info.signo)
     });
-    if handler == SIG_IGN && recipient.is_some() { return Ok(()); }
+    if handler == SIG_IGN && recipient.is_some_and(|(_, task)| !task.lock().model.ptrace.observes_signal_delivery()) { return Ok(()); }
     {
         let mut group = group.lock();
         // kill is allowed to observe a zombie before wait reaps its PID.
@@ -464,7 +467,7 @@ pub fn notify_parent_exit(parent: Pid, signum: usize) {
         if pcb.state == process::ProcessState::Exited { continue; }
         if !pcb.signal_mask.lock().contains(signum as i32) {
             let action = pcb.signal_actions.lock()[signum - 1];
-            if action.handler == SIG_IGN || action.handler == SIG_DFL && signum == SIGCHLD {
+            if !pcb.model.ptrace.observes_signal_delivery() && (action.handler == SIG_IGN || action.handler == SIG_DFL && signum == SIGCHLD) {
                 return;
             }
             pcb.pending_signals.lock().add(signum as i32);
@@ -566,9 +569,86 @@ pub fn has_interrupting_signal() -> bool {
     actions.iter().enumerate().any(|(index, action)| {
         let signum = index + 1;
         deliverable.contains(signum as i32)
-            && (signal_has_user_handler(action.handler)
+            && (guard.model.ptrace.observes_signal_delivery() || signal_has_user_handler(action.handler)
                 || (action.handler == SIG_DFL && (signal_default_terminates(signum) || signal_stops(signum))))
     })
+}
+
+/// A debugger observes a dequeued, unblocked signal before its disposition.
+/// None selects the ordinary signal path. Some(true) means a handler frame was installed.
+#[cfg(target_arch = "riscv64")]
+pub fn deliver_traced_signal(restart: Option<(usize, usize)>) -> Option<bool> {
+    let pcb = current_pcb();
+    if !pcb.lock().model.ptrace.is_traced() { return None; }
+    flush_kernel_ticks();
+    stop_self_if_requested();
+    loop {
+        let (tracer, tid, uid, from_group, info) = {
+            let mut task = pcb.lock();
+            let tracer = task.model.ptrace.tracer?;
+            let ready = pending_bits(&task) & !task.signal_mask.lock().bits();
+            if ready & signal_to_bit(SIGKILL) != 0 {
+                drop(task);
+                exit_current_and_run_next_by_signal(SIGKILL);
+            }
+            let from_group = task.pending_signals.lock().bits() & ready == 0;
+            let Some(info) = take_pending(&task, ready) else { return Some(false); };
+            let sig = info.signo as usize;
+            task.model.ptrace.stop = crate::cred::TraceStop::Signal(sig);
+            task.model.ptrace.stop_signal = sig;
+            task.model.ptrace.delivery = Some(info);
+            task.model.ptrace.resume_signal = sig;
+            task.model.stop_reported = false;
+            task.state = process::ProcessState::Traced;
+            (tracer, task.pid, task.model.cred.uid, from_group, info)
+        };
+        let tracer_task = process::process_manager().lock().get(tracer);
+        let mut tracer_uid = 0;
+        let mut tracer_tgid = tracer;
+        if let Some(tracer_task) = tracer_task {
+            let parent = tracer_task.lock();
+            tracer_uid = parent.model.cred.uid;
+            tracer_tgid = parent.tgid;
+            let action = parent.signal_actions.lock()[SIGCHLD - 1];
+            let notify = action.flags & 1 == 0 && (signal_has_user_handler(action.handler)
+                || parent.signal_mask.lock().contains(SIGCHLD as i32) || parent.model.ptrace.is_traced());
+            drop(parent);
+            if notify {
+                let chld = crate::cred::SigInfo::new(SIGCHLD as i32, 4, info.signo as usize, tid as i32, uid);
+                let _ = send_group_info(tracer_tgid, chld);
+            }
+        }
+        wake_waiter(tracer_tgid);
+        stop_self_if_requested();
+        let mut task = pcb.lock();
+        let signal = task.model.ptrace.resume_signal;
+        task.model.ptrace.delivery = None;
+        if signal == 0 { continue; }
+        let info = if signal == info.signo as usize { info } else {
+            crate::cred::SigInfo::user(signal as i32, tracer as i32, tracer_uid)
+        };
+        if task.signal_mask.lock().contains(signal as i32) {
+            if from_group {
+                let limit = pending_limit(&task);
+                let _ = task.thread_group.lock().shared_pending.enqueue(info, uid, limit);
+            } else {
+                let _ = enqueue_private(&task, info);
+            }
+            continue;
+        }
+        let handler = task.signal_actions.lock()[signal - 1].handler;
+        if signal_has_user_handler(handler) {
+            drop(task);
+            let cx = current_trap_cx();
+            return Some(install_caught_signal(pcb.lock(), cx, restart, info));
+        }
+        let tgid = task.tgid;
+        drop(task);
+        if handler == SIG_DFL {
+            if signal_default_terminates(signal) { exit_current_and_run_next_by_signal(signal); }
+            if signal_stops(signal) { stop_group(tgid, signal); stop_self_if_requested(); }
+        }
+    }
 }
 
 /// Deliver a signal to the current process by modifying the trap context
@@ -580,9 +660,8 @@ pub fn has_interrupting_signal() -> bool {
 ///
 /// Returns `true` if a signal was delivered, `false` otherwise.
 pub fn deliver_signal(trap_cx: &mut TrapContext, restart_wait: Option<(usize, usize)>) -> bool {
-    const SA_RESTART: u32 = 0x10000000;
     let pcb = current_pcb();
-    let mut pcb_guard = pcb.lock();
+    let pcb_guard = pcb.lock();
     let available = pending_bits(&pcb_guard) & !pcb_guard.signal_mask.lock().bits();
     if available == 0 { return false; }
     let mut caught = 0u64;
@@ -604,6 +683,12 @@ pub fn deliver_signal(trap_cx: &mut TrapContext, restart_wait: Option<(usize, us
         }
     }
     let Some(info) = take_pending(&pcb_guard, caught) else { return false; };
+    install_caught_signal(pcb_guard, trap_cx, restart_wait, info)
+}
+
+fn install_caught_signal(mut pcb_guard: axstd::sync::MutexGuard<'_, ProcessControlBlock>,
+    trap_cx: &mut TrapContext, restart_wait: Option<(usize, usize)>, info: crate::cred::SigInfo) -> bool {
+    const SA_RESTART: u32 = 0x10000000;
     let signum = info.signo as usize;
 
     // Get the signal action
@@ -1132,15 +1217,13 @@ pub fn continue_group(tgid: Pid) -> usize {
                     info.clear(sig as i32);
                 }
             }
-            let was_stopped = matches!(
-                g.state,
-                process::ProcessState::Stopped | process::ProcessState::Traced
-            );
+            let was_stopped = g.model.stop_signal != 0;
             g.model.stop_signal = 0;
-            g.model.stop_reported = false;
-            g.model.ptrace.cont();
             if was_stopped {
-                g.state = process::ProcessState::Ready;
+                if g.model.ptrace.stop == crate::cred::TraceStop::None {
+                    g.model.stop_reported = false;
+                    g.state = process::ProcessState::Ready;
+                }
                 g.model.continue_events += 1;
                 resumed += 1;
             }
@@ -1188,17 +1271,15 @@ pub fn stop_self_if_requested() {
         let pcb = current_pcb();
         let (job_sig, trace_stop, kill_pending, ppid, wq, default_stop) = {
             let g = pcb.lock();
-            let mut pending = g.pending_signals.lock();
-            let bits = pending.bits();
+            let bits = pending_bits(&g);
             let kill = bits & signal_to_bit(SIGKILL) != 0;
             let mut default_stop = None;
-            if bits & (signal_to_bit(SIGTSTP) | signal_to_bit(SIGTTIN) | signal_to_bit(SIGTTOU)) != 0 {
+            if !g.model.ptrace.observes_signal_delivery() && bits & (signal_to_bit(SIGSTOP) | signal_to_bit(SIGTSTP) | signal_to_bit(SIGTTIN) | signal_to_bit(SIGTTOU)) != 0 {
                 let mask = g.signal_mask.lock();
                 let actions = g.signal_actions.lock();
-                for sig in [SIGTSTP, SIGTTIN, SIGTTOU] {
-                    if pending.contains(sig as i32) && !mask.contains(sig as i32) && actions[sig - 1].handler == SIG_DFL {
-                        pending.remove(sig as i32);
-                        g.model.rt_pending.lock().clear(sig as i32);
+                for sig in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
+                    if bits & signal_to_bit(sig) != 0 && !mask.contains(sig as i32) && actions[sig - 1].handler == SIG_DFL {
+                        take_pending(&g, signal_to_bit(sig));
                         default_stop = Some((g.tgid, sig));
                         break;
                     }
@@ -1208,6 +1289,15 @@ pub fn stop_self_if_requested() {
         };
 
         if kill_pending { exit_current_and_run_next_by_signal(SIGKILL); }
+        if trace_stop != crate::cred::TraceStop::None {
+            let tracer = pcb.lock().model.ptrace.tracer;
+            let alive = tracer.and_then(|tid| process::process_manager().lock().get(tid))
+                .is_some_and(|parent| parent.lock().state != process::ProcessState::Exited);
+            if !alive {
+                pcb.lock().model.ptrace.detach();
+                continue;
+            }
+        }
         if let Some((tgid, sig)) = default_stop {
             if job_sig == 0 { stop_group(tgid, sig); }
             continue;
@@ -1251,6 +1341,7 @@ pub fn ptrace_stop(target_tid: Pid, signum: usize) -> bool {
         let mut g = pcb.lock();
         g.model.ptrace.stop = crate::cred::TraceStop::Signal(signum);
         g.model.ptrace.stop_signal = signum;
+        g.model.stop_reported = false;
         g.pending_signals.lock().interrupt_io();
         g.state = process::ProcessState::Traced;
         g.ppid

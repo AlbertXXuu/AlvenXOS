@@ -541,6 +541,10 @@ pub struct Ptrace {
     pub stop: TraceStop,
     /// 停机时"顺便报告"的信号号（`0` = 只报停机）。
     pub stop_signal: usize,
+    /// Dequeued signal held across a delivery-stop, until the tracer resumes it.
+    pub delivery: Option<SigInfo>,
+    /// Signal selected by the tracer for this return to userspace.
+    pub resume_signal: usize,
     /// 上一次系统调用号（`PTRACE_SYSCALL` 的出口停要用）。
     pub last_syscall: isize,
     /// `true` = 下一次 trap 是 syscall 出口。
@@ -554,6 +558,8 @@ impl Ptrace {
             options: 0,
             stop: TraceStop::None,
             stop_signal: 0,
+            delivery: None,
+            resume_signal: 0,
             last_syscall: -1,
             in_syscall: false,
         }
@@ -561,6 +567,10 @@ impl Ptrace {
 
     pub fn is_traced(&self) -> bool {
         self.tracer.is_some()
+    }
+
+    pub fn observes_signal_delivery(&self) -> bool {
+        cfg!(target_arch = "riscv64") && self.is_traced()
     }
 
     pub fn attach(&mut self, tracer: usize) {
