@@ -3308,6 +3308,55 @@ fn sys_copy_file_range(
 }
 
 /// sys_read: Read from a file descriptor.
+#[cfg(target_arch = "riscv64")]
+fn read_cpu_latency(
+    entry: &process::FdEntry,
+    buf_ptr: usize,
+    count: usize,
+    position: Option<u64>,
+) -> AxResult<isize> {
+    if entry.flags & O_WRONLY != 0 {
+        return Err(AxError::BadFileDescriptor);
+    }
+    let target = crate::drivers::cpu_latency::effective_target().to_ne_bytes();
+    let pcb = current_pcb();
+    let guard = pcb.lock();
+    let mut offset = position.is_none().then(|| entry.offset.lock());
+    let start = position.unwrap_or_else(|| **offset.as_ref().unwrap()).min(target.len() as u64) as usize;
+    let n = count.min(target.len() - start);
+    if n != 0 {
+        write_user_bytes(&guard, buf_ptr, &target[start..start + n])?;
+        if let Some(offset) = &mut offset {
+            **offset += n as u64;
+        }
+    }
+    Ok(n as isize)
+}
+
+#[cfg(target_arch = "riscv64")]
+fn write_cpu_latency(
+    flags: u32,
+    request: &crate::drivers::cpu_latency::Request,
+    buf_ptr: usize,
+    count: usize,
+) -> AxResult<isize> {
+    if flags & (O_WRONLY | O_RDWR) == 0 {
+        return Err(AxError::BadFileDescriptor);
+    }
+    let pcb = current_pcb();
+    let n = count.min(crate::drivers::cpu_latency::MAX_WRITE_INPUT);
+    let data = read_user_vec(&pcb.lock(), buf_ptr, n)?;
+    request.write(&data)?;
+    Ok(count as isize)
+}
+
+#[cfg(target_arch = "riscv64")]
+fn cpu_latency_positioned_count(offset: i64, count: usize) -> AxResult<usize> {
+    let length = i64::try_from(count).map_err(|_| AxError::InvalidInput)?;
+    offset.checked_add(length).ok_or(AxError::InvalidInput)?;
+    Ok(crate::uaccess::clamp_rw_count(count))
+}
+
 fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
     let count = crate::uaccess::clamp_rw_count(count);
     let entry = match fd_entry_of(fd) {
@@ -3319,20 +3368,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
     if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
     #[cfg(target_arch = "riscv64")]
     if entry.open_status.cpu_latency.is_some() {
-        if entry.flags & O_WRONLY != 0 {
-            return Err(AxError::BadFileDescriptor);
-        }
-        let target = crate::drivers::cpu_latency::effective_target().to_ne_bytes();
-        let pcb = current_pcb();
-        let guard = pcb.lock();
-        let mut offset = entry.offset.lock();
-        let start = (*offset).min(target.len() as u64) as usize;
-        let n = count.min(target.len() - start);
-        if n != 0 {
-            write_user_bytes(&guard, buf_ptr, &target[start..start + n])?;
-            *offset += n as u64;
-        }
-        return Ok(n as isize);
+        return read_cpu_latency(&entry, buf_ptr, count, None);
     }
     if count == 0 && !matches!(entry.kind, FdKind::Stdin | FdKind::Epoll(_) | FdKind::EventFd(_) | FdKind::TimerFd(_)) {
         return Ok(0);
@@ -3521,8 +3557,13 @@ fn sys_pread64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResult
     if offset < 0 {
         return Err(AxError::InvalidInput);
     }
-    let count = crate::uaccess::clamp_rw_count(count);
     let entry = positioned_fd_entry(fd)?;
+    #[cfg(target_arch = "riscv64")]
+    if entry.open_status.cpu_latency.is_some() {
+        let count = cpu_latency_positioned_count(offset, count)?;
+        return read_cpu_latency(&entry, buf_ptr, count, Some(offset as u64));
+    }
+    let count = crate::uaccess::clamp_rw_count(count);
     match entry.kind {
         FdKind::File | FdKind::Block(_) if entry.flags & O_WRONLY != 0 => {
             Err(AxError::BadFileDescriptor)
@@ -3960,16 +4001,7 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
     if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
     #[cfg(target_arch = "riscv64")]
     if let Some(request) = &entry.open_status.cpu_latency {
-        if entry.flags & (O_WRONLY | O_RDWR) == 0 {
-            return Err(AxError::BadFileDescriptor);
-        }
-        let pcb = current_pcb();
-        let guard = pcb.lock();
-        let n = count.min(crate::drivers::cpu_latency::MAX_WRITE_INPUT);
-        let data = read_user_vec(&guard, buf_ptr, n)?;
-        drop(guard);
-        request.write(&data)?;
-        return Ok(count as isize);
+        return write_cpu_latency(entry.flags, request, buf_ptr, count);
     }
     if let FdKind::SocketPair { tx, .. } = &entry.kind {
         if let Some(messages) = &tx.datagrams { messages.check_send_len(tx.capacity(), count)?; }
@@ -4047,8 +4079,13 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: i64) -> AxResul
     if offset < 0 {
         return Err(AxError::InvalidInput);
     }
-    let count = crate::uaccess::clamp_rw_count(count);
     let entry = positioned_fd_entry(fd)?;
+    #[cfg(target_arch = "riscv64")]
+    if let Some(request) = &entry.open_status.cpu_latency {
+        let count = cpu_latency_positioned_count(offset, count)?;
+        return write_cpu_latency(entry.flags, request, buf_ptr, count);
+    }
+    let count = crate::uaccess::clamp_rw_count(count);
     match entry.kind {
         FdKind::File | FdKind::Block(_) => {}
         FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_) | FdKind::SocketPair { .. } => {
@@ -4775,6 +4812,10 @@ fn sys_lseek(fd: usize, offset: i64, whence: usize) -> AxResult<isize> {
     if matches!(&entry.kind, FdKind::Char(node) if crate::drivers::cpu_latency::is_node(node)) {
         if entry.flags & process::O_PATH != 0 {
             return Err(AxError::BadFileDescriptor);
+        }
+        const SEEK_MAX: u32 = 4;
+        if whence as u32 > SEEK_MAX {
+            return Err(AxError::InvalidInput);
         }
         return Ok(*entry.offset.lock() as isize);
     }
