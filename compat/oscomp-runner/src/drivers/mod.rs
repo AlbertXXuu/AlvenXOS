@@ -26,6 +26,8 @@ extern crate alloc;
 
 pub mod blockdev;
 mod diskstats;
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod cpu_latency;
 pub mod block_sysfs;
 pub mod loopdev;
 pub mod chardev;

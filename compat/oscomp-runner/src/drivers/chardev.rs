@@ -316,6 +316,8 @@ static NODES: &[&CharNode] = &[
     &super::loopdev::CONTROL,
     #[cfg(target_arch = "riscv64")]
     &super::rtc::NODE,
+    #[cfg(target_arch = "riscv64")]
+    &super::cpu_latency::NODE,
     &NULL_NODE,
     &ZERO_NODE,
     &FULL_NODE,

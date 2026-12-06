@@ -651,6 +651,8 @@ pub struct SocketFd {
 pub(super) struct OpenFileStatus {
     flags: AtomicU32,
     pipe_endpoint: Option<FdKind>,
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) cpu_latency: Option<crate::drivers::cpu_latency::Request>,
 }
 
 impl Drop for OpenFileStatus {
@@ -692,6 +694,10 @@ impl FdEntry {
                 | FdKind::SocketPair { .. } => Some(kind.clone()),
             _ => None,
         };
+        #[cfg(target_arch = "riscv64")]
+        let cpu_latency = (flags & O_PATH == 0
+            && matches!(&kind, FdKind::Char(node) if crate::drivers::cpu_latency::is_node(node)))
+            .then(crate::drivers::cpu_latency::Request::new);
         Self {
             fd,
             flags,
@@ -710,7 +716,12 @@ impl FdEntry {
             special: None,
             mount_writer: None,
             file_access: None,
-            open_status: Arc::new(OpenFileStatus { flags: AtomicU32::new(flags & SHARED_STATUS_FLAGS), pipe_endpoint }),
+            open_status: Arc::new(OpenFileStatus {
+                flags: AtomicU32::new(flags & SHARED_STATUS_FLAGS),
+                pipe_endpoint,
+                #[cfg(target_arch = "riscv64")]
+                cpu_latency,
+            }),
         }
     }
 

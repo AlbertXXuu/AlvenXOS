@@ -333,6 +333,16 @@ pub fn exit(exit_code: i32) -> ! {
     current_run_queue::<NoPreemptIrqSave>().exit_current(exit_code)
 }
 
+#[cfg(all(target_arch = "riscv64", feature = "irq"))]
+static POLL_IN_IDLE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Select polling instead of WFI while a zero CPU-idle-latency request is active.
+#[cfg(all(target_arch = "riscv64", feature = "irq"))]
+pub fn set_idle_polling(enabled: bool) {
+    POLL_IN_IDLE.store(enabled, Ordering::Release);
+}
+
 /// The idle task routine.
 ///
 /// It runs an infinite loop that keeps calling [`yield_now()`].
@@ -346,6 +356,14 @@ pub fn run_idle() -> ! {
         #[cfg(all(target_arch = "riscv64", feature = "irq"))]
         let _irq = kernel_guard::IrqSave::new();
         yield_now();
+        #[cfg(all(target_arch = "riscv64", feature = "irq"))]
+        if POLL_IN_IDLE.load(Ordering::Acquire) {
+            // Let timer and device interrupts run before sampling the queue
+            // again. The normal WFI path keeps the IRQ guard through WFI.
+            drop(_irq);
+            core::hint::spin_loop();
+            continue;
+        }
         debug!("idle task: waiting for IRQs...");
         #[cfg(feature = "irq")]
         axhal::asm::wait_for_irqs();

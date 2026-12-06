@@ -3317,6 +3317,23 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         Err(error) => return Err(error),
     };
     if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
+    #[cfg(target_arch = "riscv64")]
+    if entry.open_status.cpu_latency.is_some() {
+        if entry.flags & O_WRONLY != 0 {
+            return Err(AxError::BadFileDescriptor);
+        }
+        let target = crate::drivers::cpu_latency::effective_target().to_ne_bytes();
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let mut offset = entry.offset.lock();
+        let start = (*offset).min(target.len() as u64) as usize;
+        let n = count.min(target.len() - start);
+        if n != 0 {
+            write_user_bytes(&guard, buf_ptr, &target[start..start + n])?;
+            *offset += n as u64;
+        }
+        return Ok(n as isize);
+    }
     if count == 0 && !matches!(entry.kind, FdKind::Stdin | FdKind::Epoll(_) | FdKind::EventFd(_) | FdKind::TimerFd(_)) {
         return Ok(0);
     }
@@ -3932,6 +3949,8 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
     let entry = match fd_entry_of(fd) {
         Ok(entry) if matches!(entry.kind, FdKind::Epoll(_)) => return Err(AxError::InvalidInput),
         Ok(entry) if matches!(entry.kind, FdKind::EventFd(_)) && count < 8 => return Err(AxError::InvalidInput),
+        #[cfg(target_arch = "riscv64")]
+        Ok(entry) if entry.open_status.cpu_latency.is_some() => entry,
         Ok(entry) if count == 0 && matches!(&entry.kind, FdKind::SocketPair { tx, .. } if tx.datagrams.is_some()) => entry,
         _ if count == 0 => return Ok(0),
         Ok(entry) => entry,
@@ -3939,6 +3958,19 @@ fn sys_write(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         Err(error) => return Err(error),
     };
     if entry.flags & process::O_PATH != 0 { return Err(AxError::BadFileDescriptor); }
+    #[cfg(target_arch = "riscv64")]
+    if let Some(request) = &entry.open_status.cpu_latency {
+        if entry.flags & (O_WRONLY | O_RDWR) == 0 {
+            return Err(AxError::BadFileDescriptor);
+        }
+        let pcb = current_pcb();
+        let guard = pcb.lock();
+        let n = count.min(crate::drivers::cpu_latency::MAX_WRITE_INPUT);
+        let data = read_user_vec(&guard, buf_ptr, n)?;
+        drop(guard);
+        request.write(&data)?;
+        return Ok(count as isize);
+    }
     if let FdKind::SocketPair { tx, .. } = &entry.kind {
         if let Some(messages) = &tx.datagrams { messages.check_send_len(tx.capacity(), count)?; }
     }
@@ -4187,6 +4219,33 @@ fn open_named_pipe(pipe: Arc<process::MemPipe>, flags: u32) -> AxResult<FdKind> 
     Ok(kind)
 }
 
+#[cfg(target_arch = "riscv64")]
+fn check_cpu_latency_open(
+    node: &crate::drivers::chardev::CharNode,
+    flags: u32,
+    cred: &crate::cred::Cred,
+) -> AxResult<()> {
+    use crate::drivers::cpu_latency;
+    if !cpu_latency::is_node(node) {
+        return Ok(());
+    }
+    if flags & O_DIRECTORY != 0 {
+        return Err(AxError::NotADirectory);
+    }
+    if flags & process::O_PATH == 0 {
+        let access = match flags & 3 {
+            O_RDONLY => 4,
+            O_WRONLY => 2,
+            O_RDWR => 6,
+            _ => return Err(AxError::InvalidInput),
+        };
+        if !cred.allows_mode(cpu_latency::MODE, 0, 0, access) {
+            return Err(AxError::PermissionDenied);
+        }
+    }
+    Ok(())
+}
+
 fn open_special_node(node: &memfs::SpecialNode, flags: u32, cred: crate::cred::Cred) -> AxResult<FdKind> {
     if flags & process::O_PATH != 0 { return Ok(FdKind::SpecialPath); }
     let meta = node.metadata();
@@ -4197,8 +4256,13 @@ fn open_special_node(node: &memfs::SpecialNode, flags: u32, cred: crate::cred::C
     let minor = (node.device & 0xff) | ((node.device >> 12) & 0xfff00);
     match meta.mode & 0o170000 {
         S_IFIFO => open_named_pipe(node.pipe(cred.uid, cred.is_root()), flags),
-        S_IFCHR => crate::drivers::chardev::lookup_dev(major, minor).map(FdKind::Char)
-            .ok_or_else(|| linux_err(LinuxError::ENXIO)),
+        S_IFCHR => {
+            let node = crate::drivers::chardev::lookup_dev(major, minor)
+                .ok_or_else(|| linux_err(LinuxError::ENXIO))?;
+            #[cfg(target_arch = "riscv64")]
+            check_cpu_latency_open(node, flags, &cred)?;
+            Ok(FdKind::Char(node))
+        }
         S_IFBLK => crate::drivers::blockdev::nodes().find(|n| n.major == major && n.minor == minor)
             .map(FdKind::Block).ok_or_else(|| linux_err(LinuxError::ENXIO)),
         _ => Err(AxError::InvalidInput),
@@ -4305,6 +4369,8 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> AxRes
     // 新增设备只需要往节点表里加一项，不用再改这个 `match`。
     if kind.is_none() {
         if let Some(node) = crate::drivers::chardev::lookup(&path) {
+            #[cfg(target_arch = "riscv64")]
+            check_cpu_latency_open(node, flags, &pcb_guard.model.cred)?;
             let fd = {
                 let mut fd_table = pcb_guard.fd_table.lock();
                 fd_table.alloc_entry(limit, flags, path, FdKind::Char(node))
@@ -4705,6 +4771,13 @@ fn file_size(entry: &process::FdEntry) -> i64 {
 /// sys_lseek: Seek to a position in a file.
 fn sys_lseek(fd: usize, offset: i64, whence: usize) -> AxResult<isize> {
     let entry = fd_entry_of(fd)?;
+    #[cfg(target_arch = "riscv64")]
+    if matches!(&entry.kind, FdKind::Char(node) if crate::drivers::cpu_latency::is_node(node)) {
+        if entry.flags & process::O_PATH != 0 {
+            return Err(AxError::BadFileDescriptor);
+        }
+        return Ok(*entry.offset.lock() as isize);
+    }
     if matches!(entry.kind, FdKind::SpecialPath) { return Err(AxError::BadFileDescriptor); }
     if matches!(entry.kind, FdKind::Epoll(_) | FdKind::PipeRead(_) | FdKind::PipeWrite(_) | FdKind::PipeReadWrite(_)) {
         return Err(linux_err(LinuxError::ESPIPE));
@@ -5076,7 +5149,14 @@ fn stat_for_fd(
 }
 
 fn char_stat(node: &crate::drivers::chardev::CharNode) -> StatInfo {
-    StatInfo { dev: (0, 0), times: memfs::FileTimes::default(), ino: 0x10000 + node.rdev(), mode: S_IFCHR | 0o666, nlink: 1,
+    let permissions = 0o666;
+    #[cfg(target_arch = "riscv64")]
+    let permissions = if crate::drivers::cpu_latency::is_node(node) {
+        crate::drivers::cpu_latency::MODE
+    } else {
+        permissions
+    };
+    StatInfo { dev: (0, 0), times: memfs::FileTimes::default(), ino: 0x10000 + node.rdev(), mode: S_IFCHR | permissions, nlink: 1,
         uid: 0, gid: 0, size: 0, blocks: 0, rdev: node.rdev() }
 }
 
