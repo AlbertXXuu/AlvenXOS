@@ -285,14 +285,16 @@ pub fn trap_handler() -> ! {
     let mut restart_wait = None;
     if ecode == ESTAT_INT && has_pending_interrupt(estat) {
         // ------------------------------------------------------ interrupt
+        let external_pending = estat & crate::irq::CPU_PENDING_MASK != 0;
+        if external_pending {
+            crate::irq::handle_external();
+        }
         if estat & ESTAT_IS_TIMER != 0 {
             clear_timer_interrupt();
             check_timer();
             crate::task::account_cpu_time(true, 1);
             suspend_current_and_run_next();
-        } else {
-            // Only the timer line is enabled in `ECFG`, so anything else means
-            // the line state and the configuration disagree.
+        } else if !external_pending {
             panic!("unexpected LoongArch interrupt: ESTAT={:#x}", estat);
         }
     } else {
@@ -528,21 +530,27 @@ pub fn trap_return() -> ! {
 
 /// Handle traps taken while running in kernel mode.
 ///
-/// Called from `trap.S` with a frame built on the current kernel stack.  Only
-/// the timer can arrive here today: kernel-mode ticks are what keep
-/// `axtask::sleep()` expiring while every user task is blocked.
+/// Called from `trap.S` with a frame built on the current kernel stack.
+/// Kernel-mode ticks keep `axtask::sleep()` expiring while user tasks block.
 #[unsafe(no_mangle)]
 pub extern "C" fn la64_trap_from_kernel(_cx: *mut TrapContext) {
     let estat = read_estat();
     let ecode = exception_code(estat);
 
     if ecode == ESTAT_INT && has_pending_interrupt(estat) {
+        let external_pending = estat & crate::irq::CPU_PENDING_MASK != 0;
+        if external_pending {
+            crate::irq::handle_external();
+        }
         if estat & ESTAT_IS_TIMER != 0 {
             clear_timer_interrupt();
             check_timer();
             // Unlocked accounting only: this may interrupt any lock-holding
             // code path (see `task::note_kernel_tick`).
             crate::task::note_kernel_tick();
+            return;
+        }
+        if external_pending {
             return;
         }
         panic!("unexpected kernel interrupt: ESTAT={:#x}", estat);

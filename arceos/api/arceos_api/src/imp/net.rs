@@ -58,6 +58,14 @@ pub fn ax_tcp_connect_interruptible(
     socket.0.connect_interruptible(addr, interrupted)
 }
 
+pub fn ax_tcp_connect_with_wait(
+    socket: &AxTcpSocketHandle,
+    addr: SocketAddr,
+    check_wait: &mut dyn FnMut() -> AxResult,
+) -> AxResult {
+    socket.0.connect_with_wait(addr, check_wait)
+}
+
 pub fn ax_tcp_bind(socket: &AxTcpSocketHandle, addr: SocketAddr) -> AxResult {
     socket.0.bind(addr)
 }

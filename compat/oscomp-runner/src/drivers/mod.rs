@@ -110,11 +110,7 @@ pub fn devices() -> Vec<DeviceRecord> {
 /// `axnet::init_network`）之后调用 —— 也就是在 `main()` 里：
 /// 硬件发现已经做完，这里只是把结果翻译成设备节点。
 pub fn init() {
-    // 0. 中断源登记：`/proc/interrupts` 至少要有名字。
-    //
-    // RISC-V 上 `crate::irq::init()` 会逐个登记外部中断源（UART0 → `uart0`），
-    // LoongArch 目前只使能了时钟线（`ECFG`），所以这里统一先登记时钟源 ——
-    // 两个架构都走得到这一行。
+    // 0. 登记时钟源。`crate::irq::init()` 已登记外部中断源。
     irqstat::register(irqstat::timer_irq(), "timer");
 
     // 1. 字符设备：驱动框架自带，节点是静态表。

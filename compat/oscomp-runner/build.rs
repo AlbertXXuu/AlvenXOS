@@ -33,16 +33,10 @@ fn main() {
 
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     match arch.as_str() {
-        // RISC-V: S 态陷入 + PLIC 外部中断（UART0 RX）。
-        "riscv64" => {
+        // RISC-V uses PLIC and LoongArch64 uses PCH PIC and ExtIOI for UART0 RX.
+        "riscv64" | "loongarch64" => {
             println!("cargo::rustc-cfg=has_user_trap");
             println!("cargo::rustc-cfg=has_external_irq");
-        }
-        // LoongArch64: 有完整陷入/返回；外部中断还没接管（`axplat` 的串口只
-        // 实现了输出路径，`ECFG` 里只使能了时钟线），所以没有
-        // `has_external_irq`。
-        "loongarch64" => {
-            println!("cargo::rustc-cfg=has_user_trap");
         }
         // 其它架构只保证能编译：`src/trap_stub.rs` 会顶上空实现。
         _ => {}

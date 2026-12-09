@@ -721,7 +721,7 @@ fn run_directory(libc: &str, switch_directory: bool) -> bool {
     true
 }
 
-pub fn run_all_tests() {
+pub fn run_all_tests() -> bool {
     let default_abi = if cfg!(has_user_trap) { "both" } else { "glibc" };
     let abis: &[&str] = match option_env!("ALVENX_TEST_ABI").unwrap_or(default_abi) {
         "both" => &["glibc", "musl"],
@@ -729,11 +729,14 @@ pub fn run_all_tests() {
         "musl" => &["musl"],
         other => {
             println!("[test_runner] unsupported libc selection {other}");
-            return;
+            return false;
         }
     };
     for (index, &abi) in abis.iter().enumerate() {
-        if !run_directory(abi, index + 1 < abis.len()) { return; }
+        if !run_directory(abi, index + 1 < abis.len()) {
+            return false;
+        }
     }
     println!("[test_runner] all suites completed.");
+    true
 }

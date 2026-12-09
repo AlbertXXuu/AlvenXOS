@@ -8,11 +8,14 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 
 use axerrno::{AxError, AxResult, LinuxError};
 use axhal::paging::MappingFlags;
 use axstd::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use axstd::os::arceos::api::AxError as ArceosError;
 use axstd::os::arceos::api::net::{self as api, AxTcpSocketHandle, AxUdpSocketHandle};
+use axsync::spin::SpinNoIrq;
 use memory_addr::VirtAddr;
 
 use crate::process::{FdKind, MemPipe, O_RDWR};
@@ -65,6 +68,8 @@ const SO_SNDTIMEO: usize = 21;
 const SO_ACCEPTCONN: usize = 30;
 const SO_PROTOCOL: usize = 38;
 const SO_DOMAIN: usize = 39;
+const SO_RCVTIMEO_NEW: usize = 66;
+const SO_SNDTIMEO_NEW: usize = 67;
 
 /// `TCP_NODELAY`
 const TCP_NODELAY: usize = 1;
@@ -82,6 +87,8 @@ const SOCKADDR_IN_SIZE: usize = 16;
 const MSGHDR_SIZE: usize = 56;
 /// `sizeof(struct iovec)` on a 64-bit target.
 const IOVEC_SIZE: usize = 16;
+/// Both Linux timeval socket option layouts use two 64-bit values here.
+const TIMEVAL_SIZE: usize = 16;
 
 /// The socket both sides of an unbound descriptor report through
 /// `getsockname()`: `0.0.0.0:0`, exactly like Linux.
@@ -96,6 +103,12 @@ const UNSPECIFIED_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::
 pub enum Socket {
     Tcp(TcpSocket),
     Udp(UdpSocket),
+}
+
+#[derive(Clone, Copy, Default)]
+struct SocketTimeouts {
+    receive: Option<Duration>,
+    send: Option<Duration>,
 }
 
 pub(crate) struct SocketPoll {
@@ -146,6 +159,13 @@ impl Socket {
     /// Create an unbound UDP socket (`socket(AF_INET, SOCK_DGRAM, ...)`).
     pub fn udp(nonblock: bool) -> Self {
         Self::Udp(UdpSocket::new(nonblock))
+    }
+
+    fn timeouts(&self) -> &SpinNoIrq<SocketTimeouts> {
+        match self {
+            Self::Tcp(socket) => &socket.timeouts,
+            Self::Udp(socket) => &socket.timeouts,
+        }
     }
 
     /// Add this socket to the current process's descriptor table.
@@ -280,10 +300,29 @@ fn socket_interrupted() -> bool {
     crate::task::pending_group_exit_code().is_some() || crate::task::has_interrupting_signal()
 }
 
-fn wait_for_socket<T>(nonblocking: bool, mut attempt: impl FnMut() -> AxResult<T>) -> AxResult<T> {
+fn socket_deadline(timeout: Option<Duration>) -> Option<Duration> {
+    timeout.map(|timeout| axhal::time::monotonic_time().saturating_add(timeout))
+}
+
+fn socket_deadline_expired(deadline: Option<Duration>) -> bool {
+    deadline.is_some_and(|deadline| axhal::time::monotonic_time() >= deadline)
+}
+
+fn wait_for_socket<T>(
+    nonblocking: bool,
+    timeout: Option<Duration>,
+    mut attempt: impl FnMut() -> AxResult<T>,
+) -> AxResult<T> {
+    if nonblocking {
+        return attempt();
+    }
+    let deadline = socket_deadline(timeout);
     loop {
         match attempt() {
-            Err(AxError::WouldBlock) if !nonblocking => {
+            Err(AxError::WouldBlock) => {
+                if socket_deadline_expired(deadline) {
+                    return Err(AxError::WouldBlock);
+                }
                 // The network attempt releases its guards before checking signals.
                 if socket_interrupted() {
                     return Err(linux_err(LinuxError::EINTR));
@@ -298,19 +337,21 @@ fn wait_for_socket<T>(nonblocking: bool, mut attempt: impl FnMut() -> AxResult<T
 /// A TCP descriptor uses one axnet handle from socket through bind and connect.
 pub struct TcpSocket {
     handle: AxTcpSocketHandle,
+    timeouts: SpinNoIrq<SocketTimeouts>,
     read_shut: AtomicBool,
     full_shut: AtomicBool,
 }
 
 impl TcpSocket {
     fn new(nonblocking: bool) -> Self {
-        Self::from_accepted(api::ax_tcp_socket(), nonblocking)
+        Self::from_handle(api::ax_tcp_socket(), nonblocking, SocketTimeouts::default())
     }
 
-    fn from_accepted(handle: AxTcpSocketHandle, nonblocking: bool) -> Self {
+    fn from_handle(handle: AxTcpSocketHandle, nonblocking: bool, timeouts: SocketTimeouts) -> Self {
         let _ = api::ax_tcp_set_nonblocking(&handle, nonblocking);
         Self {
             handle,
+            timeouts: SpinNoIrq::new(timeouts),
             read_shut: AtomicBool::new(false),
             full_shut: AtomicBool::new(false),
         }
@@ -354,17 +395,31 @@ impl TcpSocket {
         api::ax_tcp_listen(&self.handle, backlog).map_err(AxError::from)
     }
 
-    fn accept(&self) -> AxResult<(AxTcpSocketHandle, SocketAddr)> {
-        wait_for_socket(self.is_nonblocking(), || {
+    fn accept(&self, nonblocking: bool) -> AxResult<(Self, SocketAddr)> {
+        let timeout = self.timeouts.lock().receive;
+        let (handle, peer) = wait_for_socket(self.is_nonblocking(), timeout, || {
             api::ax_tcp_try_accept(&self.handle).map_err(AxError::from)
-        })
+        })?;
+        let timeouts = *self.timeouts.lock();
+        Ok((Self::from_handle(handle, nonblocking, timeouts), peer))
     }
 
     fn connect(&self, addr: SocketAddr) -> AxResult<()> {
         if self.full_shut.load(Ordering::Acquire) {
             return Err(AxError::InvalidInput);
         }
-        api::ax_tcp_connect_interruptible(&self.handle, addr, &mut socket_interrupted)
+        let timeout = self.timeouts.lock().send;
+        let deadline = socket_deadline(timeout);
+        let mut check_wait = || {
+            if socket_deadline_expired(deadline) {
+                Err(ArceosError::InProgress)
+            } else if socket_interrupted() {
+                Err(ArceosError::Interrupted)
+            } else {
+                Ok(())
+            }
+        };
+        api::ax_tcp_connect_with_wait(&self.handle, addr, &mut check_wait)
             .map_err(AxError::from)
             .map_err(|error| {
                 if error == AxError::ResourceBusy {
@@ -376,7 +431,8 @@ impl TcpSocket {
     }
 
     fn send(&self, buf: &[u8], force_nonblocking: bool) -> AxResult<usize> {
-        wait_for_socket(force_nonblocking || self.is_nonblocking(), || {
+        let timeout = self.timeouts.lock().send;
+        wait_for_socket(force_nonblocking || self.is_nonblocking(), timeout, || {
             if self.full_shut.load(Ordering::Acquire) {
                 return Err(AxError::BrokenPipe);
             }
@@ -385,7 +441,8 @@ impl TcpSocket {
     }
 
     fn recv(&self, buf: &mut [u8], force_nonblocking: bool) -> AxResult<usize> {
-        wait_for_socket(force_nonblocking || self.is_nonblocking(), || {
+        let timeout = self.timeouts.lock().receive;
+        wait_for_socket(force_nonblocking || self.is_nonblocking(), timeout, || {
             if buf.is_empty() || self.read_shut.load(Ordering::Acquire) {
                 return Ok(0);
             }
@@ -438,13 +495,17 @@ impl TcpSocket {
 /// A UDP descriptor retains its axnet handle across peer changes.
 pub struct UdpSocket {
     handle: AxUdpSocketHandle,
+    timeouts: SpinNoIrq<SocketTimeouts>,
 }
 
 impl UdpSocket {
     fn new(nonblocking: bool) -> Self {
         let handle = api::ax_udp_socket();
         let _ = api::ax_udp_set_nonblocking(&handle, nonblocking);
-        Self { handle }
+        Self {
+            handle,
+            timeouts: SpinNoIrq::new(SocketTimeouts::default()),
+        }
     }
 
     fn is_nonblocking(&self) -> bool {
@@ -493,7 +554,8 @@ impl UdpSocket {
         if peer.is_some() {
             self.autobind()?;
         }
-        wait_for_socket(force_nonblocking || self.is_nonblocking(), || match peer {
+        let timeout = self.timeouts.lock().send;
+        wait_for_socket(force_nonblocking || self.is_nonblocking(), timeout, || match peer {
             Some(addr) => api::ax_udp_try_send_to(&self.handle, buf, addr).map_err(AxError::from),
             None => api::ax_udp_try_send(&self.handle, buf).map_err(AxError::from),
         })
@@ -514,7 +576,8 @@ impl UdpSocket {
         force_nonblocking: bool,
     ) -> AxResult<(usize, SocketAddr)> {
         self.autobind()?;
-        wait_for_socket(force_nonblocking || self.is_nonblocking(), || {
+        let timeout = self.timeouts.lock().receive;
+        wait_for_socket(force_nonblocking || self.is_nonblocking(), timeout, || {
             api::ax_udp_try_recv_from(&self.handle, buf, peek).map_err(AxError::from)
         })
     }
@@ -727,28 +790,59 @@ fn read_optval_int(optval: usize, optlen: usize) -> AxResult<i32> {
     Ok(i32::from_le_bytes(raw[..4].try_into().unwrap()))
 }
 
+fn read_socket_timeout(optval: usize, optlen: usize) -> AxResult<Option<Duration>> {
+    if (optlen as i32) < TIMEVAL_SIZE as i32 {
+        return Err(AxError::InvalidInput);
+    }
+    let raw = read_user(optval, TIMEVAL_SIZE)?;
+    let seconds = i64::from_ne_bytes(raw[..8].try_into().unwrap());
+    let micros = i64::from_ne_bytes(raw[8..].try_into().unwrap());
+    if !(0..1_000_000).contains(&micros) {
+        return Err(linux_err(LinuxError::EDOM));
+    }
+    if seconds < 0 {
+        return Ok(Some(Duration::ZERO));
+    }
+
+    // Linux rounds finite socket timeouts up to a tick and uses an infinite
+    // timeout for zero or values outside its signed tick range.
+    let ticks_per_second = axconfig::TICKS_PER_SEC as u64;
+    let seconds = seconds as u64;
+    if (seconds == 0 && micros == 0) || seconds >= i64::MAX as u64 / ticks_per_second - 1 {
+        return Ok(None);
+    }
+    let micros_per_tick = 1_000_000 / ticks_per_second;
+    let micros = (micros as u64).div_ceil(micros_per_tick) * micros_per_tick;
+    Ok(Some(Duration::from_secs(seconds) + Duration::from_micros(micros)))
+}
+
+fn write_socket_timeout(optval: usize, optlen: usize, timeout: Option<Duration>) -> AxResult<()> {
+    let timeout = timeout.unwrap_or_default();
+    let mut value = [0; TIMEVAL_SIZE];
+    value[..8].copy_from_slice(&(timeout.as_secs() as i64).to_ne_bytes());
+    value[8..].copy_from_slice(&i64::from(timeout.subsec_micros()).to_ne_bytes());
+    write_optval(optval, optlen, &value)
+}
+
 /// Write a socket option value back, honouring `socklen_t *optlen` as an in/out
 /// parameter: it caps how much is written and is updated to what was written.
 fn write_optval(optval: usize, optlen_ptr: usize, value: &[u8]) -> AxResult<()> {
-    let cap = if optlen_ptr != 0 {
-        let raw = read_user(optlen_ptr, 4)?;
-        u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize
-    } else {
-        value.len()
-    };
-    let n = cap.min(value.len());
-    if optval != 0 && n > 0 {
+    let raw = read_user(optlen_ptr, 4)?;
+    let cap = i32::from_ne_bytes(raw[..4].try_into().unwrap());
+    if cap < 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let n = (cap as usize).min(value.len());
+    if n > 0 {
         write_user(optval, &value[..n])?;
     }
-    if optlen_ptr != 0 {
-        write_user(optlen_ptr, &(n as u32).to_le_bytes())?;
-    }
+    write_user(optlen_ptr, &(n as i32).to_ne_bytes())?;
     Ok(())
 }
 
 /// Values reported by `getsockopt(SO_SNDBUF/SO_RCVBUF)`: `axnet` sizes both the
 /// TCP and the UDP buffers to 64 KiB when the socket is created.
-const SOCKET_BUFFER_CAPACITY: usize = 64 * 1024;
+pub(crate) const SOCKET_BUFFER_CAPACITY: usize = 64 * 1024;
 
 
 
@@ -837,12 +931,12 @@ pub fn sys_accept4(
     if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
         return Err(AxError::InvalidInput);
     }
+    let nonblock = flags & SOCK_NONBLOCK != 0;
     let (stream, peer) = match &*Socket::from_fd(fd)? {
-        Socket::Tcp(s) => s.accept()?,
+        Socket::Tcp(s) => s.accept(nonblock)?,
         Socket::Udp(_) => return Err(linux_err(LinuxError::EOPNOTSUPP)),
     };
 
-    let nonblock = flags & SOCK_NONBLOCK != 0;
     let mut new_flags = O_RDWR;
     if flags & SOCK_CLOEXEC != 0 {
         new_flags |= SOCK_CLOEXEC as u32;
@@ -851,7 +945,7 @@ pub fn sys_accept4(
         new_flags |= SOCK_NONBLOCK as u32;
     }
 
-    let new_fd = Socket::Tcp(TcpSocket::from_accepted(stream, nonblock)).add_to_fd_table(new_flags)?;
+    let new_fd = Socket::Tcp(stream).add_to_fd_table(new_flags)?;
 
     // The peer address is written *after* the descriptor exists, so that a bad
     // `addr_ptr` cannot silently consume a connection; on failure the new
@@ -1205,10 +1299,8 @@ pub fn sys_getpeername(fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> AxResu
 
 /// `setsockopt(2)`.
 ///
-/// Only the options that change behaviour are implemented for real
-/// (`TCP_NODELAY`); the rest are accepted and remembered as advisory, because
-/// `axnet` sizes its buffers when the socket is created and has no keepalive or
-/// timeout machinery. UDP `SO_REUSEADDR` controls overlapping IPv4 binds.
+/// IPv4 timeout options apply to blocking socket waits. UDP `SO_REUSEADDR`
+/// controls overlapping IPv4 binds.
 pub fn sys_setsockopt(
     fd: usize,
     level: usize,
@@ -1236,8 +1328,17 @@ pub fn sys_setsockopt(
                 }
                 Ok(0)
             }
-            SO_REUSEPORT | SO_KEEPALIVE | SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVBUF | SO_SNDBUF
-            | SO_LINGER => Ok(0),
+            SO_RCVTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO | SO_SNDTIMEO_NEW => {
+                let timeout = read_socket_timeout(optval_ptr, optlen)?;
+                let mut timeouts = socket.timeouts().lock();
+                if matches!(optname, SO_RCVTIMEO | SO_RCVTIMEO_NEW) {
+                    timeouts.receive = timeout;
+                } else {
+                    timeouts.send = timeout;
+                }
+                Ok(0)
+            }
+            SO_REUSEPORT | SO_KEEPALIVE | SO_RCVBUF | SO_SNDBUF | SO_LINGER => Ok(0),
             _ => Err(linux_err(LinuxError::ENOPROTOOPT)),
         },
         IPPROTO_TCP => match optname {
@@ -1262,8 +1363,7 @@ pub fn sys_setsockopt(
 ///
 /// Reports sensible constants for the options a program inspects while probing
 /// a socket (`SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ACCEPTCONN`,
-/// `SO_ERROR`, the buffer sizes and `TCP_NODELAY`); anything else is
-/// `ENOPROTOOPT`.
+/// `SO_ERROR`, the buffer sizes, the timeouts and `TCP_NODELAY`).
 pub fn sys_getsockopt(
     fd: usize,
     level: usize,
@@ -1301,10 +1401,14 @@ pub fn sys_getsockopt(
                     Socket::Udp(socket) => api::ax_udp_reuse_addr(&socket.handle) as u32,
                 },
                 SO_REUSEPORT | SO_KEEPALIVE => 0,
-                // `struct timeval` (16 bytes) / `struct linger` (8 bytes), both
-                // zero: "no timeout", "no lingering".
-                SO_RCVTIMEO | SO_SNDTIMEO => {
-                    write_optval(optval_ptr, optlen_ptr, &[0u8; 16])?;
+                SO_RCVTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO | SO_SNDTIMEO_NEW => {
+                    let timeouts = *socket.timeouts().lock();
+                    let timeout = if matches!(optname, SO_RCVTIMEO | SO_RCVTIMEO_NEW) {
+                        timeouts.receive
+                    } else {
+                        timeouts.send
+                    };
+                    write_socket_timeout(optval_ptr, optlen_ptr, timeout)?;
                     return Ok(0);
                 }
                 SO_LINGER => {

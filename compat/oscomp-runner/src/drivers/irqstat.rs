@@ -3,8 +3,7 @@
 //! 中断的"注册"有两个层次，本模块只管第二层：
 //!
 //! 1. **硬件层**：`axplat::irq::register` 给平台中断控制器挂处理函数（ArceOS
-//!    自己用它接时钟中断与 IPI），`crate::plic` 负责 RISC-V 的 enable/claim/
-//!    complete；
+//!    自己用它接时钟中断与 IPI），`crate::irq` 负责 UART0 的外部中断路由和确认；
 //! 2. **可观测层**：本模块记下"哪个中断号叫什么名字、各触发多少次"，让
 //!    `/proc/interrupts` 有东西可报。少了这一层，中断是否真的在跑只能靠
 //!    往处理函数里塞 `println!`。
@@ -65,9 +64,7 @@ pub fn unregister(irq: usize) {
 
 /// 中断处理函数里调用：给 `irq` 的计数加一。
 ///
-/// 有外部中断控制器（`has_external_irq`）时由 `crate::irq::handle_external`
-/// 调用；LoongArch 还没有外部中断源（只使能了时钟线），所以那边编译时它是
-/// 死代码。
+/// 由 `crate::irq::handle_external` 在启用外部中断的架构上调用。
 #[cfg_attr(not(has_external_irq), allow(dead_code))]
 pub fn bump(irq: usize) {
     if let Some(slot) = COUNTS.get(irq) {
@@ -80,7 +77,7 @@ pub fn bump_timer() {
     TIMER_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
-/// 没有处理函数就被交付的中断。
+/// 没有对应处理函数或中断向量的外部中断。
 #[cfg_attr(not(has_external_irq), allow(dead_code))]
 pub fn bump_unhandled() {
     UNHANDLED.fetch_add(1, Ordering::Relaxed);

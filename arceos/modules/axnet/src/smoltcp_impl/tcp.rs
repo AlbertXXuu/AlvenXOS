@@ -166,6 +166,21 @@ impl TcpSocket {
         remote_addr: SocketAddr,
         interrupted: &mut dyn FnMut() -> bool,
     ) -> AxResult {
+        self.connect_with_wait(remote_addr, &mut || {
+            if interrupted() {
+                Err(AxError::Interrupted)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// Checks whether the caller can keep waiting before each blocking retry.
+    pub fn connect_with_wait(
+        &self,
+        remote_addr: SocketAddr,
+        check_wait: &mut dyn FnMut() -> AxResult,
+    ) -> AxResult {
         let nonblocking = self.is_nonblocking();
         let target = if nonblocking { STATE_CONNECTING_NONBLOCK } else { STATE_CONNECTING };
 
@@ -215,17 +230,20 @@ impl TcpSocket {
                         .unwrap_or(AxError::BadState));
                 }
                 STATE_CONNECTING | STATE_BUSY => {
-                    // Preserve an interrupted handshake for other descriptor
-                    // aliases. Its eventual error now belongs to SO_ERROR.
-                    if interrupted()
-                        && self.state.compare_exchange(
-                            STATE_CONNECTING,
-                            STATE_CONNECTING_NONBLOCK,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ).is_ok()
-                    {
-                        return Err(AxError::Interrupted);
+                    // Keep the handshake active when the caller stops waiting.
+                    // Its eventual error now belongs to SO_ERROR.
+                    if let Err(error) = check_wait() {
+                        if self.state
+                            .compare_exchange(
+                                STATE_CONNECTING,
+                                STATE_CONNECTING_NONBLOCK,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            return Err(error);
+                        }
                     }
                     axtask::yield_now();
                 }

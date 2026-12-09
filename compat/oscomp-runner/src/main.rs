@@ -35,11 +35,15 @@ mod board;
 mod core_dump;
 #[cfg(target_arch = "riscv64")]
 mod sbi;
-// PLIC 中断控制器 + 外部中断分发（UART0 接收）。
 #[cfg(target_arch = "riscv64")]
 mod plic;
 #[cfg(target_arch = "riscv64")]
 mod irq;
+#[cfg(target_arch = "loongarch64")]
+#[path = "irq_la.rs"]
+mod irq;
+#[cfg(has_external_irq)]
+mod uart_rx;
 
 // 定时器 + 用户态陷入层：只有提供用户态陷入实现的架构才需要。
 #[cfg(has_user_trap)]
@@ -231,10 +235,8 @@ fn main() {
         crate::trap::map_trampoline();
         // Install the trap entry point (stvec / EENTRY).
         crate::trap::init();
-        // Bring up the PLIC and the devices whose interrupt lines it routes
-        // (UART0 RX today).  `sie.SEIE` alone is useless while every source
-        // is still masked inside the PLIC.
-        #[cfg(target_arch = "riscv64")]
+        // Route UART0 receive interrupts after installing the trap entry.
+        #[cfg(has_external_irq)]
         crate::irq::init();
         println!("Trap handling initialized.");
     }
@@ -295,8 +297,7 @@ fn main() {
     #[cfg(rv64_glibc_unwinder)]
     crate::memfs::install_glibc_unwinder();
 
-    // Run all test suites
-    crate::test_runner::run_all_tests();
+    let finished = crate::test_runner::run_all_tests();
 
     // 阶段 4：所有测试跑完后做最后一次回收，确认进程表里只剩 init。
     // 阶段 5：再加一次"游离线程"清理 —— 线程正常会自回收，这里兜住那些
@@ -314,7 +315,11 @@ fn main() {
     );
     
     println!("==================================================");
-    println!("All test suites completed!");
+    if finished && left == 1 {
+        println!("All test suites completed!");
+    } else {
+        println!("Test run incomplete. Check the suite and process cleanup results.");
+    }
     println!("==================================================");
 
     // RISC-V shutdown

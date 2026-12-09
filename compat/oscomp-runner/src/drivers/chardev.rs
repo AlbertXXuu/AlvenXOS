@@ -34,7 +34,7 @@ use axerrno::{AxError, AxResult};
 ///
 /// 全部方法都取 `&self`：驱动是**无状态**的静态对象，可同时被多个进程
 /// 打开；需要可变状态时放进静态对象里（例如串口环形缓冲区
-/// `crate::irq::uart::RX_RING`），由驱动自己加锁。
+/// `crate::uart_rx`），由驱动自己加锁。
 pub trait CharDevice: Send + Sync {
     /// 驱动名，写进 `/proc/devices`（如 `mem`、`tty`）。
     fn name(&self) -> &'static str;
@@ -209,11 +209,8 @@ static RANDOM_DEV: RandomDev = RandomDev;
 
 /// 串口终端驱动。
 ///
-/// 输出走 `axhal::console`（与 `println!` 同一条路径，SBI/`uart` 由平台层
-/// 选择），输入走 `crate::irq::read_stdin` —— 也就是 UART0 接收中断填满
-/// 的那个环形缓冲区（只在 RISC-V 上存在）。没有按键到达时 `read` 返回 0
-/// （非阻塞），这与本内核的 `stdin` 行为一致：程序要么先 `poll`，要么把 0
-/// 当"暂时没有数据"。
+/// 输出走 `axhal::console`。在 QEMU virt 的两个架构上，输入由 UART0
+/// 中断写入环形缓冲区，`read` 和 `poll` 共用其状态。
 struct TtyDev;
 
 impl TtyDev {
@@ -224,10 +221,7 @@ impl TtyDev {
         }
         #[cfg(not(has_external_irq))]
         {
-            // LoongArch 上 UART 接收中断还没有接管（`axplat` 的串口只写了
-            // 输出路径），所以这里如实返回"没有数据"而不是假装读过。
-            let _ = buf;
-            0
+            axhal::console::read_bytes(buf)
         }
     }
 }
@@ -248,6 +242,14 @@ impl CharDevice for TtyDev {
     fn write(&self, buf: &[u8]) -> AxResult<usize> {
         axhal::console::write_bytes(buf);
         Ok(buf.len())
+    }
+
+    fn ready(&self) -> (bool, bool) {
+        #[cfg(has_external_irq)]
+        let readable = crate::irq::stdin_ready();
+        #[cfg(not(has_external_irq))]
+        let readable = false;
+        (readable, true)
     }
 
     fn is_tty(&self) -> bool {

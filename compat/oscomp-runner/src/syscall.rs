@@ -61,6 +61,8 @@ use crate::process::{
 use core::sync::atomic::Ordering;
 use crate::trap::TrapContext;
 
+mod memory_order;
+
 // ============================================================
 // RISC-V Syscall Numbers
 // ============================================================
@@ -276,6 +278,7 @@ pub const SYS_TRUNCATE:   usize = 45;
 pub const SYS_FTRUNCATE:  usize = 46;
 pub const SYS_FSYNC:      usize = 82;
 pub const SYS_FDATASYNC:  usize = 83;
+pub const SYS_SYNCFS:     usize = 267;
 pub const SYS_FLOCK:      usize = 32;
 pub const SYS_YIELD:      usize = 124;
 pub const SYS_SCHED_YIELD: usize = 124;
@@ -310,6 +313,7 @@ pub const SYS_MUNLOCK:    usize = 229;
 pub const SYS_MLOCKALL:   usize = 230;
 pub const SYS_MUNLOCKALL: usize = 231;
 pub const SYS_MLOCK2:     usize = 284;
+#[cfg(target_arch = "riscv64")]
 pub const SYS_RISCV_FLUSH_ICACHE: usize = 259;
 pub const SYS_UTIMENSAT:  usize = 88;
 pub const SYS_SYNC:       usize = 81;
@@ -496,6 +500,7 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_FTRUNCATE  => sys_ftruncate(args[0], args[1]),
         SYS_FSYNC      => sys_fsync(args[0]),
         SYS_FDATASYNC  => sys_fdatasync(args[0]),
+        SYS_SYNCFS     => sys_syncfs(args[0]),
         SYS_FLOCK      => sys_flock(args[0], args[1]),
 
         // Time
@@ -576,8 +581,8 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         #[cfg(target_arch = "riscv64")]
         SYS_SETRLIMIT  => sys_prlimit64(0, args[0], args[1], 0),
         SYS_PRLIMIT64  => sys_prlimit64(args[0], args[1], args[2], args[3]),
-        SYS_RSEQ       => Ok(0),
-        SYS_MEMBARRIER => Ok(0),
+        SYS_RSEQ       => Err(AxError::Unsupported),
+        SYS_MEMBARRIER => memory_order::membarrier(args[0] as i32, args[1] as u32),
         SYS_MLOCK => sys_lock_memory(args[0], args[1], 0, true),
         SYS_MLOCK2 => sys_lock_memory(args[0], args[1], args[2], true),
         SYS_MUNLOCK => sys_lock_memory(args[0], args[1], 0, false),
@@ -598,7 +603,12 @@ pub fn syscall_dispatch(sys_num: usize, args: [usize; 6]) -> isize {
         SYS_MINCORE   => sys_mincore(args[0], args[1], args[2]),
         SYS_MADVISE   => sys_madvise(args[0], args[1], args[2]),
         SYS_MSYNC => sys_msync(args[0], args[1], args[2]),
-        SYS_SYNC | SYS_RISCV_FLUSH_ICACHE => Ok(0),
+        SYS_SYNC => {
+            memfs::sync_mounts();
+            Ok(0)
+        }
+        #[cfg(target_arch = "riscv64")]
+        SYS_RISCV_FLUSH_ICACHE => memory_order::riscv_flush_icache(args[2]),
         SYS_MEMFD_CREATE => sys_memfd_create(args[0], args[1] as u32),
         SYS_GETRANDOM  => sys_getrandom(args[0], args[1]),
         SYS_SOCKETPAIR => crate::net::sys_socketpair(args[0], args[1], args[2], args[3]),
@@ -794,6 +804,7 @@ fn sys_fork_with_stack(
         let attachments = parent.shm_attachments.lock();
         let mut parent_aspace = parent.aspace.lock();
         let mut child_aspace = child_space.lock();
+        child_aspace.register_membarrier(parent_aspace.membarrier_registrations());
         crate::trace_log!(
             "fork: pid={} brk={:#x} mmap_top={:#x}",
             parent_pid, parent.brk.as_usize(), parent.mmap_top.as_usize(),
@@ -2947,6 +2958,17 @@ fn read_console_input(flags: u32, buffer: &mut [u8]) -> AxResult<usize> {
     }
 }
 
+fn read_console_to_user(flags: u32, buf_ptr: usize, count: usize) -> AxResult<isize> {
+    check_stdin_read_access(flags)?;
+    let mut buffer = [0; CONSOLE_READ_LIMIT];
+    let limit = count.min(buffer.len());
+    let received = read_console_input(flags, &mut buffer[..limit])?;
+    if received > 0 {
+        write_user_bytes(&current_pcb().lock(), buf_ptr, &buffer[..received])?;
+    }
+    Ok(received as isize)
+}
+
 /// Sleep until an I/O object changes state. The sequence closes the race
 /// between testing the buffer and enqueuing, and the timed wake checks signals.
 pub(super) fn wait_for_io(queue: &axtask::WaitQueue, generation: &AtomicUsize, observed: usize) -> AxResult<()> {
@@ -3375,18 +3397,7 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
     }
 
     match entry.kind {
-        FdKind::Stdin => {
-            check_stdin_read_access(entry.flags)?;
-            let mut buffer = [0; CONSOLE_READ_LIMIT];
-            let limit = count.min(buffer.len());
-            let received = read_console_input(entry.flags, &mut buffer[..limit])?;
-            if received > 0 {
-                let pcb = current_pcb();
-                let guard = pcb.lock();
-                write_user_bytes(&guard, buf_ptr, &buffer[..received])?;
-            }
-            Ok(received as isize)
-        }
+        FdKind::Stdin => read_console_to_user(entry.flags, buf_ptr, count),
         FdKind::Dir => Err(AxError::IsADirectory),
         FdKind::PipeRead(pipe)
         | FdKind::PipeReadWrite(pipe)
@@ -3401,6 +3412,9 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> AxResult<isize> {
         FdKind::Stdout | FdKind::StdErr => Err(AxError::BadFileDescriptor),
         // 阶段 8：字符设备 —— 读到什么由驱动决定（EOF / 全零 / 随机字节 /
         // 串口输入），见 `crate::drivers::chardev`。
+        FdKind::Char(node) if node.driver.is_tty() => {
+            read_console_to_user(entry.flags, buf_ptr, count)
+        }
         FdKind::Char(node) => {
             if entry.flags & O_WRONLY != 0 { return Err(AxError::BadFileDescriptor); }
             let mut data = alloc::vec![0u8; count];
@@ -3916,7 +3930,7 @@ fn scatter_iovecs(iovecs: &[(usize, usize)], data: &[u8]) -> AxResult<usize> {
 // The largest IPv4 UDP payload excludes the minimum IP and UDP headers.
 const MAX_IPV4_UDP_PAYLOAD: usize = 65_507;
 
-fn udp_iovec_buffer(size: usize) -> AxResult<Vec<u8>> {
+fn socket_iovec_buffer(size: usize) -> AxResult<Vec<u8>> {
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(size).map_err(|_| AxError::NoMemory)?;
     buffer.resize(size, 0);
@@ -3925,6 +3939,7 @@ fn udp_iovec_buffer(size: usize) -> AxResult<Vec<u8>> {
 
 fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
     let (stdin_flags, socket) = match fd_entry_of(fd) {
+        Ok(entry) if entry.flags & process::O_PATH != 0 => return Err(AxError::BadFileDescriptor),
         Ok(entry) => match entry.kind {
             FdKind::File | FdKind::Block(_) => return read_file_vectors(entry, iov_ptr, iovcnt, -1),
             FdKind::PipeRead(pipe) | FdKind::PipeReadWrite(pipe) | FdKind::SocketPair { rx: pipe, .. } => {
@@ -3932,7 +3947,8 @@ fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
                 let data = read_buffered_stream(&pipe, entry.flags, count)?;
                 return Ok(scatter_iovecs(&iovecs, &data)? as isize);
             }
-            FdKind::Stdin => {
+            kind if matches!(kind, FdKind::Stdin)
+                || matches!(&kind, FdKind::Char(node) if node.driver.is_tty()) => {
                 check_stdin_read_access(entry.flags)?;
                 (Some(entry.flags), None)
             }
@@ -3957,17 +3973,19 @@ fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
         return Ok(scatter_iovecs(&iovecs, &buffer[..received])? as isize);
     }
     if let Some(socket) = socket {
-        if let crate::net::Socket::Udp(udp) = socket.as_ref() {
-            let capacity = iovecs.iter()
-                .fold(0usize, |sum, &(_, len)| sum.saturating_add(len))
-                .min(MAX_IPV4_UDP_PAYLOAD);
-            if capacity == 0 {
-                return Ok(0);
-            }
-            let mut buffer = udp_iovec_buffer(capacity)?;
-            let (received, _) = udp.recv_from(&mut buffer)?;
-            return Ok(scatter_iovecs(&iovecs, &buffer[..received])? as isize);
+        let limit = match socket.as_ref() {
+            crate::net::Socket::Tcp(_) => crate::net::SOCKET_BUFFER_CAPACITY,
+            crate::net::Socket::Udp(_) => MAX_IPV4_UDP_PAYLOAD,
+        };
+        let capacity = iovecs.iter()
+            .fold(0usize, |sum, &(_, len)| sum.saturating_add(len))
+            .min(limit);
+        if capacity == 0 {
+            return Ok(0);
         }
+        let mut buffer = socket_iovec_buffer(capacity)?;
+        let received = socket.recv(&mut buffer)?;
+        return Ok(scatter_iovecs(&iovecs, &buffer[..received])? as isize);
     }
 
     let mut total = 0usize;
@@ -3975,7 +3993,11 @@ fn sys_readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
         if len == 0 {
             continue;
         }
-        let n = sys_read(fd, base, len)?;
+        let n = match sys_read(fd, base, len) {
+            Ok(n) => n,
+            Err(_) if total != 0 => break,
+            Err(error) => return Err(error),
+        };
         total += n as usize;
         if (n as usize) < len {
             break;
@@ -4121,38 +4143,38 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> AxResult<isize> {
     }
     let iovecs = read_iovecs(iov_ptr, iovcnt)?;
     if let Some(socket) = socket {
-        if let crate::net::Socket::Udp(udp) = socket.as_ref() {
-            let size = iovecs.iter()
+        let count = match socket.as_ref() {
+            crate::net::Socket::Tcp(_) => iovecs.iter()
+                .fold(0usize, |sum, &(_, len)| sum.saturating_add(len))
+                .min(crate::net::SOCKET_BUFFER_CAPACITY),
+            crate::net::Socket::Udp(_) => iovecs.iter()
                 .try_fold(0usize, |sum, &(_, len)| sum.checked_add(len))
                 .filter(|&size| size <= MAX_IPV4_UDP_PAYLOAD)
-                .ok_or_else(|| linux_err(LinuxError::EMSGSIZE))?;
-            if size == 0 {
-                return Ok(0);
-            }
-            let mut buffer = udp_iovec_buffer(size)?;
-            {
-                let pcb = current_pcb();
-                let guard = pcb.lock();
-                let aspace = guard.aspace.lock();
-                let mut start = 0;
-                for &(base, len) in &iovecs {
-                    if len != 0 {
-                        aspace.read(VirtAddr::from_usize(base), &mut buffer[start..start + len])
-                            .map_err(|_| AxError::BadAddress)?;
-                        start += len;
-                    }
-                }
-            }
-            return Ok(udp.send(&buffer)? as isize);
+                .ok_or_else(|| linux_err(LinuxError::EMSGSIZE))?,
+        };
+        if count == 0 {
+            return Ok(0);
         }
+        let data = gather_vector_data(&iovecs, count)?;
+        if matches!(socket.as_ref(), crate::net::Socket::Udp(_)) && data.len() != count {
+            return Err(AxError::BadAddress);
+        }
+        return Ok(socket.send(&data)? as isize);
     }
     let mut total = 0usize;
     for (base, len) in iovecs {
         if len == 0 {
             continue;
         }
-        let n = sys_write(fd, base, len)?;
+        let n = match sys_write(fd, base, len) {
+            Ok(n) => n,
+            Err(_) if total != 0 => break,
+            Err(error) => return Err(error),
+        };
         total += n as usize;
+        if (n as usize) < len {
+            break;
+        }
     }
     Ok(total as isize)
 }
@@ -6227,11 +6249,21 @@ fn sys_ftruncate(fd: usize, length: usize) -> AxResult<isize> {
 
 /// sys_fsync: Synchronize a file's in-core state with storage.
 fn sys_fsync(fd: usize) -> AxResult<isize> {
-    let entry = fd_entry_of(fd)?;
-    if let FdKind::Block(node) = entry.kind {
-        node.device().ok_or(LinuxError::ENXIO)?.flush_fat()?;
-    } else {
-        entry.file_system.sync()?;
+    let entry = match fd_entry_of(fd) {
+        Ok(entry) => entry,
+        Err(error) if error == AxError::BadFileDescriptor => {
+            crate::net::Socket::from_fd(fd)?;
+            return Err(AxError::InvalidInput);
+        }
+        Err(error) => return Err(error),
+    };
+    if entry.flags & process::O_PATH != 0 {
+        return Err(AxError::BadFileDescriptor);
+    }
+    match entry.kind {
+        FdKind::File | FdKind::Dir => entry.file_system.sync()?,
+        FdKind::Block(node) => node.device().ok_or(LinuxError::ENXIO)?.flush_fat()?,
+        _ => return Err(AxError::InvalidInput),
     }
     Ok(0)
 }
@@ -6240,6 +6272,24 @@ fn sys_fsync(fd: usize) -> AxResult<isize> {
 fn sys_fdatasync(fd: usize) -> AxResult<isize> {
     // Same as fsync for our purposes
     sys_fsync(fd)
+}
+
+/// Synchronize the filesystem attached to the open descriptor.
+fn sys_syncfs(fd: usize) -> AxResult<isize> {
+    let entry = match fd_entry_of(fd) {
+        Ok(entry) => entry,
+        Err(error) if error == AxError::BadFileDescriptor => {
+            // The separate network descriptor table represents sockfs.
+            crate::net::Socket::from_fd(fd)?;
+            return Ok(0);
+        }
+        Err(error) => return Err(error),
+    };
+    if entry.flags & process::O_PATH != 0 {
+        return Err(AxError::BadFileDescriptor);
+    }
+    entry.file_system.sync()?;
+    Ok(0)
 }
 
 /// sys_flock: Apply or remove an advisory lock on a file.
@@ -8730,8 +8780,17 @@ fn fd_readiness(kind: &FdKind, events: i16) -> i16 {
             if state.expirations != 0 { rev |= POLLIN; }
         }
         FdKind::SignalFd(_) | FdKind::Epoll(_) => {}
-        // 没有输入设备：`read` 立即 EOF，所以"可读"。
-        FdKind::Stdin => rev |= POLLIN,
+        FdKind::Stdin => {
+            #[cfg(has_external_irq)]
+            if crate::irq::stdin_ready() {
+                rev |= POLLIN;
+            }
+            #[cfg(not(has_external_irq))]
+            {
+                // Polling-only platforms cannot peek the generic console.
+                rev |= POLLIN;
+            }
+        }
         FdKind::Dir => rev |= POLLIN,
         FdKind::Stdout | FdKind::StdErr | FdKind::File => rev |= POLLIN | POLLOUT,
         // 阶段 8：字符设备就绪状态由驱动报。串口在没有输入时仍然报"可读"，

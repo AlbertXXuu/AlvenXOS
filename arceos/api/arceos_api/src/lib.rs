@@ -308,6 +308,13 @@ pub mod net {
             addr: SocketAddr,
             interrupted: &mut dyn FnMut() -> bool,
         ) -> AxResult;
+        /// Connects a TCP socket with a caller-provided check for the blocking wait.
+        /// The handshake remains active when the check ends the wait.
+        pub fn ax_tcp_connect_with_wait(
+            handle: &AxTcpSocketHandle,
+            addr: SocketAddr,
+            check_wait: &mut dyn FnMut() -> AxResult,
+        ) -> AxResult;
         /// Binds the TCP socket to the given address and port.
         pub fn ax_tcp_bind(socket: &AxTcpSocketHandle, addr: SocketAddr) -> AxResult;
         /// Starts listening on the bound address and port.

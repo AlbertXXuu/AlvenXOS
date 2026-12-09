@@ -143,7 +143,7 @@ __restore:
 
     .align 2
 __alltraps_k:
-    addi sp, sp, -34*8 
+    addi sp, sp, -34*8
     sd x1, 1*8(sp)
     sd x3, 3*8(sp)
     .set n, 5

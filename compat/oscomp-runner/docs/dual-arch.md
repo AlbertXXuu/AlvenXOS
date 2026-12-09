@@ -43,7 +43,7 @@ LoongArch64 移植过程中修掉 4 个架构 bug 之后，真正剩下的风险
 | cfg | 含义 | riscv64 | loongarch64 |
 |-----|------|:-------:|:-----------:|
 | `has_user_trap` | 有完整的用户态陷入/返回（`trap_handler` + `trap_return` + `TrapContext`） | ✅ | ✅ |
-| `has_external_irq` | 有外部中断控制器且能收串口接收中断（PLIC + UART0 RX） | ✅ | ❌ |
+| `has_external_irq` | 通过外部中断控制器接收 UART0 RX | ✅（PLIC） | ✅（PCH PIC 和 ExtIOI） |
 
 规则：
 
@@ -146,7 +146,7 @@ impl UserTrapArch for Active {
 | 定时器 | SBI `set_timer`（一次性），每次陷入重新装 |
 | 外部中断 | PLIC，目前只注册 UART0（source 10） |
 
-### 5.2 LoongArch64（`src/trap_la64/`、`timer.rs`）
+### 5.2 LoongArch64（`src/trap_la64/`、`timer.rs`、`irq_la.rs`）
 
 | 主题 | 做法 |
 |------|------|
@@ -157,7 +157,7 @@ impl UserTrapArch for Active {
 | 浮点 | 必须置 `EUEN(0x2).FPE`（`enable_fpu()`），否则第一条 `f` 指令触发 `INE`；`trap.S` 只在 `EUEN.FPE` 置位时保存/恢复 f 寄存器 |
 | 定时器 | `TCFG(0x41)` 周期模式：`(ticks & !0b11) \| 0b11`（bit0=`En`、bit1=`Periodic`、`[63:2]`=`InitVal>>2`）；中断用 `TICLR(0x44)` **bit0**（`TI`）写 1 清除 |
 | 异常判定 | `ESTAT(0x5)`：`[12:0]` 挂起中断线（定时器是第 11 线，与 `ECFG(0x4)` 的行号一致），`[21:16]` ECode（`0xb`=syscall、`0xe`=特权指令错…） |
-| 外部中断 | 暂无（`axplat` 串口只实现输出；`ECFG` 只使能时钟线）→ 没有 `has_external_irq` |
+| 外部中断 | UART0 接 PCH PIC 源 2，经 ExtIOI 向量 2 路由到 CPU0 的 HWI0（`ECFG/ESTAT` 第 2 位）；用户态和内核态陷入均会处理 |
 
 这几个数字都被 `const _: () = assert!(..)` 钉住了（`timer.rs` 的 `encode_tcfg`、
 `trap_la64/mod.rs` 的 `ESTAT`/`TICLR`/`ECFG` 一致性），改错会直接编译失败。
@@ -284,7 +284,6 @@ git diff --cached --name-only | grep -q '^compat/oscomp-runner/' && make check-d
 
 | 缺口 | 现状 | 影响 / 后续 |
 |------|------|------------|
-| LoongArch 无外部中断 | 没有 `has_external_irq`；`read(0, ..)` 恒返回 0 | 需要给 `axplat` 的 16550 接上 RX 中断并接一个 `ECFG` 线；届时删掉这个缺口即可，上层无需改（能力 cfg 会自动翻开） |
 | `EUEN.SXE` 故意关着 | 只开了 `FPE`；LSX（128 位）指令会触发 `SXD` | 要支持 LSX 得把 `TrapContext.fp` 扩到 128 位并同步改 `trap.S`（会破坏 72 槽 ABI，属于大改） |
 | 每个用例泄漏约 600 页（~2.4 MiB） | `pages used` 从 5265 涨到 41009 | 1 GiB 下能跑完全量；跑 LTP 规模前必须查（候选：memfs 覆盖 `libc.so.6` 未释放、`reap_now` 的页表/帧引用、`FdTable` 析构顺序） |
 | LoongArch 全量 80 PASS / 34 FAIL | 未分类 | 先同一批用例在 RISC-V 上跑一遍，把"架构缺口"和"共享 runner/rootfs 限制"分开（已知 FAIL 码：127 缺动态依赖、139 `mmap` SIGSEGV、`-100`、`1`） |

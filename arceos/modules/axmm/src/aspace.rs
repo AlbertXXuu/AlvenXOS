@@ -32,6 +32,7 @@ pub struct AddrSpace {
     locked_pages: BTreeSet<VirtAddr>,
     /// Some(true) locks new mapping pages on first fault instead of populating them.
     future_lock_on_fault: Option<bool>,
+    membarrier_registrations: u32,
     /// Private anonymous pages with their contents stored out of the page table.
     compressed_pages: CompressedPages,
     /// The next page expected at the end of a sequential compressed read.
@@ -158,9 +159,20 @@ impl AddrSpace {
             cow_pages: BTreeSet::new(),
             locked_pages: BTreeSet::new(),
             future_lock_on_fault: None,
+            membarrier_registrations: 0,
             compressed_pages: CompressedPages::default(),
             compressed_read_next: None,
         })
+    }
+
+    /// Returns the memory-barrier commands registered by this address space.
+    pub fn membarrier_registrations(&self) -> u32 {
+        self.membarrier_registrations
+    }
+
+    /// Records an additional memory-barrier registration.
+    pub fn register_membarrier(&mut self, registration: u32) {
+        self.membarrier_registrations |= registration;
     }
 
     /// Copies page table mappings from another address space.

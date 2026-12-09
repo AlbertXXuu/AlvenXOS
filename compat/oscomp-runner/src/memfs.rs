@@ -774,6 +774,25 @@ static NEXT_ANON_MINOR: AtomicU32 = AtomicU32::new(3);
 static MEMFS: LazyInit<Mutex<MemFs>> = LazyInit::new();
 static MOUNTS: Mutex<BTreeMap<String, Arc<Mount>>> = Mutex::new(BTreeMap::new());
 
+/// Flush all mounted filesystems without holding the mount table over I/O.
+pub fn sync_mounts() {
+    let mounts = {
+        let table = MOUNTS.lock();
+        let mut mounts = Vec::new();
+        if mounts.try_reserve_exact(table.len()).is_err() {
+            axlog::warn!("not enough memory to snapshot mounts for sync");
+            return;
+        }
+        mounts.extend(table.values().cloned());
+        mounts
+    };
+    for mount in mounts {
+        if let Err(error) = FileSystem(Some(mount)).sync() {
+            axlog::warn!("filesystem sync failed: {:?}", error);
+        }
+    }
+}
+
 static ROOT_ATTR_LOCK: Mutex<()> = Mutex::new(());
 
 struct Mount {
