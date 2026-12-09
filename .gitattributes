@@ -1,1 +1,2 @@
 *.sh text eol=lf
+compat/vendor/musl/scheduler-abi.patch text eol=lf
