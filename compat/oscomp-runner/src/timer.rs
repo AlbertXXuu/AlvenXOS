@@ -217,7 +217,7 @@ const _: () = {
     assert!((encode_tcfg(1_000_000) & 0b11) == 0b11); // En + Periodic
 };
 
-/// Set the next timer trigger, [`TICK_INTERVAL_NANOS`] from now.
+/// Start the scheduler timer on the current CPU.
 ///
 /// The delta is converted with the platform's own tick frequency (instead of a
 /// hard-coded one) so that timer deadlines and `axtask::sleep` deadlines use

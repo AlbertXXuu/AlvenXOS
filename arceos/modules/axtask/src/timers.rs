@@ -21,26 +21,35 @@ struct DeadlineClock {
     next_tick: u64,
 }
 
-// A zero period leaves the clock under the platform's usual periodic driver.
-fn arm_clock(earliest: Option<TimeValue>) {
-    DEADLINE_CLOCK.with_current(|clock| {
-        if clock.period == 0 { return; }
+impl DeadlineClock {
+    fn arm(&self, earliest: Option<TimeValue>) {
+        // A zero period leaves the clock under the platform's periodic driver.
+        if self.period == 0 { return; }
         let alarm = earliest.map(|wall| {
             (wall.as_nanos().min(u64::MAX as u128) as u64)
                 .saturating_sub(axhal::time::epochoffset_nanos())
         });
-        axhal::time::set_oneshot_timer(alarm.map_or(clock.next_tick, |ns| ns.min(clock.next_tick)));
-    });
+        axhal::time::set_oneshot_timer(alarm.map_or(self.next_tick, |ns| ns.min(self.next_tick)));
+    }
+}
+
+fn arm_clock(earliest: Option<TimeValue>) {
+    DEADLINE_CLOCK.with_current(|clock| clock.arm(earliest));
 }
 
 pub fn enable_deadline_clock(period: u64) {
     assert!(period > 0);
     let _irq = kernel_guard::IrqSave::new();
-    DEADLINE_CLOCK.with_current(|clock| {
-        clock.period = period;
-        clock.next_tick = axhal::time::monotonic_time_nanos().saturating_add(period);
-    });
-    TIMER_LIST.with_current(|list| arm_clock(list.next_deadline()));
+    // SAFETY: local IRQs are disabled. This path must also avoid rescheduling
+    // when it initializes the timer immediately before returning to userspace.
+    let clock = unsafe { DEADLINE_CLOCK.current_ref_mut_raw() };
+    if clock.period == period {
+        return;
+    }
+    clock.period = period;
+    clock.next_tick = axhal::time::monotonic_time_nanos().saturating_add(period);
+    let earliest = unsafe { TIMER_LIST.current_ref_raw().next_deadline() };
+    clock.arm(earliest);
 }
 
 pub fn deadline_interrupt() -> bool {

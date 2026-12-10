@@ -94,6 +94,10 @@ __restore:
     sfence.vma
     csrw sscratch, a0
     mv sp, a0
+    # Rust can block on address-space locks and resume on a different hart.
+    # Save the actual hart's kernel registers after the last scheduling point.
+    sd tp, 37*8(sp)
+    sd gp, 38*8(sp)
     # now sp points to TrapContext in user space, start restoring based on it
     # restore sstatus/sepc
     ld t0, 32*8(sp)

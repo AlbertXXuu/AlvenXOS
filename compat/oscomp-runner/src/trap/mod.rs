@@ -381,12 +381,6 @@ fn return_with_cached_frame() -> ! {
     let stack_top = axtask::current()
         .kernel_stack_top()
         .expect("a user task must have a kernel stack");
-    let current_tp: usize;
-    let current_gp: usize;
-    unsafe {
-        asm!("mv {}, tp", out(reg) current_tp);
-        asm!("mv {}, gp", out(reg) current_gp);
-    }
     {
         let cx = crate::task::cached_trap_cx_mut();
         // 诊断：sret 只会把 sstatus.SPIE 搬进 SIE，SPIE=0 意味着回到用户态后
@@ -401,8 +395,6 @@ fn return_with_cached_frame() -> ! {
             );
         }
         cx.kernel_sp = stack_top.as_usize();
-        cx.kernel_tp = current_tp;
-        cx.kernel_gp = current_gp;
     }
     crate::task::write_current_trap_cx();
 
@@ -416,6 +408,8 @@ fn return_with_cached_frame() -> ! {
     // The context helpers above can reschedule. Commit the vector only after
     // releasing their guards, when no other task can replace it before sret.
     disable_supervisor_interrupt();
+    // Every hart that takes user traps must service its own one-shot timer.
+    crate::timer::set_next_trigger();
     set_user_trap_entry();
     unsafe {
         asm!(
