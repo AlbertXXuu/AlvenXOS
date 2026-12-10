@@ -1962,6 +1962,7 @@ const MAP_PRIVATE: usize = 0x02;
 const MAP_FIXED: usize = 0x10;
 const MAP_ANONYMOUS: usize = 0x20;
 const MAP_POPULATE: usize = 0x8000;
+const MAP_NONBLOCK: usize = 0x10000;
 const MAP_FIXED_NOREPLACE: usize = 0x100000;
 
 /// mprotect prot constants (Linux ABI)
@@ -2087,7 +2088,8 @@ fn sys_mmap(
     offset: usize,
 ) -> AxResult<isize> {
     const MAP_SHARED_VALIDATE: usize = 0x03;
-    const KNOWN_FLAGS: usize = 0x0f | MAP_FIXED | MAP_ANONYMOUS | MAP_POPULATE | MAP_FIXED_NOREPLACE;
+    const KNOWN_FLAGS: usize =
+        0x0f | MAP_FIXED | MAP_ANONYMOUS | MAP_POPULATE | MAP_NONBLOCK | MAP_FIXED_NOREPLACE;
     let anonymous = flags & MAP_ANONYMOUS != 0;
     let kind = flags & 0x0f;
     let pcb = current_pcb();
@@ -2230,9 +2232,6 @@ fn sys_mmap(
         if shared {
             crate::shared_file_maps::register(&pcb_guard.aspace);
         }
-        if shared && flags & MAP_POPULATE != 0 && map_flags != MappingFlags::USER {
-            aspace.prefault_shared(start, aligned_length);
-        }
     } else if shared {
         aspace.map_shared_range(start, aligned_length, map_flags, Arc::new(axmm::SharedPages::new()), 0, anonymous_may_write)?;
     } else {
@@ -2244,6 +2243,9 @@ fn sys_mmap(
             aspace.unmap(start, aligned_length)?;
             return Err(err.into());
         }
+    }
+    if flags & (MAP_POPULATE | MAP_NONBLOCK) == MAP_POPULATE {
+        aspace.populate_mapping(start, aligned_length);
     }
     aspace.apply_future_lock(VirtAddrRange { start, end: map_end });
     drop(aspace);

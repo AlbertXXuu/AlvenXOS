@@ -359,11 +359,24 @@ impl AddrSpace {
         self.map_with_backend(start, size, flags, Backend::new_shared(start, frames, offset, may_write))
     }
 
-    /// Tries to prefault newly installed shared pages for MAP_POPULATE.
-    pub fn prefault_shared(&mut self, start: VirtAddr, size: usize) {
+    /// Tries to prefault a newly installed mapping for MAP_POPULATE.
+    pub fn populate_mapping(&mut self, start: VirtAddr, size: usize) {
         let Some(area) = self.areas.find(start) else { return };
+        let backend = area.backend();
+        let flags = area.flags();
+        if !matches!(backend, Backend::Lazy { .. })
+            || !flags.intersects(MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE)
+        {
+            return;
+        }
+        // Give writable private mappings their own frames up front.
+        let access = if flags.contains(MappingFlags::WRITE) && !backend.is_shared() {
+            MappingFlags::WRITE
+        } else {
+            MappingFlags::READ
+        };
         for page in PageIter4K::new(start, start + size).into_iter().flatten() {
-            if !area.backend().handle_page_fault(page, area.flags(), MappingFlags::empty(), &mut self.pt).unwrap_or(false) {
+            if !backend.handle_page_fault(page, flags, access, &mut self.pt).unwrap_or(false) {
                 break;
             }
         }
