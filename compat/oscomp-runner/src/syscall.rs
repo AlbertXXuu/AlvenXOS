@@ -2460,23 +2460,41 @@ fn sys_mincore(addr: usize, length: usize, output: usize) -> AxResult<isize> {
 fn sys_madvise(addr: usize, length: usize, advice: usize) -> AxResult<isize> {
     const MADV_DONTNEED: usize = 4;
     const MADV_PAGEOUT: usize = 21;
-    if addr % PAGE_SIZE_4K != 0 { return Err(AxError::InvalidInput); }
+    const MADV_POPULATE_READ: usize = 22;
+    const MADV_POPULATE_WRITE: usize = 23;
+    if addr % PAGE_SIZE_4K != 0
+        || !matches!(advice, 0..=MADV_DONTNEED | 15 | MADV_PAGEOUT | MADV_POPULATE_READ | MADV_POPULATE_WRITE)
+    {
+        return Err(AxError::InvalidInput);
+    }
     if length == 0 { return Ok(0); }
     let len = mapping_length(length)?;
     let range = user_mapping_range(addr, len).map_err(|_| AxError::NoMemory)?;
     let pcb = current_pcb();
-    let guard = pcb.lock();
+    let mut guard = pcb.lock();
+    if cfg!(target_arch = "riscv64") && advice == MADV_PAGEOUT && axhal::cpu_num() > 1 {
+        if let Some(aspace) = Arc::get_mut(&mut guard.aspace) {
+            // SAFETY: CLONE_VM peers own an Arc for as long as they can use this
+            // page table. This is its only owner, and the PCB lock prevents new
+            // owners. The trap switched to the kernel root and flushed the TLB;
+            // user return flushes it again after activating the user root.
+            unsafe { aspace.get_mut().page_out_inactive(range)?; }
+            return Ok(0);
+        }
+    }
     let mut aspace = guard.aspace.lock();
     match advice {
         MADV_DONTNEED => aspace.discard_advised_pages(range)?,
         MADV_PAGEOUT => aspace.page_out(range)?,
+        MADV_POPULATE_READ | MADV_POPULATE_WRITE => {
+            aspace.populate_user_range(range, advice == MADV_POPULATE_WRITE)?;
+        }
         // Access-pattern, prefetch and no-hugepage hints may have no effect.
-        0..=3 | 15 => {
+        _ => {
             if !aspace.can_access_range(range.start, len, MappingFlags::USER) {
                 return Err(AxError::NoMemory);
             }
         }
-        _ => return Err(AxError::InvalidInput),
     }
     Ok(0)
 }

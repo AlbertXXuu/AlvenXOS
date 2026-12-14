@@ -382,6 +382,26 @@ impl AddrSpace {
         }
     }
 
+    /// Faults in an existing user range for MADV_POPULATE_READ/WRITE.
+    pub fn populate_user_range(&mut self, range: VirtAddrRange, write: bool) -> AxResult {
+        let access = MappingFlags::USER | if write { MappingFlags::WRITE } else { MappingFlags::READ };
+        let pages = PageIter4K::new(range.start, range.end).ok_or(AxError::InvalidInput)?;
+        for page in pages {
+            let area = self.areas.find(page).ok_or(AxError::NoMemory)?;
+            if !area.flags().contains(access) || matches!(area.backend(), Backend::Linear { .. }) {
+                return Err(AxError::InvalidInput);
+            }
+            // A resident COW or zero page still needs a write fault to become writable.
+            if self.pt.query(page).is_ok_and(|(_, flags, _)| flags.contains(access)) {
+                continue;
+            }
+            if !self.resolve_page_fault(page, access).map_err(|_| AxError::BadAddress)? {
+                return Err(AxError::NoMemory);
+            }
+        }
+        Ok(())
+    }
+
     /// Reserves private pages initialized from `source` on first access.
     pub fn map_image(
         &mut self,
@@ -1009,6 +1029,19 @@ impl AddrSpace {
 
     /// Reclaims compressible private pages in a range chosen by the program.
     pub fn page_out(&mut self, range: VirtAddrRange) -> AxResult {
+        self.page_out_range(range, axhal::cpu_num() == 1)
+    }
+
+    /// Reclaims private pages while this address space is inactive on all CPUs.
+    ///
+    /// # Safety
+    /// No CPU may use this user page table during the call. A CPU that next
+    /// activates it must invalidate any translations cached before the call.
+    pub unsafe fn page_out_inactive(&mut self, range: VirtAddrRange) -> AxResult {
+        self.page_out_range(range, true)
+    }
+
+    fn page_out_range(&mut self, range: VirtAddrRange, can_snapshot: bool) -> AxResult {
         if range.is_empty() {
             return Ok(());
         }
@@ -1018,9 +1051,9 @@ impl AddrSpace {
         if !self.can_access_range(range.start, range.size(), MappingFlags::USER) {
             return ax_err!(NoMemory, "page-out range includes an unmapped page");
         }
-        // A per-page IRQ guard serializes snapshots on one CPU. Using this
-        // path across harts also requires a remote TLB shootdown.
-        if axhal::cpu_num() != 1 {
+        // A running peer on another CPU would need a TLB shootdown before
+        // snapshotting the page and again before releasing its frame.
+        if !can_snapshot {
             return Ok(());
         }
         self.compressed_read_next = None;
@@ -1057,8 +1090,8 @@ impl AddrSpace {
                 {
                     return Ok(());
                 }
-                // SAFETY: this is a resident 4K frame. On one CPU, the IRQ
-                // guard prevents another task from writing while it is copied.
+                // SAFETY: this is a resident, unpinned private 4K frame. If the
+                // address space isn't inactive, the one CPU is held by the IRQ guard.
                 let bytes = unsafe { &*(phys_to_virt(frame).as_ptr() as *const [u8; PAGE_SIZE_4K]) };
                 let Some(data) = compressed::compress(bytes) else {
                     continue;

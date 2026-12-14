@@ -10,7 +10,7 @@ enum {
     MADV_PAGEOUT = 21,
     SYS_OPENAT = 56, SYS_CLOSE = 57, SYS_PIPE2 = 59, SYS_READ = 63, SYS_WRITE = 64, SYS_EXIT = 93,
     SYS_MUNMAP = 215, SYS_CLONE = 220, SYS_MMAP = 222, SYS_MPROTECT = 226,
-    SYS_MADVISE = 233, SYS_WAIT4 = 260, SIGCHLD = 17, SIGSEGV = 11,
+    SYS_MINCORE = 232, SYS_MADVISE = 233, SYS_WAIT4 = 260, SIGCHLD = 17, SIGSEGV = 11,
 };
 
 static long syscall(long number, long a, long b, long c, long d, long e, long f) {
@@ -110,6 +110,9 @@ void _start(void) {
         for (long off = start; off < start + CHUNK; off += PAGE)
             fill_page(data + off, off / PAGE);
         pageout(data + start, CHUNK);
+        unsigned char resident = 1;
+        if (syscall(SYS_MINCORE, base + start, PAGE, (long)&resident, 0, 0, 0) || (resident & 1))
+            fail("COMPRESS_FAIL first page stayed resident after pageout\n");
         print("COMPRESS_CHUNK_STORED\n");
     }
 
