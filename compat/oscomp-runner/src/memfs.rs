@@ -557,12 +557,26 @@ impl FileHandle {
     }
 
     pub fn read_at(&self, offset: u64, count: usize) -> AxResult<Vec<u8>> {
-        match &self.0.lock().data {
+        let file = self.0.lock();
+        match &file.data {
             FileData::Ext2(disk) => disk.read(offset, count),
             FileData::Mapped(pages) => Ok(pages.file_bytes(usize::try_from(offset).unwrap_or(usize::MAX), count)?),
             FileData::Ext4(path, _) => {
-                let data = read_ext4(path).ok_or(AxError::NotFound)?;
-                Self::copy_bytes(read_range(&data, offset, count))
+                use axstd::io::{Read, Seek, SeekFrom};
+
+                let remaining = file.meta.size.saturating_sub(offset);
+                let len = count.min(usize::try_from(remaining).unwrap_or(usize::MAX));
+                let mut bytes = Vec::new();
+                if len == 0 {
+                    return Ok(bytes);
+                }
+                bytes.try_reserve_exact(len).map_err(|_| AxError::NoMemory)?;
+                bytes.resize(len, 0);
+                let mut source = axstd::fs::File::open(path)?;
+                source.seek(SeekFrom::Start(offset))?;
+                let read = source.read(&mut bytes)?;
+                bytes.truncate(read);
+                Ok(bytes)
             }
             FileData::Ram(data) => Self::copy_bytes(read_range(data, offset, count)),
         }

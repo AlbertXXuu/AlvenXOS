@@ -62,6 +62,24 @@ impl ExtentsBlocks {
         })
     }
 
+    pub(super) fn seek_to_block(&mut self, block: FileBlockIndex) -> Result<(), Ext4Error> {
+        self.extents.seek_to_block(block)?;
+        self.block_within_file = block;
+        for extent in self.extents.by_ref() {
+            let extent = extent?;
+            let end = u64::from(extent.block_within_file) + u64::from(extent.num_blocks);
+            if end <= u64::from(block) {
+                continue;
+            }
+            self.blocks_remaining_in_hole = extent.block_within_file.saturating_sub(block);
+            self.block_within_extent = u16::try_from(block.saturating_sub(extent.block_within_file))
+                .expect("target block lies before the end of the extent");
+            self.extent = Some(extent);
+            break;
+        }
+        Ok(())
+    }
+
     fn next_impl(&mut self) -> Result<Option<FsBlockIndex>, Ext4Error> {
         if self.block_within_file >= self.num_blocks_total {
             self.is_done = true;
@@ -146,10 +164,14 @@ impl ExtentsBlocks {
             return Ok(None);
         }
 
-        let block = extent
-            .start_block
-            .checked_add(u64::from(self.block_within_extent))
-            .ok_or(CorruptKind::ExtentBlock(self.inode))?;
+        let block = if extent.start_block == 0 {
+            0
+        } else {
+            extent
+                .start_block
+                .checked_add(u64::from(self.block_within_extent))
+                .ok_or(CorruptKind::ExtentBlock(self.inode))?
+        };
 
         // OK to unwrap: `block_within_extent` is less than `num_blocks`
         // (checked above) so adding `1` cannot fail.

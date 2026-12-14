@@ -206,17 +206,18 @@ impl File {
     ///
     /// Seeking past the end of the file is allowed.
     pub fn seek_to(&mut self, position: u64) -> Result<(), Ext4Error> {
-        // Reset iteration.
-        self.file_blocks = FileBlocks::new(self.fs.clone(), &self.inode)?;
-        self.block_index = None;
-
-        // Advance the block iterator by the number of whole blocks in
-        // `position`.
-        let num_blocks = position / self.fs.0.superblock.block_size.to_nz_u64();
-        for _ in 0..num_blocks {
-            self.file_blocks.next();
+        if position == self.position {
+            return Ok(());
         }
-
+        if position < self.inode.metadata.size_in_bytes {
+            // The inode stores its block count as a u32, and the target lies
+            // within the file.
+            let block = position / self.fs.0.superblock.block_size.to_nz_u64();
+            let mut blocks = FileBlocks::new(self.fs.clone(), &self.inode)?;
+            blocks.seek_to_block(u32::try_from(block).unwrap())?;
+            self.file_blocks = blocks;
+        }
+        self.block_index = None;
         self.position = position;
 
         Ok(())
