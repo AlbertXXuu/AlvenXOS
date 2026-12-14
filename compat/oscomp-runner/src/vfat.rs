@@ -612,10 +612,10 @@ impl Volume {
         fs.sync().map_err(as_fs_error)
     }
 
-    pub fn rename(&self, old: &str, new: &str) -> AxResult {
+    pub fn rename(&self, old: &str, new: &str, no_replace: bool) -> AxResult {
         let mut open = self.open.lock();
         let source_ino = self.metadata(old).ok_or(AxError::NotFound)?.ino;
-        let saved = self.preserve(&open, new, Some(source_ino))?;
+        let saved = if no_replace { None } else { self.preserve(&open, new, Some(source_ino))? };
         let fs = self.fs.lock();
         let root = fs.root_dir();
         let source = root.entry(old).map_err(as_fs_error)?;
@@ -647,6 +647,7 @@ impl Volume {
             }
         }
         let dest_pos = match root.entry(new) {
+            Ok(_) if no_replace => return Err(AxError::AlreadyExists),
             Ok(dest) if dest.position() == old_pos => return Ok(()),
             Ok(dest) if dest.is_dir() && !source.is_dir() => return Err(AxError::IsADirectory),
             Ok(dest) if !dest.is_dir() && source.is_dir() => return Err(AxError::NotADirectory),
@@ -654,7 +655,11 @@ impl Volume {
             Err(fatfs::Error::NotFound) => None,
             Err(e) => return Err(as_fs_error(e)),
         };
-        root.rename_replace(old, &root, new).map_err(as_fs_error)?;
+        if no_replace {
+            root.rename(old, &root, new).map_err(as_fs_error)?;
+        } else {
+            root.rename_replace(old, &root, new).map_err(as_fs_error)?;
+        }
         let new_pos = root.entry(new).map_err(as_fs_error)?.position();
         let mut inodes = self.inodes.lock();
         inodes.remove(&old_pos);

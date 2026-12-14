@@ -78,7 +78,7 @@ const DEFAULT_LTP: &str = concat!(
     "fsync03:60,getdents01:60,getdents02:60,getpriority01:60,getpriority02:60,gettid01:60,",
     "gettid02:60,gettimeofday01:60,gettimeofday02:60,lseek07:60,lseek11:60,lstat01:60,",
     "lstat02:60,mkdirat02:60,openat01:60,pwrite04:60,rename03:60,rename04:60,",
-    "rename05:60,rename06:60,rename07:60,rename08:60,rename09:60,rmdir02:60,",
+    "rename05:60,rename06:60,rename07:60,rename08:60,rename09:60,renameat201:60,renameat202:60,rmdir02:60,",
     "rmdir03:60,select01:60,select02:60,select03:60,select04:60,setgid01:60,",
     "setgid02:60,setgid03:60,setregid01:60,setregid02:60,setregid03:60,setregid04:60,",
     "setresgid02:60,setresgid03:60,setresuid01:60,setresuid02:60,setresuid03:60,setresuid04:60,",

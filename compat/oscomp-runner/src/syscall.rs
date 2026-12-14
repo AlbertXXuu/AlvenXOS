@@ -5850,11 +5850,12 @@ fn sys_renameat(
     newpath_ptr: usize,
     flags: u32,
 ) -> AxResult<isize> {
-    // The current VFS supports plain rename only. Linux returns EINVAL
-    // for invalid flags and flags unsupported by the filesystem.
-    if flags != 0 {
+    const RENAME_NOREPLACE: u32 = 1;
+    const RENAME_EXCHANGE: u32 = 2;
+    if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE) {
         return Err(AxError::InvalidInput);
     }
+    let no_replace = flags == RENAME_NOREPLACE;
     let pcb = current_pcb();
     let (old, new) = {
         let guard = pcb.lock();
@@ -5863,55 +5864,90 @@ fn sys_renameat(
             read_user_string(&guard, newpath_ptr, 4096)?,
         )
     };
+    if old.is_empty() || new.is_empty() { return Err(AxError::NotFound); }
+    let special_leaf = |path: &str| matches!(path.trim_end_matches('/').rsplit('/').next(), Some("" | "." | ".."));
+    let old_special = special_leaf(&old);
+    let new_special = special_leaf(&new);
     let old = resolve_at_nofollow(olddirfd, &old)?;
     let new = resolve_at_nofollow(newdirfd, &new)?;
-    if !old.file_system.exists(&old) {
-        return Err(AxError::NotFound);
-    }
-    if !old.file_system.same_as(&new.file_system) {
+    let fs = &old.file_system;
+    if !fs.same_as(&new.file_system) {
         return Err(linux_err(LinuxError::EXDEV));
+    }
+    if old_special || new_special {
+        return Err(if !old_special && no_replace { AxError::AlreadyExists } else { LinuxError::EBUSY.into() });
     }
     if memfs::mount_covers_path(&old) || memfs::mount_covers_path(&new) {
         return Err(linux_err(LinuxError::EBUSY));
     }
-    old.file_system.require_writable()?;
-    if let (Some((volume, src)), Some((_, dst))) = (old.file_system.vfat_path(&old), new.file_system.vfat_path(&new)) {
-        let cred = pcb.lock().model.cred.clone();
-        let _attributes = old.file_system.attribute_lock().lock();
-        old.file_system.check_special_parent(&old, &cred, true)?;
-        new.file_system.check_special_parent(&new, &cred, true)?;
-        volume.rename(src, dst)?;
+    let cred = pcb.lock().model.cred.clone();
+    let _writer = fs.open_writer()?;
+    let _attributes = fs.attribute_lock().lock();
+    let source_link = fs.read_link(&old).is_some();
+    let source = (!source_link).then(|| fs.metadata(&old)).flatten();
+    if !source_link && source.is_none() {
+        return Err(AxError::NotFound);
+    }
+    let target_link = fs.read_link(&new).is_some();
+    let target = (!target_link).then(|| fs.metadata(&new)).flatten();
+    let new_exists = target_link || target.is_some();
+    let cross_parent = old.name.rsplit_once('/').map(|(parent, _)| parent)
+        != new.name.rsplit_once('/').map(|(parent, _)| parent);
+    let denies_directory_move = |meta: &memfs::Meta| meta.is_dir && !meta.allows(&cred, 2);
+    if no_replace && new_exists { return Err(AxError::AlreadyExists); }
+    if flags == RENAME_EXCHANGE {
+        if !new_exists { return Err(AxError::NotFound); }
+        if fs.is_vfat() || fs.ext2_path(&old).is_some() { return Err(AxError::InvalidInput); }
+        if old.name == new.name { return Ok(0); }
+        fs.check_unlink_parent(&old, &cred)?;
+        fs.check_unlink_parent(&new, &cred)?;
+        if cross_parent && (source.as_ref().is_some_and(denies_directory_move)
+            || target.as_ref().is_some_and(denies_directory_move)) {
+            return Err(AxError::PermissionDenied);
+        }
+        fs.exchange(&old, &new)?;
         return Ok(0);
     }
-    if old.file_system.special_node(&old).is_some() || new.file_system.special_node(&new).is_some() {
-        let cred = pcb.lock().model.cred.clone();
-        old.file_system.check_special_parent(&old, &cred, true)?;
-        new.file_system.check_special_parent(&new, &cred, true)?;
+    if let (Some((volume, src)), Some((_, dst))) = (fs.vfat_path(&old), fs.vfat_path(&new)) {
+        fs.check_special_parent(&old, &cred, true)?;
+        fs.check_special_parent(&new, &cred, new_exists)?;
+        volume.rename(src, dst, no_replace)?;
+        return Ok(0);
+    }
+    if no_replace {
+        fs.check_unlink_parent(&old, &cred)?;
+        fs.check_special_parent(&new, &cred, false)?;
+        if cross_parent && source.as_ref().is_some_and(denies_directory_move) {
+            return Err(AxError::PermissionDenied);
+        }
+    } else if fs.special_node(&old).is_some() || fs.special_node(&new).is_some() {
+        fs.check_special_parent(&old, &cred, true)?;
+        fs.check_special_parent(&new, &cred, new_exists)?;
     }
     if old.name == new.name {
         return Ok(0);
     }
-    let cred = pcb.lock().model.cred.clone();
-    let _attributes = old.file_system.attribute_lock().lock();
-    old.file_system.check_child_change(&old, false)?;
-    old.file_system.check_attr_change(&old)?;
-    let new_exists = new.file_system.read_link(&new).is_some() || new.file_system.exists(&new);
-    new.file_system.check_child_change(&new, !new_exists)?;
-    if new_exists { new.file_system.check_attr_change(&new)?; }
-    if let (Some((volume, src)), Some((_, dst))) = (old.file_system.ext2_path(&old), new.file_system.ext2_path(&new)) {
-        old.file_system.check_special_parent(&old, &cred, true)?;
-        new.file_system.check_special_parent(&new, &cred, new_exists)?;
-        volume.rename(src, dst, false)?;
+    if !no_replace {
+        fs.check_child_change(&old, false)?;
+        fs.check_attr_change(&old)?;
+    }
+    fs.check_child_change(&new, !new_exists)?;
+    if new_exists { fs.check_attr_change(&new)?; }
+    if let (Some((volume, src)), Some((_, dst))) = (fs.ext2_path(&old), fs.ext2_path(&new)) {
+        if !no_replace {
+            fs.check_special_parent(&old, &cred, true)?;
+            fs.check_special_parent(&new, &cred, new_exists)?;
+        }
+        volume.rename(src, dst, no_replace)?;
         return Ok(0);
     }
-    if old.file_system.read_link(&old).is_none() && old.file_system.is_dir(&old) {
-        old.file_system.rename_directory(&old, &new)?;
-        return Ok(0);
+    if source.is_some_and(|meta| meta.is_dir) {
+        fs.rename_directory(&old, &new, no_replace)?;
+    } else {
+        if target.is_some_and(|meta| meta.is_dir) { return Err(AxError::IsADirectory); }
+        fs.rename(&old, &new, no_replace)?;
     }
-    if new.file_system.read_link(&new).is_none() && new.file_system.is_dir(&new) {
-        return Err(AxError::IsADirectory);
-    }
-    if old.file_system.rename(&old, &new) { Ok(0) } else { Err(AxError::Io) }
+    Ok(0)
 }
 
 /// Mount a RAM filesystem or FAT volume over an existing directory.

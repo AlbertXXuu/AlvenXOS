@@ -721,6 +721,11 @@ struct MemFs {
 }
 
 impl MemFs {
+    fn has_entry(&self, path: &str) -> bool {
+        self.dirs.contains(path) || self.files.contains_key(path)
+            || self.special.contains_key(path) || self.symlinks.contains_key(path)
+    }
+
     fn drop_link(&mut self, file: &FileHandle) {
         let mut inode = file.0.lock();
         inode.meta.nlink -= 1;
@@ -1351,6 +1356,29 @@ fn move_dir_names(entries: &mut BTreeSet<String>, old: &str, new: &str) {
         entries.remove(&path);
         entries.insert(alloc::format!("{}{}", new, &path[old.len()..]));
     }
+}
+
+fn exchanged_paths<'a>(paths: impl Iterator<Item = &'a String>, left: &str, right: &str)
+    -> Vec<(String, String)>
+{
+    paths.filter_map(|path| {
+        let (from, to) = if under(path, left) { (left, right) }
+            else if under(path, right) { (right, left) }
+            else { return None; };
+        Some((path.clone(), alloc::format!("{}{}", to, &path[from.len()..])))
+    }).collect()
+}
+
+fn exchange_dir_entries<T>(entries: &mut BTreeMap<String, T>, left: &str, right: &str) {
+    let moved: Vec<_> = exchanged_paths(entries.keys(), left, right).into_iter()
+        .map(|(from, to)| (to, entries.remove(&from).unwrap())).collect();
+    entries.extend(moved);
+}
+
+fn exchange_dir_names(entries: &mut BTreeSet<String>, left: &str, right: &str) {
+    let moved = exchanged_paths(entries.iter(), left, right);
+    for (from, _) in &moved { entries.remove(from); }
+    entries.extend(moved.into_iter().map(|(_, to)| to));
 }
 
 fn parent_of(path: &str) -> &str {
@@ -2207,7 +2235,7 @@ impl FileSystem {
     }
 
     /// Move a directory owned by the RAM overlay and its complete namespace.
-    pub fn rename_directory(&self, old: &str, new: &str) -> AxResult {
+    pub fn rename_directory(&self, old: &str, new: &str, no_replace: bool) -> AxResult {
         if old == "/" || new == "/" { return Err(LinuxError::EBUSY.into()); }
         if under(new, old) { return Err(AxError::InvalidInput); }
         if !self.is_dir(parent_of(new)) {
@@ -2224,6 +2252,9 @@ impl FileSystem {
         }
         let mut g = self.overlay().lock();
         if !g.dirs.contains(old) { return Err(AxError::NotFound); }
+        if no_replace && (g.has_entry(new) || lower_dst && !g.removed.contains(new)) {
+            return Err(AxError::AlreadyExists);
+        }
         if g.special.contains_key(new) || g.files.contains_key(new) || g.symlinks.contains_key(new)
             || (lower_dst && !g.removed.contains(new) && dst_entries.is_none()) {
             return Err(AxError::NotADirectory);
@@ -2249,6 +2280,35 @@ impl FileSystem {
         Ok(())
     }
 
+    /// Swap overlay directory entries and any descendants under one namespace lock.
+    /// The caller holds the filesystem attribute lock across both permission checks.
+    pub fn exchange(&self, left: &str, right: &str) -> AxResult {
+        if left == "/" || right == "/" { return Err(LinuxError::EBUSY.into()); }
+        if under(left, right) || under(right, left) { return Err(AxError::InvalidInput); }
+        for path in [left, right] {
+            if self.base_metadata(path).is_some_and(|meta| meta.is_dir) {
+                // The read-only backing tree cannot follow an exchanged directory.
+                return Err(LinuxError::EXDEV.into());
+            }
+            // Pin any backing regular inode to its original disk location.
+            if self.read_link(path).is_none() { self.open_file(path); }
+        }
+        let mut fs = self.overlay().lock();
+        if !fs.has_entry(left) || !fs.has_entry(right) {
+            return Err(AxError::InvalidInput);
+        }
+        exchange_dir_entries(&mut fs.files, left, right);
+        exchange_dir_entries(&mut fs.special, left, right);
+        exchange_dir_entries(&mut fs.symlinks, left, right);
+        exchange_dir_entries(&mut fs.dir_flags, left, right);
+        exchange_dir_entries(&mut fs.modes, left, right);
+        exchange_dir_entries(&mut fs.owners, left, right);
+        exchange_dir_entries(&mut fs.path_times, left, right);
+        exchange_dir_names(&mut fs.dirs, left, right);
+        exchange_dir_names(&mut fs.removed, left, right);
+        Ok(())
+    }
+
     fn pin_disk_hardlink(&self, path: &str) {
         if self.base_metadata(path).is_some_and(|m| !m.is_dir && m.nlink > 1)
             && self.read_link(path).is_none()
@@ -2257,12 +2317,16 @@ impl FileSystem {
         }
     }
 
-    pub fn rename(&self, old: &str, new: &str) -> bool {
+    pub fn rename(&self, old: &str, new: &str, no_replace: bool) -> AxResult {
         self.pin_disk_hardlink(new);
+        let lower_target = self.base_metadata(new);
         {
             let mut fs = self.overlay().lock();
             if let Some(node) = fs.special.get(old).cloned() {
-                if fs.special.get(new).is_some_and(|other| Arc::ptr_eq(&node, other)) { return true; }
+                if no_replace && (fs.has_entry(new) || lower_target.is_some() && !fs.removed.contains(new)) {
+                    return Err(AxError::AlreadyExists);
+                }
+                if fs.special.get(new).is_some_and(|other| Arc::ptr_eq(&node, other)) { return Ok(()); }
                 fs.special.remove(old);
                 if let Some(dest) = fs.special.insert(new.into(), node) {
                     dest.links.fetch_sub(1, Ordering::Relaxed);
@@ -2273,14 +2337,14 @@ impl FileSystem {
                 fs.owners.remove(new);
                 fs.removed.remove(new);
                 fs.removed.insert(old.into());
-                return true;
+                return Ok(());
             }
         }
         if !self.is_dir(parent_of(new)) {
-            return false;
+            return Err(AxError::Io);
         }
         let old_is_ext4 = self.base_metadata(old).is_some();
-        let new_is_base_dir = self.base_metadata(new).is_some_and(|meta| meta.is_dir);
+        let new_is_base_dir = lower_target.as_ref().is_some_and(|meta| meta.is_dir);
         let source = if self.read_link(old).is_some() {
             None
         } else {
@@ -2288,10 +2352,13 @@ impl FileSystem {
         };
 
         let mut overlay = self.overlay().lock();
+        if no_replace && (overlay.has_entry(new) || lower_target.is_some() && !overlay.removed.contains(new)) {
+            return Err(AxError::AlreadyExists);
+        }
         if overlay.dirs.contains(new)
             || (new_is_base_dir && !overlay.files.contains_key(new) && !overlay.symlinks.contains_key(new))
         {
-            return false;
+            return Err(AxError::Io);
         }
         if let Some(file) = source {
             if !overlay
@@ -2299,14 +2366,14 @@ impl FileSystem {
                 .get(old)
                 .is_some_and(|entry| entry.same_file(&file))
             {
-                return false;
+                return Err(AxError::Io);
             }
             if overlay
                 .files
                 .get(new)
                 .is_some_and(|entry| entry.same_file(&file))
             {
-                return true;
+                return Ok(());
             }
             overlay.files.remove(old);
             if let Some(replaced) = overlay.files.insert(new.to_string(), file) {
@@ -2321,7 +2388,7 @@ impl FileSystem {
             if let Some(node) = overlay.special.remove(new) { node.links.fetch_sub(1, Ordering::Relaxed); }
             overlay.symlinks.insert(new.to_string(), target);
         } else {
-            return false;
+            return Err(AxError::Io);
         }
         overlay.modes.remove(old);
         overlay.modes.remove(new);
@@ -2331,7 +2398,7 @@ impl FileSystem {
         if old_is_ext4 {
             overlay.removed.insert(old.to_string());
         }
-        true
+        Ok(())
     }
 
     /// Return `(name, is_dir)` entries, excluding "." and "..".
