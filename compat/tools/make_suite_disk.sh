@@ -90,6 +90,13 @@ fi
 # Some suite releases stage only *.sh from scripts/unixbench.
 for abi in glibc musl; do
     dest="$workdir/mnt/$abi"
+    if [[ -f "$dest/multi.sh" ]]; then
+        # looper executes multi.sh directly. Older suites may omit its worker.
+        sudo chmod a+x "$dest/multi.sh"
+        if [[ -f "$dest/tst.sh" ]]; then
+            sudo chmod a+x "$dest/tst.sh"
+        fi
+    fi
     if [[ -f "$dest/multi.sh" && ! -f "$dest/sort.src" ]]; then
         sudo install -m 0644 "$TESTSUITS_DIR/scripts/unixbench/sort.src" "$dest/sort.src"
     fi
