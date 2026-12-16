@@ -5,7 +5,9 @@ import hashlib
 import re
 import runpy
 import tempfile
+from decimal import Decimal
 from pathlib import Path
+from statistics import median
 
 ROOT = Path(__file__).resolve().parent
 EVIDENCE = ROOT / "evidence"
@@ -22,7 +24,81 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def check_run(path, suites, status):
+SLEEP_PLAN = [(1000, 500), (2000, 500), (5000, 300), (10000, 100),
+              (25000, 50), (100000, 10), (1000000, 2)]
+
+
+def sleep_samples(text, label):
+    """Pair each requested duration with its own median and verdict."""
+    chunks = text.split("nanosleep() sleeping for ")[1:]
+    values = []
+    require(len(chunks) == len(SLEEP_PLAN), label + " duration count")
+    for chunk, (us, n) in zip(chunks, SLEEP_PLAN):
+        require(chunk.startswith(f"{us}us {n} iterations,"), label + f" expected {us}us x {n}")
+        med = re.findall(r"median (\d+)us", chunk)
+        results = re.findall(r"^tst_timer_test\.c:\d+: (TPASS|TFAIL): (.+)$", chunk, re.M)
+        require(len(med) == len(results) == 1, label + " missing or repeated median/verdict")
+        verdict, msg = results[0]
+        if verdict == "TPASS":
+            require(msg == "Measured times are within thresholds", label + " unexpected verdict")
+        values.append((int(med[0]), verdict))
+    return values
+
+
+def check_assertions(block, name, label):
+    """Frozen 20240524 LTP output. Ignore changing PIDs, not assertion identities."""
+    passed = re.findall(r"^(\w+)\.c:\d+: TPASS: (.+)$", block, re.M)
+    source = "tst_timer_test" if name == "nanosleep01" else name
+    require(len(passed) == block.count("TPASS:") == LTP[name]
+            and all(src == source for src, _ in passed), label + " assertion count/source")
+    msgs = [msg for _, msg in passed]
+    if name == "fork01":
+        require(msgs[0] == "correct child status returned 42"
+                and re.fullmatch(r"child_pid == pid \([1-9]\d*\)", msgs[1]), label + " child")
+    elif name == "waitid10":
+        require(msgs[0] == "waitid(P_ALL, 0, infop, WEXITED) passed"
+                and re.fullmatch(r"infop->si_pid == pidchild \([1-9]\d*\)", msgs[1])
+                and msgs[2:] == ["infop->si_status == SIGFPE (8)", "infop->si_signo == SIGCHLD (17)",
+                                 "infop->si_code == CLD_DUMPED (3)"], label + " siginfo")
+    elif name == "clock_nanosleep04":
+        events = re.findall(r"^clock_nanosleep04\.c:\d+: (?:TINFO: Testing variant|TPASS): (.+)$",
+                            block, re.M)
+        clocks = ["clock_nanosleep(2) passed for clock CLOCK_" + c for c in ("MONOTONIC", "REALTIME")]
+        require(events == ["vDSO or syscall with libc spec", *clocks,
+                           "syscall with old kernel spec", *clocks], label + " clock variants")
+    elif name == "setitimer01":
+        setup = ["sys_setitimer(tc->which, value, NULL) passed",
+                 "sys_setitimer(tc->which, value, ovalue) passed",
+                 "ovalue->it_interval.tv_sec == time_sec (19)",
+                 "ovalue->it_interval.tv_usec == time_usec (30000)"]
+        for i, sig in enumerate(("SIGALRM", "SIGVTALRM", "SIGPROF")):
+            require(msgs[6*i:6*i+6] == [*setup, setup[0], "Child received signal: " + sig],
+                    label + " " + sig)
+    elif name == "nanosleep01":
+        require(all(v == "TPASS" for _, v in sleep_samples(block, label)), label + " timing")
+
+
+def check_identity(text, la, suites):
+    arch, runner = ("loongarch64", "LoongArch64") if la else ("riscv64", "RV64")
+    require(re.findall(r"^arch = (.*)$", text, re.M) == [arch], "wrong or missing boot architecture")
+    # Tie each declaration to its own first group, not just to two lines anywhere in the log.
+    actual = [line for line in text.splitlines() if "original disk suite" in line
+              or line.startswith("#### OS COMP TEST GROUP ")]
+    expected = []
+    for abi in ("glibc", "musl"):
+        expected.append(f'[test_runner] {runner} original disk suite ABI={abi} '
+                        f'filter=Some("{",".join(suites)}")')
+        for suite in suites:
+            # netperf prints nested runner and disk-script group banners.
+            for event in ("START", "END"):
+                expected += [f"#### OS COMP TEST GROUP {event} {suite}-{abi} ####"] * (
+                    2 if suite == "netperf" else 1)
+    require(actual == expected, "architecture, ABI, suite filter or group sequence")
+    require(text.count("[test_runner] all suites completed.") == 1
+            and text.count("[reaper] final sweep:") == 1, "missing or repeated termination")
+
+
+def check_run(path, suites, status, *, la):
     """Require the frozen plan, assertion counts, host and guest termination."""
     require(status == 0, f"host exit {status}")
     text = (path / "serial.log").read_text(encoding="utf-8")
@@ -30,8 +106,7 @@ def check_run(path, suites, status):
     require("ext4 mounted successfully" in text and "PID 1 ready" in text, "root or init")
     require(not re.search(r"\b(TFAIL|TBROK|TWARN|TCONF):|panicked at|cleanup incomplete", text),
             "negative guest verdict")
-    markers = re.findall(r"#### OS COMP TEST GROUP (START|END) (\S+) ####", text)
-    expected = []
+    check_identity(text, la, suites)
     for abi in ("glibc", "musl"):
         data = report(abi, [path], multi_abi=True)
         run = data["runs"][0]
@@ -41,9 +116,6 @@ def check_run(path, suites, status):
         for suite in suites:
             key = f"{suite}-{abi}"
             group = data["groups"][key]
-            # Netperf has nested runner and disk-script banners.
-            n = 2 if suite == "netperf" else 1
-            expected += [("START", key)] * n + [("END", key)] * n
             cases = group["cases"]
             plan = {"basic": BASIC, "ltp": list(LTP), "netperf": NET}[suite]
             require(list(cases) == plan and group["ended"] and not group["unclosed_runs"], key)
@@ -51,6 +123,10 @@ def check_run(path, suites, status):
                     key + " cleanup")
             if suite == "netperf":
                 require([x["exit_code"] for x in group["shell_exits"]] == [0], key + " shell")
+                segment = text.split("START " + key + " ####")[-1].split("END " + key + " ####")[0]
+                events = re.findall(r"^====== netperf (\S+) (.+) ======$", segment, re.M)
+                require(events == [(n, e) for n in NET for e in ("begin", "end: success")],
+                        key + " network order")
             else:
                 require([c["case"] for c in group["cleanup"]] == plan, key + " cleanup order")
             for name, case in cases.items():
@@ -58,7 +134,6 @@ def check_run(path, suites, status):
                 require(case["status"] == "pass" and len(case["planned"]) == 1
                         and len(case["result_history"]) == 1, label)
                 if suite == "netperf":
-                    require(text.count(f"netperf {name} begin") == 2, label + " begin")
                     continue
                 require(len(case["started"]) == 1 and case["exit_code"] == 0, label + " exit")
                 start, end = case["started"][0]["line"], case["result_history"][0]["line"]
@@ -74,12 +149,89 @@ def check_run(path, suites, status):
                     require(len(runner) == 1 and runner == cleanup and runner[0][0] == name
                             and runner[0][2] == "0" and exit_codes == [(name, "0")],
                             label + " raw exit or session cleanup")
-                    require(case["ltp_result"]["status"] == "pass"
-                            and block.count("TPASS:") == LTP[name], label + " subtests")
+                    require(case["ltp_result"]["status"] == "pass", label + " subtests")
+                    check_assertions(block, name, label)
                     counts = re.findall(r"^(passed|failed|broken|skipped|warnings)\s+(\d+)$", block, re.M)
                     require(counts == [("passed", str(LTP[name])), ("failed", "0"), ("broken", "0"),
                                        ("skipped", "0"), ("warnings", "0")], label + " summary")
-    require(markers == expected, "unexpected or incomplete group sequence")
+
+
+def table(markdown, header):
+    lines = markdown.split("| " + header + " |", 1)[1].splitlines()[2:]
+    rows = []
+    for line in lines:
+        if not line.startswith("|"):
+            break
+        rows.append([cell.strip() for cell in line.strip("|").split("|")])
+    require(len(rows) == 7, header + " table")
+    return rows
+
+
+def check_history(logs):
+    """Recompute the data behind figures 9 and 14, including failed observations."""
+    doc = (ROOT / "design-report.md").read_text(encoding="utf-8")
+    rows = table(doc, "请求 ms")
+    for col, key in enumerate(("rv-period", "la-period", "la-rearm"), 2):
+        observed = sleep_samples(logs[key], key)
+        for i, (us, verdict) in enumerate(observed):
+            row = rows[i]
+            require((int(row[0]) * 1000, int(row[1])) == SLEEP_PLAN[i]
+                    and Decimal(row[col]) * 1000 == us
+                    and verdict == ("TPASS" if col == 2 else row[col + 2]), key + " table mismatch")
+        print("SLEEP", key, sum(v == "TPASS" for _, v in observed), "/ 7")
+    first = logs["la-first"]
+    require("[SUITE-CASE-START] setitimer01" in first and "[SUITE-CASE] setitimer01" not in first
+            and "final sweep" not in first, "la-first timeout evidence")
+    print("TIMEOUT (recorded failure) la-first setitimer01")
+
+    rows = table(doc, "测点")
+    labels = ["readers", "re-readers", "random readers", "reverse readers",
+              "stride readers", "freaders", "pread readers"]
+    names = ["顺序读", "重读", "随机读", "逆序读", "跨步读", "fread", "pread"]
+    require([row[0] for row in rows] == names, "iozone labels")
+    for col, abi in ((1, "glibc"), (4, "musl")):
+        series = {}
+        for version in ("baseline", "candidate"):
+            for run in (1, 2):
+                text = logs[f"io-{version}-{run}"]
+                section = text.split("START iozone-" + abi)[1].split("END iozone-" + abi)[0]
+                groups = re.findall(r"Parent sees throughput for\s+4 (.*?)\s*=\s*([\d.]+) kB/sec\n"
+                                    r"[^\n]*\n\s*Max throughput per process\s*=\s*([\d.]+) kB/sec",
+                                    section)
+                reads = [(label, Decimal(total), Decimal(peak))
+                         for label, total, peak in groups if label in labels]
+                require([r[0] for r in reads] == labels, abi + " missing iozone measurement")
+                series[version, run] = reads
+        changes = []
+        for i, row in enumerate(rows):
+            def pair(field):
+                return [median(series[v, r][i][field] for r in (1, 2))
+                        for v in ("baseline", "candidate")]
+            before, after = pair(2)
+            pct = (after / before - 1) * 100
+            require([before, after] == [Decimal(n) for n in row[col:col+2]]
+                    and round(pct, 2) == Decimal(row[col+2].removesuffix("%")), abi + " " + row[0])
+            changes.append(pct)
+            if abi == "musl" and labels[i] in ("re-readers", "freaders"):
+                a, b = pair(1)
+                print("PARENT", abi, labels[i], f"{(b/a-1)*100:+.2f}%")
+        print("IOZONE", abi, "median of 7 peak changes", f"{median(changes):+.2f}%")
+
+
+def check_excerpts():
+    # These files contain selections, not full test sequences.
+    found = set()
+    with (EVIDENCE / "excerpts.tsv").open(encoding="utf-8") as f:
+        for row in csv.DictReader(f, delimiter="\t"):
+            name = row["file"]
+            require(name in ("applications.txt", "vm-wait.txt") and name not in found, "excerpt ID")
+            found.add(name)
+            data = (EVIDENCE / name).read_bytes().replace(b"\r\n", b"\n")
+            require(hashlib.sha256(data).hexdigest() == row["text_sha256"]
+                    and len(re.findall(rb"^serial\.sha256  [0-9a-f]{64}$", data, re.M))
+                    == int(row["sources"]), name + " excerpt")
+            print("EXCERPT (digest only)", name)
+    require(len(found) == 2, "missing excerpt")
 
 
 def digests(path):
@@ -97,7 +249,7 @@ def main():
         expected = [rows["la-ltp"][k] for k in ("kernel_in", "disk_in")]
         for phase in ("input", "output"):
             require(digests(path / f"{phase}.sha256") == expected, phase + " identity mismatch")
-        check_run(path, ["ltp"], int((path / "host-status.txt").read_text()))
+        check_run(path, ["ltp"], int((path / "host-status.txt").read_text()), la=True)
         print("PASS D la-ltp: 2 x 5 cases, 2 x 36 assertions")
         return
 
@@ -107,6 +259,7 @@ def main():
                             "rv-period", "io-baseline-1", "io-baseline-2",
                             "io-candidate-1", "io-candidate-2"}
     require(set(rows) == required, "archive inventory")
+    history = {}
     for name, row in rows.items():
         log = (EVIDENCE / f"{name}.txt").read_bytes().replace(b"\r\n", b"\n")
         require(hashlib.sha256(log).hexdigest() == row["text_sha256"], name + " serial")
@@ -115,7 +268,7 @@ def main():
         if name in good:
             with tempfile.TemporaryDirectory() as tmp:
                 (Path(tmp) / "serial.log").write_bytes(log)
-                check_run(Path(tmp), good[name], int(row["host"]))
+                check_run(Path(tmp), good[name], int(row["host"]), la=name.startswith("la-"))
             print("PASS", name)
         elif name in ("la-net", "la-net-musl"):
             abi = "musl" if name.endswith("musl") else "glibc"
@@ -124,7 +277,12 @@ def main():
                     and b"final sweep" not in log, name + " timeout evidence")
             print("TIMEOUT (recorded failure)", name)
         else:
-            print("DIGEST ONLY", name)
+            require(row["host"] == ("124" if name == "la-first" else "0"), name + " host")
+            history[name] = log.decode("utf-8")
+            if name != "la-first":
+                require("1 pcb(s) left in table (init included)" in history[name], name + " final sweep")
+    check_history(history)
+    check_excerpts()
     print("Archive consistent. This does not certify a new kernel run.")
 
 

@@ -82,7 +82,7 @@ class Figure:
 
 
 def architecture():
-    f = Figure(1, "两种陷入入口，共用一套 Linux ABI", "AlvenXOS   /   ec337ec", 773)
+    f = Figure(1, "两种陷入入口，共享系统调用分派", "AlvenXOS   /   ec337ec", 773)
     for y, label in [(148, "用户态"), (259, "内核态"), (370, "内核入口"),
                      (481, "内核服务"), (607, "支撑模块"), (719, "平台与设备")]:
         f.text(31, y, label, 22, MUTED, True, "l")

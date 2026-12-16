@@ -86,7 +86,9 @@ AlvenXOS 在 ArceOS 上为 RV64 和 LoongArch64 实现 Linux 用户程序运行�
 
 #### 创建子任务时，哪些资源能够共享
 
-[`sys_clone`](../../compat/oscomp-runner/src/syscall.rs#L969)先筛掉冲突标志。`CLONE_THREAD` 要求 `CLONE_SIGHAND`，后者要求 `CLONE_VM`。因此可以有共享地址空间但不同组的两个进程。组标志决定身份，地址空间标志决定页表归属。当前进程数限制比较的是管理器总数与调用者限额，达到上限返回 `EAGAIN`，按真实用户分别计数仍需验证。
+[`sys_clone`](../../compat/oscomp-runner/src/syscall.rs#L980)先读调用者的 `RLIMIT_NPROC` 软限额，并与进程管理器中的总数比较。若已达到有限上限，即使标志组合也有错，调用者首先看到的仍是 `EAGAIN`。这里计的是管理器总数，不能据此推断已按真实用户分别限额。
+
+通过限额检查后才[检查标志](../../compat/oscomp-runner/src/syscall.rs#L1001)。`CLONE_THREAD` 要求 `CLONE_SIGHAND`，后者要求 `CLONE_VM`。反过来，两个任务可以共享地址空间却分属不同线程组。判断子任务能否修改父任务的内存，需要查页表归属，单看组号不够。
 
 - **独立地址空间。** [`sys_fork_with_stack`](../../compat/oscomp-runner/src/syscall.rs#L796)新建页表，普通区间交给写时复制，信号跳板与陷入上下文另行准备。子帧从父帧复制，将返回槽清零，按请求替换栈指针和 TLS。父侧收到子任务标识。两边从同一条调用后的 PC 继续，返回值决定执行哪个分支。
 - **共享地址空间。** [线程创建路径](../../compat/oscomp-runner/src/syscall.rs#L1037)在保留区为新现场单独分配 4 KiB 页，不设置用户访问位。即使多个线程同时阻塞，恢复时也各自取回自己的寄存器。`CLONE_FILES`、`CLONE_FS` 分别控制文件表和文件系统上下文的共享，信号处理表可共享，掩码另行复制，待处理信号从空集合开始。
@@ -96,7 +98,11 @@ AlvenXOS 在 ArceOS 上为 RV64 和 LoongArch64 实现 Linux 用户程序运行�
 
 调用者的路径、参数、环境仍在旧地址空间，必须先读完。然后 [`replace_process_image`](../../compat/oscomp-runner/src/syscall.rs#L1548)在新地址空间映射主程序、用户栈和可选的动态解释器。存在 `PT_INTERP` 时初始 PC 指向解释器，辅助向量 `AT_ENTRY` 仍指向主程序入口。这样解释器可以从栈中恢复主程序的装载信息。设计代价是切换前需同时持有两套地址空间。换来的好处是解释器打不开、ELF 校验失败或新栈分配失败时，原调用者仍有可返回的寄存器和映射。
 
-新帧写入成功后，[提交路径](../../compat/oscomp-runner/src/syscall.rs#L1641)清理旧的健壮锁状态，在 PCB 锁内替换地址空间、页表根和堆边界，分离共享文件表后关闭带 `CLOEXEC` 的描述符。信号动作重置，原来忽略的信号继续忽略。释放 `vfork` 等待者后，当前任务直接通过新现场返回用户态。多线程进程执行 `execve` 时兄弟线程的终止次序仍需定向测试。另一个具体边界在 [`build_initial_stack`](../../compat/oscomp-runner/src/syscall.rs#L1247)，D 的该路径仍把 `riscv64` 写到 `AT_PLATFORM` 指向的字符串中。验证龙芯时应让被替换后的进程直接读辅助向量，单凭解释器启动不能证明该字段正确。
+新帧写入成功后，[提交路径](../../compat/oscomp-runner/src/syscall.rs#L1641)清理旧的健壮锁状态，在 PCB 锁内替换地址空间、页表根和堆边界，分离共享文件表后关闭带 `CLOEXEC` 的描述符。信号动作重置，原来忽略的信号继续忽略。释放 `vfork` 等待者后，当前任务直接通过新现场返回用户态。
+
+**多线程换装的边界。** 这条路径可以确认当前 PCB 换了映像，尚未证实同组其他线程会终止并被回收。最小反例应让两个线程共享映射和文件表，由非组长线程执行 `execve`。让组长持续通过管道写入序号，在新映像启动后核对是否还有新的写入，同时比对 TID、TGID、两个分别带和不带 `CLOEXEC` 的描述符，以及旧映射的最后一个引用何时释放。
+
+另一个具体边界在 [`build_initial_stack`](../../compat/oscomp-runner/src/syscall.rs#L1247)，D 的该路径仍把 `riscv64` 写到 `AT_PLATFORM` 指向的字符串中。验证龙芯时应让被替换后的进程直接读辅助向量，单凭解释器启动不能证明该字段正确。
 
 #### 从线程退出到父进程取走结果
 
@@ -163,7 +169,9 @@ AlvenXOS 在 ArceOS 上为 RV64 和 LoongArch64 实现 Linux 用户程序运行�
 
 **图 4　私有可写页的两次映射状态。** 展示父子都仍持有旧页时的一次成功写故障。区域中的写权限不随 PTE 降权而消失。
 
-设一页逻辑上允许私有写，父 PTE 原来可写。内核先对父页去掉写位，给子进程安装同帧的不可写 PTE，随后登记子页引用及双方 COW 标记。每建成一页即完成该页计数，后续页面安装失败时，已建立的子映射仍有对应的释放依据。逻辑上原本只读的私有页也可共享帧，但写故障不能越过区域权限。
+**一次映射失败会改变父进程吗？** 对一个尚未标记 COW 的私有可写驻留页，[建表路径](../../arceos/modules/axmm/src/aspace.rs#L797)先撤去父 PTE 的写权限，立即登记父页 COW，再尝试将同一帧以不可写方式映射给子进程。子页映射成功后才登记继承页、增加共享帧引用并标记子页。逐页计数使已建成的映射在后续页失败时仍有对应的释放依据。
+
+按这段源码推导，若父页降权成功而当前子页映射失败，父页可能已带 COW 标记，子页尚未取得帧引用。此后父进程的合法写入仍可能触发一次复制。判断是否误拒绝写入，要看区域的逻辑权限与故障处理结果，不能只看 PTE 的写位。逻辑上原本只读的页即使带标记也不能借机获得写权限。此失败路径尚未用分配故障注入验证。
 
 [写故障处理](../../arceos/modules/axmm/src/aspace.rs#L1172)要求地址有效、页有 COW 标记且区域允许写入。满足这些条件时按以下顺序处理。
 
@@ -496,21 +504,39 @@ D 的原盘两次龙芯串口都显示首项指向 `127.0.0.1`，服务端端口
 python3 -B docs/contest/verify_evidence.py
 ```
 
-[复核程序](verify_evidence.py)读取[批次清单](evidence/runs.tsv)，比较 14 份文本的 SHA-256 与记录的前后输入摘要。对 D 的两个 basic 批次、RV64 五项加网络、龙芯五项调用[仓库报告器](../../compat/tools/rv64-suite-report.py)，再核对选例、组尾、退出、清场和终场。龙芯两个网络批次应显示 `TIMEOUT (recorded failure)`，其余历史批次只校验归档一致性。**离线程序返回 0 表示记录符合所列状态，包含两项已知超时。** 单次新运行用下面的 `--la-ltp` 模式，任何超时均拒绝通过。
+[复核程序](verify_evidence.py)读取[批次清单](evidence/runs.tsv)，比较 14 份文本的 SHA-256 与记录的前后输入摘要。对 D 的两个 basic 批次、RV64 五项加网络、龙芯五项调用[仓库报告器](../../compat/tools/rv64-suite-report.py)，再核对选例、组尾、退出、清场和终场。**离线程序返回 0 表示归档与报告相符。** 输出保留三次宿主超时，包括 D 的两个龙芯网络批次和 C 初版的 `setitimer01` 停点。 单次新运行用下面的 `--la-ltp` 模式，任何超时均拒绝通过。
 
 - [RV64 basic](evidence/rv-basic.txt) 与[龙芯 basic](evidence/la-basic.txt)各自要求两个目录按 [32 项清单](../../compat/tools/arch-baseline.tsv)执行，不能用重复完成的同名项凑数。
-- [RV64 定向与网络](evidence/rv-ltp-net.txt)和[龙芯定向](evidence/la-ltp.txt)各有两组 LTP。每组的五个 ELF 分别产生 2、5、4、18、7 条 TPASS。逐例检查启动、子断言计数、零失败摘要、原始退出及结构化结果，核对同一 session 的两条清场记录。测试程序采用[随盘结束格式](../../compat/oscomp-runner/src/test_runner.rs#L229)，`FAIL LTP CASE … : 0` 中末尾的 0 是退出码。只搜索 FAIL 字样会误报，反过来只查 0 会漏掉子断言失败。
+- [RV64 定向与网络](evidence/rv-ltp-net.txt)和[龙芯定向](evidence/la-ltp.txt)各有两组 LTP。每组的五个 ELF 分别产生 2、5、4、18、7 条 TPASS。先核对启动架构和两次 runner 声明中的架构、ABI、选集与组次序。逐例检查启动、断言内容与数量、零失败摘要、原始退出及结构化结果，并核对同一 session 的两条清场记录。测试程序采用[随盘结束格式](../../compat/oscomp-runner/src/test_runner.rs#L229)，`FAIL LTP CASE … : 0` 中末尾的 0 是退出码。只搜索 FAIL 字样会误报，反过来只查 0 会漏掉子断言失败。
 - netperf 由原脚本整组启动，外层 runner 和内层脚本各有一对组标记。五项分别要求开始和成功结束，退出与清场只记录到脚本组一级。[龙芯 glibc](evidence/la-net.txt)和[龙芯 musl](evidence/la-net-musl.txt)都停在首项，因而不能报告后四项成功或失败。
-- 校验器不能证明文件取自某台真实机器，也不校验所有输出的语义。审阅者可将完整串口逐行对照子断言、盘上程序与源代码。脱敏方法和未随仓库提供的输入见[证据附录](appendix.md)。
+- 其余 8 份串口用于复核第 3.6 节的四轮 I/O 和第 6.1 节的睡眠对照。程序按测点名称配对父进程合计与单进程最高值，重算两版中位数和变化率。睡眠数据按请求时长、样本数、中位数和判据配对。两份[专项摘录](evidence/excerpts.tsv)只核对摘要和来源数量。脱敏步骤见[附录 9.2](appendix.md)。
+
+**验收反例。** 保留龙芯输入清单，把串口替换成删去网络组的 RV64 记录，两端仍各有五项 LTP。只数用例会误判。另一个反例是把 `fork01` 的 PID 断言替换为第二条退出值断言，TPASS 总数仍为 2。当前程序拒绝这两种输入。相反，`nanosleep01` 的七档可合法打印同一句成功信息，需要逐档对应。程序检查日志中的可见判据。审阅者仍需从可信批次取得输入摘要、宿主退出和串口，以确认三者来自同一次运行。
 
 #### 准备与记录环境
 
 D 的构建记录为 Linux x86_64、Rust `nightly-2025-05-20`、`rustc 1.89.0-nightly (60dabef95 2025-05-19)`、LLVM 20.1.5、QEMU 10.0.2。先按[仓库说明](../../README.md)准备两个裸机目标、交叉工具及离线依赖。[tools/Dockerfile](../../tools/Dockerfile) 采用 QEMU 7.0.0，[arceos/Dockerfile](../../arceos/Dockerfile) 采用 9.2.4。要和本次归档对照，需要另行提供 10.0.2 的两个系统模拟器和配套固件目录。二进制版本字符串相同仍可能有构建选项差异，保留二进制与固件摘要。当前未交付等价容器镜像。
 
-以下三段命令在**同一个 Bash 会话**中依次执行。先在文档分支根目录记录复核程序的绝对路径，再切换到 D 的独立干净检出。预先设置 `D_SRC`、`QEMU_DATA` 和两个复合盘变量 `FS_IMG_RV`、`FS_IMG_LA` 为绝对路径。复合盘第一分区为 EXT4，第二分区为 FAT16，散列见附录 9.1。[制盘工具](../../compat/tools/make_suite_disk.sh)可用于准备介质，重新制作的盘必须重新计算身份。仅有裸 EXT4 时先补齐介质。
+**先确认测试盘的布局。** D 使用的第一分区是 [pre-20250615 发布资产](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)解压后的 4 GiB EXT4。第二分区是本队的 16 MiB FAT16，供挂载测试访问 `/dev/vda2`。[开发盘工具](../../compat/tools/make_suite_disk.sh#L74)另制 1 GiB 裸 EXT4 并修正 UnixBench 输入。直接用它替换原盘会同时改变挂载条件和脚本权限。
+
+从[原仓库指定的资产](../../Makefile#L19)取得 `sdcard-rv.img.xz` 和 `sdcard-la.img.xz`。将 `MEDIA` 设为两份文件所在目录的绝对路径。在文档分支根目录运行以下命令，输出到支持硬链接的新临时目录。已有复合盘时可跳过，直接指定 `FS_IMG_RV` 和 `FS_IMG_LA`。复合盘和工具链的 SHA-256 见附录 9.1。
 
 ```bash
 set -euo pipefail
+disks=$(mktemp -d)
+FS_IMG_RV="$disks/rv.img"
+FS_IMG_LA="$disks/la.img"
+python3 -B docs/contest/compose_media.py rv "${MEDIA:?}/sdcard-rv.img.xz" -o "$FS_IMG_RV"
+python3 -B docs/contest/compose_media.py la "$MEDIA/sdcard-la.img.xz" -o "$FS_IMG_LA"
+```
+
+[合盘程序](compose_media.py)也可直接读取解压后的裸盘。它校验原分区字节、生成的 FAT16 种子与整盘回读摘要，拒绝覆盖现有文件。只核对内容时用 `--check` 替代 `-o 输出文件`，无需挂载或管理员权限。
+
+以下三段命令在**同一个 Bash 会话**中依次执行。先在文档分支根目录记录复核程序的绝对路径，再切换到 D 的独立干净检出。将 `D_SRC`、`QEMU_DATA` 和两个复合盘变量设为绝对路径。请在 PATH 中优先放置两份已核验的模拟器。
+
+```bash
+set -euo pipefail
+unset GIT_DIR GIT_WORK_TREE
 verify="$PWD/docs/contest/verify_evidence.py"
 test -r "$verify"
 cd "${D_SRC:?set D_SRC to the clean kernel checkout}"
@@ -521,7 +547,7 @@ test -r "${FS_IMG_RV:?}"
 test -r "${FS_IMG_LA:?}"
 test -d "${QEMU_DATA:?}"
 export FS_IMG_RV FS_IMG_LA QEMU_DATA
-export RUSTUP_TOOLCHAIN=nightly-2025-05-20 CARGO_NET_OFFLINE=true
+export RUSTUP_TOOLCHAIN=nightly-2025-05-20 CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=10
 export QEMU_BIN_RV QEMU_BIN_LA
 QEMU_BIN_RV=$(command -v qemu-system-riscv64)
 QEMU_BIN_LA=$(command -v qemu-system-loongarch64)
@@ -533,6 +559,10 @@ test "$(rustc -Vv | awk '/^commit-hash:/ {print $2}')" = 60dabef95a3de3ec974dcb5
 rv=d6cc78e723533edacdf09e3133bebdd97e0c763c00bd57547daa0b8b4549a7ed
 la=9b6ad5b4faa5f19313fac5d029f1ba6289252206568068e62d5b1c1cd6c2bbf7
 printf '%s  %s\n' "$rv" "$FS_IMG_RV" "$la" "$FS_IMG_LA" | sha256sum -c -
+test ! -e disk.img
+test ! -e disk-la-extra.img
+unset BUS LOG MODE SMP APP_FEATURES APP_DEFAULT_FEATURES AUX_IMG
+unset ALVENX_LIBCTEST_PHASE ALVENX_LIBCTEST_AFTER ALVENX_LMBENCH_TIMEOUT
 unset RUNNER_ONLY ALVENX_TEST_TRACE ALVENX_TEST_IO
 unset ALVENX_TEST_SUITES ALVENX_TEST_ABI ALVENX_LTP_CASES
 ```
@@ -545,11 +575,16 @@ printf 'defaults=%s\n' "$defaults"
 make -j2 all
 cp kernel-rv kernel-la "$defaults/"
 sha256sum "$defaults"/kernel-* "$QEMU_BIN_RV" "$QEMU_BIN_LA" >"$defaults/build.sha256"
-find "$QEMU_DATA" -type f -exec sha256sum {} + | sort >"$defaults/firmware.sha256"
-TIMEOUT=300 make check-dual-run
+(cd "$QEMU_DATA" && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2) \
+  >"$defaults/firmware.sha256"
+sha256sum "$defaults/firmware.sha256"
+for target in kernel-rv kernel-la; do
+    ALVENX_TEST_ABI=both ALVENX_TEST_SUITES=basic RUNNER_ONLY= make -j2 "$target"
+done
+TIMEOUT=300 compat/tools/check-dual-arch.sh --run --no-build
 ```
 
-[基础组入口](../../compat/tools/check-dual-arch.sh)会重新编译专用内核。记录脚本打印的两个目录及其中的串口、输入输出摘要和宿主状态。默认构建、basic 与下一个专项的内核散列分别核对。实际复现若与原批次的内核字节不同，应先记录差异并单列批次，不沿用已有结论。
+D 的归档先分别编译两个 basic 专用内核，再用[基础组入口](../../compat/tools/check-dual-arch.sh)的 `--no-build` 运行。日常入口 `make check-dual-run` 自带构建步骤。清除 `BUS` 避免覆盖平台默认总线，检查盘文件是为了排除脚本自动附加的辅助盘。记录脚本打印的两个目录及其中的串口、输入输出摘要和宿主状态。默认构建、basic 与下一个专项的内核散列分别核对。实际复现若与原批次的内核字节不同，应先记录差异并单列批次，不沿用已有结论。
 
 #### 龙芯五项的严格验收
 
@@ -577,7 +612,7 @@ cmp "$out/input.sha256" "$out/output.sha256"
 python3 -B "$verify" --la-ltp "$out"
 ```
 
-只有宿主为 0、内核和盘与 D 的专项前后摘要均匹配、两组所选用例实际执行且子判据通过、组标记完整、逐例清场为零、终场只剩 init 时，这个命令才返回成功。记录目录在启动前打印。宿主超时保留 124，缺输入和缺组尾均会使检查失败。比较新构建或新选集时另行标注版本，不要修改历史清单去适应新结果。
+只有宿主为 0、内核和盘与 D 的专项前后摘要均匹配、启动架构与两条 `LoongArch64` 声明一致、选集为 `ltp`、glibc 与 musl 各五例按序执行且符合冻结的子断言、组标记完整、逐例清场为零、终场只剩 init 时，这个命令才返回成功。记录目录在启动前打印。宿主超时保留 124，缺输入和缺组尾均会使检查失败。比较新构建或新选集时另行标注版本，不要修改历史清单去适应新结果。
 
 A 的 RV64 整盘需要另取 A 干净源码，取消全部专项变量，仅显式设置 `ALVENX_TEST_ABI=both`，执行 `make -j2 kernel-rv`，使用默认 BIOS、VirtIO MMIO、受限用户网络、快照及 7,200 秒宿主上限。来宾 Git、core 专用探针与受控介质各需附录注明的额外输入。
 
@@ -600,10 +635,10 @@ python docs/contest/draw_figures.py
 |---|---|---|
 | [ArceOS](https://github.com/arceos-org/arceos) 工作区 0.2.0，[axplat](https://github.com/arceos-org/axplat_crates) RV64 0.4.1、龙芯 0.4.2 | 复用启动、HAL、任务、地址空间与驱动框架。在仓内模块增加页面管理、每核唤醒和龙芯重装等逻辑 | 工作区与上述平台包声明 GPL-3.0-or-later OR Apache-2.0 OR MulanPSL-2.0。工作区版本号不能唯一定位引入提交 |
 | [ext4-view](https://github.com/nicholasbishop/ext4-view-rs) 0.9.3，[包内记录](../../compat/ext4_view/.cargo_vcs_info.json) 为 `0c704fa3eed5f9faa47940f1c1b29e60f066f463` | 读根盘元数据和文件内容，块区域、路径路由与用户态语义由仓库代码接入 | MIT OR Apache-2.0，保留随包许可 |
-| [rsext4](https://github.com/Starry-OS/rsext4) 0.9.2、[fatfs](https://github.com/rafalh/rust-fatfs) 0.4.0 | 分别用于 [ext2 后端](../../compat/oscomp-runner/src/ext2.rs)和 [VFAT 后端](../../compat/oscomp-runner/src/vfat.rs)。与只读 EXT4 根盘区分 | 分别为 Apache-2.0、MIT。核对本地 fatfs 引入点及修改 |
+| [rsext4](https://github.com/Starry-OS/rsext4) 0.9.2、[fatfs](https://github.com/rafalh/rust-fatfs) 0.4.0 | 分别用于 [ext2 后端](../../compat/oscomp-runner/src/ext2.rs)和 [VFAT 后端](../../compat/oscomp-runner/src/vfat.rs)。与只读 EXT4 根盘区分 | 分别为 Apache-2.0、[MIT](../../compat/vendor/fatfs/LICENSE.txt)。runner 直接引用[本地版本](../../compat/oscomp-runner/Cargo.toml#L42) |
 | [virtio-drivers](https://github.com/rcore-os/virtio-drivers) 0.13.0、[smoltcp](https://github.com/smoltcp-rs/smoltcp) 0.12.0 | 复用虚拟设备与网络协议栈。仓内 `compat/virtio-drivers` 0.7.5 在 runner 锁文件列为 `patch.unused`，构建归属按实际解析版本记录 | 分别为 MIT、0BSD。锁文件反映依赖解析，最终链接清单仍待导出 |
 | [musl 1.2.5](../../compat/vendor/musl/README.md)、[glibc locale](../../compat/vendor/glibc-locale/README.md)、[libgcc](../../compat/vendor/libgcc/README.md) | RV64 解释器及四个调度调用的 ABI 补丁、Ubuntu 2.35-0ubuntu3 的 C.UTF-8 数据、交叉工具链展开运行库 | musl 以归档内 COPYRIGHT 为准，主体 MIT。locale 保留 COPYRIGHT 与 LGPL 文本。libgcc 保留 GPLv3 及 GCC Runtime Library Exception，核对实际工具链 |
-| 内存分支 `9bf2827` 提及 xin-os | 需对照引入前后的映射、压缩和回收实现逐项核查 | 内存负责人补仓库地址、提交、复制或借鉴范围、文件内标注与授权。现阶段不能将整段归为本队原创 |
+| 内存分支 `9bf2827` 提及 xin-os | 分支与集成快照的文件对照见下文。零页后端与延迟重定位仍保留同一份内容 | 内存负责人补仓库地址、提交、复制或借鉴范围、文件内标注与授权。现阶段不能将整段归为本队原创 |
 
 ### 三人增量与复核责任
 
@@ -615,6 +650,10 @@ python docs/contest/draw_figures.py
 
 [早期集成提交](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/e3040ac016e6d48212b91a4075ebac7e24c22c6b)记录了内存与 I/O 两条分支作为快照输入的方式。表中列出的是职责及可核对的改动。共享提交、工具生成的提交与本地补丁由对应负责人复核署名，不能仅凭作者字段划分个人贡献。
 
-在仓库起点已能看到多进程运行、写时复制和帧共享。本文以该提交为差异基准。来源与许可证以各组件的原始记录为准，不能将整份本地导入计入个人新增。
+### 从已有代码定位本队改动
+
+- **导入起点。** [首提交的地址空间](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/32cff5e3f6eed5b400d9e148226b0a4e6baaca57/arceos/modules/axmm/src/aspace.rs#L263)已有 `fork_cow_range` 和 `handle_cow_fault`。[同版运行器](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/32cff5e3f6eed5b400d9e148226b0a4e6baaca57/compat/oscomp-runner/src/syscall.rs#L635)已有创建任务、换装和等待路径。早期导入时的 ArceOS 上游提交尚待查证。D 的仓库根未见统一许可证，runner 清单未单列许可，组件声明的适用范围需要逐项核实。
+- **内存输入。** 以首提交为起点，`9bf2827` 新增或修改了 14 个 Rust 文件。按相同路径比较 Git blob，集成快照 `e3040ac` 有 8 个与该分支一致。到 D 仍有 [zero.rs](../../arceos/modules/axmm/src/backend/zero.rs) 和 [lazy_reloc.rs](../../compat/oscomp-runner/src/elf_loader/lazy_reloc.rs) 两个文件一致。这个比较能跟踪仓内沿用关系，外部来源仍需原仓逐文件核对。
+- **文件系统适配。** [引入本地 fatfs](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/9d95cc012622f8e9d4853cd640e29c8f777795a8)后，[`6fdfc04`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/6fdfc049fe2cec74f1c9354a7ac8d2f3f3cf536d)修改了 `dir.rs` 与 `dir_entry.rs`。覆盖已有目标时可沿 [rename_replace](../../compat/vendor/fatfs/src/dir.rs#L418) 追踪目录项替换和属性更新。此处的工作是补充重命名语义，FAT 的基础实现来自原组件。
 
 **工具披露。** OpenAI Codex（基于 GPT-6）参与源码追踪、资料整理、绘图和既有日志的离线复核。成员的历史工具记录、参考文献、输入散列、适用赛规与待验事项见[附录与证据索引](appendix.md)。
