@@ -98,6 +98,25 @@ def check_identity(text, la, suites):
             and text.count("[reaper] final sweep:") == 1, "missing or repeated termination")
 
 
+def check_ltp(lines, name, label):
+    """Validate one runner record, including the framing consumed by the public parser."""
+    require(lines[0] == f"RUN LTP CASE {name}", label + " missing RUN")
+    require(lines.count("Summary:") == 1, label + " summary header")
+    pos = lines.index("Summary:")
+    check_assertions("\n".join(lines[1:pos]), name, label)
+    counts = [line.split() for line in lines[pos+1:pos+6]]
+    require(counts == [["passed", str(LTP[name])], ["failed", "0"], ["broken", "0"],
+                       ["skipped", "0"], ["warnings", "0"]], label + " contiguous summary")
+    # Check raw and structured cleanup against the same session, in order.
+    tail = lines[pos+6:]
+    require(len(tail) == 4, label + " unexpected footer")
+    runner = re.fullmatch(rf"\[test_runner\] {name}: session=(\d+) .*remaining_pcbs=0", tail[0])
+    require(runner and tail[1] == f"[SUITE-CLEANUP] {name} session={runner[1]} remaining=0",
+            label + " session cleanup")
+    require(tail[2:] == [f"FAIL LTP CASE {name} : 0", f"[SUITE-CASE] {name} status=pass exit=0"],
+            label + " raw or structured exit")
+
+
 def check_run(path, suites, status, *, la):
     """Require the frozen plan, assertion counts, host and guest termination."""
     require(status == 0, f"host exit {status}")
@@ -107,6 +126,13 @@ def check_run(path, suites, status, *, la):
     require(not re.search(r"\b(TFAIL|TBROK|TWARN|TCONF):|panicked at|cleanup incomplete", text),
             "negative guest verdict")
     check_identity(text, la, suites)
+    lines = text.split("\n")
+    if "ltp" in suites:
+        markers = [s.strip() for s in lines if s.strip().startswith(
+            ("RUN LTP CASE", "FAIL LTP CASE", "Summary:"))]
+        require(markers == [item for name in LTP for item in
+                            (f"RUN LTP CASE {name}", "Summary:", f"FAIL LTP CASE {name} : 0")] * 2,
+                "extra, missing or reordered LTP markers")
     for abi in ("glibc", "musl"):
         data = report(abi, [path], multi_abi=True)
         run = data["runs"][0]
@@ -140,30 +166,18 @@ def check_run(path, suites, status, *, la):
                 require(group["start"][0]["line"] < start < end < group["end"][0]["line"]
                         < run["runner_completed"]["line"], label + " ordering")
                 if suite == "ltp":
-                    block = "\n".join(text.split("\n")[start:end])
-                    runner = re.findall(r"^\[test_runner\] (\S+): session=(\d+) .*?remaining_pcbs=(\d+)$",
-                                        block, re.M)
-                    cleanup = re.findall(r"^\[SUITE-CLEANUP\] (\S+) session=(\d+) remaining=(\d+)$",
-                                         block, re.M)
-                    exit_codes = re.findall(r"^FAIL LTP CASE (\S+)\s*:\s*(-?\d+)$", block, re.M)
-                    require(len(runner) == 1 and runner == cleanup and runner[0][0] == name
-                            and runner[0][2] == "0" and exit_codes == [(name, "0")],
-                            label + " raw exit or session cleanup")
                     require(case["ltp_result"]["status"] == "pass", label + " subtests")
-                    check_assertions(block, name, label)
-                    counts = re.findall(r"^(passed|failed|broken|skipped|warnings)\s+(\d+)$", block, re.M)
-                    require(counts == [("passed", str(LTP[name])), ("failed", "0"), ("broken", "0"),
-                                       ("skipped", "0"), ("warnings", "0")], label + " summary")
+                    check_ltp(lines[start:end], name, label)
 
 
-def table(markdown, header):
+def table(markdown, header, size=7):
     lines = markdown.split("| " + header + " |", 1)[1].splitlines()[2:]
     rows = []
     for line in lines:
         if not line.startswith("|"):
             break
         rows.append([cell.strip() for cell in line.strip("|").split("|")])
-    require(len(rows) == 7, header + " table")
+    require(len(rows) == size, header + " table")
     return rows
 
 
@@ -196,12 +210,32 @@ def check_history(logs):
                 text = logs[f"io-{version}-{run}"]
                 section = text.split("START iozone-" + abi)[1].split("END iozone-" + abi)[0]
                 groups = re.findall(r"Parent sees throughput for\s+4 (.*?)\s*=\s*([\d.]+) kB/sec\n"
-                                    r"[^\n]*\n\s*Max throughput per process\s*=\s*([\d.]+) kB/sec",
+                                    r"\s*Min throughput per process\s*=\s*([\d.]+) kB/sec\n"
+                                    r"\s*Max throughput per process\s*=\s*([\d.]+) kB/sec",
                                     section)
-                reads = [(label, Decimal(total), Decimal(peak))
-                         for label, total, peak in groups if label in labels]
+                reads = [(label, Decimal(total), Decimal(peak), Decimal(low))
+                         for label, total, low, peak in groups if label in labels]
                 require([r[0] for r in reads] == labels, abi + " missing iozone measurement")
                 series[version, run] = reads
+        def abba(index, field):
+            return [series[key][index][field] for key in (
+                ("baseline", 1), ("candidate", 1), ("candidate", 2), ("baseline", 2))]
+
+        def both_higher(field):
+            return sum(b > a and c > d for a, b, c, d in
+                       (abba(i, field) for i in range(len(labels))))
+
+        positives = (both_higher(2), both_higher(1))
+        require(positives == ((7, 6) if abi == "glibc" else (3, 2)), abi + " paired directions")
+        print("ABBA", abi, "higher in both pairs (peak, total)", positives)
+        if abi == "musl":
+            metrics = [("重读最高", 1, 2), ("重读最低", 1, 3), ("重读合计", 1, 1), ("fread 合计", 5, 1)]
+            for row, (title, index, field) in zip(table(doc, "musl 指标", 4), metrics):
+                a, b, c, d = abba(index, field)
+                ratios = (b/a, c/d, median((b, c))/median((a, d)))
+                require(row[0] == title and list(map(Decimal, row[1:5])) == [a, b, c, d]
+                        and row[5:] == [f"{(r-1)*100:+.2f}%" for r in ratios], title + " paired data")
+
         changes = []
         for i, row in enumerate(rows):
             def pair(field):
@@ -224,18 +258,24 @@ def check_excerpts():
     with (EVIDENCE / "excerpts.tsv").open(encoding="utf-8") as f:
         for row in csv.DictReader(f, delimiter="\t"):
             name = row["file"]
-            require(name in ("applications.txt", "vm-wait.txt") and name not in found, "excerpt ID")
+            require(name in ("applications.txt", "vm-wait.txt", "timer-stop.txt") and name not in found, "excerpt ID")
             found.add(name)
             data = (EVIDENCE / name).read_bytes().replace(b"\r\n", b"\n")
             require(hashlib.sha256(data).hexdigest() == row["text_sha256"]
                     and len(re.findall(rb"^serial\.sha256  [0-9a-f]{64}$", data, re.M))
                     == int(row["sources"]), name + " excerpt")
             print("EXCERPT (digest only)", name)
-    require(len(found) == 2, "missing excerpt")
+    require(len(found) == 3, "missing excerpt")
 
 
 def digests(path):
     return [line.split()[0] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def check_la_ltp(path, expected):
+    for phase in ("input", "output"):
+        require(digests(path / f"{phase}.sha256") == expected, phase + " identity mismatch")
+    check_run(path, ["ltp"], int((path / "host-status.txt").read_text()), la=True)
 
 
 def main():
@@ -243,13 +283,11 @@ def main():
     parser.add_argument("--la-ltp", type=Path, help="new kernel-la + LA disk run directory")
     args = parser.parse_args()
     with (EVIDENCE / "runs.tsv").open(encoding="utf-8") as f:
-        rows = {r["id"]: r for r in csv.DictReader(f, delimiter="\t")}
+        records = list(csv.DictReader(f, delimiter="\t"))
+    rows = {r["id"]: r for r in records}
+    require(len(rows) == len(records), "duplicate archive ID")
     if args.la_ltp:
-        path = args.la_ltp
-        expected = [rows["la-ltp"][k] for k in ("kernel_in", "disk_in")]
-        for phase in ("input", "output"):
-            require(digests(path / f"{phase}.sha256") == expected, phase + " identity mismatch")
-        check_run(path, ["ltp"], int((path / "host-status.txt").read_text()), la=True)
+        check_la_ltp(args.la_ltp, [rows["la-ltp"][k] for k in ("kernel_in", "disk_in")])
         print("PASS D la-ltp: 2 x 5 cases, 2 x 36 assertions")
         return
 

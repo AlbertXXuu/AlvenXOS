@@ -21,7 +21,9 @@
 
 图示依据本队源码及第 3.6、6.1 节的实测表。团队要求从大赛侧栏的优秀作品中参考图文组织方法，并用代码生成图片。OpenAI Codex（基于 GPT-6）据此编写绘图程序、先生成四张 PNG。独审后按团队委托追查系统调用、内存、调度与 I/O 实现，新增十幅图，修订验收命令，整理脱敏串口并用历史正反例复核检查程序。按评审需要编排本地 PDF，核对图表、书签和长散列。按团队反馈，插图采用 AlvenX 图表色板，保留线型与标记形状以区分数据系列。组内复核时可按第 6.3 节重新生成。
 
-本轮复审按团队要求沿用相同的审查标准。Codex 复现了混入异架构串口和重复子断言的误收，随后修订验证程序与图 1，补充页表降权的失败路径及进程换装的待验条件。以原龙芯串口为正例，逐次改变架构、选集、退出、清场或子判据的 25 个反例均被拒绝。还从原输入重建两份复合盘，与留存盘逐字节比对，并复算两张性能表。以上为宿主侧复核，未增加来宾运行样本。
+首轮修订后的复审沿用相同的审查标准。Codex 复现了混入异架构串口和重复子断言的误收，随后修订验证程序与图 1，补充页表降权的失败路径及进程换装的待验条件。以原龙芯串口为正例，逐次改变架构、选集、退出、清场或子判据的 25 个反例均被拒绝。还从原输入重建两份复合盘，与留存盘逐字节比对，并复算两张性能表。以上为宿主侧复核，未增加来宾运行样本。
+
+后续独审要求复核判分标记、配对结果和网络对照。Codex 用原脚本回放三种格式反例，补入可执行回归测试，加入历史内存探针的失败与延后采样，并用原盘 ELF 的调试信息校对龙芯停点。新增内容沿用各自的运行版本与责任人。团队仍需核对个人采纳范围。
 
 依据技术方案第 2 页，Git 提交记录、开发文档、设计文档和答辩 PPT 都要单列工具、模型、场景、产出及交互记录。提交前由三人比对开发记录与实际采纳差异，缺项如实注明。
 
@@ -93,7 +95,7 @@ D 的默认构建 `CARGO_NET_OFFLINE=true make -j2 all` 退出 0。RV64 为 `75f
 
 **完整串口与脱敏文本。** [14 批清单](evidence/runs.tsv)分别记录原始 `serial.log` 的字节散列 `raw_serial_sha256` 和随文发布的 `text_sha256`。原串口用 UTF-8 解码，无效字节用替换字符表示。去掉 ANSI SGR 颜色序列与全部回车符，按换行逐行去掉右侧空白，去掉全文首尾空白并在末尾保留一个 LF。把主机路径 `/home/用户名/work/第一级目录` 替换成 `<WORK>`，再以 UTF-8、LF 保存。按此过程从原件重算，14 份文本的摘要全部相符。
 
-**专项摘录。** [摘录清单](evidence/excerpts.tsv)单独登记两份文本及其来源数。[应用与转储](evidence/applications.txt)取自 5 份串口，依次对应下表 A 的 Git、UnixBench 原盘及开发盘、整盘和龙芯浮点探针。[内存与等待](evidence/vm-wait.txt)取自第 9.3 节的 2 份锁页和 4 份等待记录。每段保留原始串口的 SHA-256 及宿主状态。摘录能定位断言，完整执行次序与未摘录行仍需原件核对。
+**专项摘录。** [摘录清单](evidence/excerpts.tsv)单独登记三份文本及其来源数。[应用与转储](evidence/applications.txt)取自 5 份串口，依次对应下表 A 的 Git、UnixBench 原盘及开发盘、整盘和龙芯浮点探针。[内存与等待](evidence/vm-wait.txt)取自第 9.3 节的 2 份锁页、4 份等待和 2 份退出回收记录。[定时停点](evidence/timer-stop.txt)取自同一 C 初版内核的中断和寄存器两次短采样，时间轴各自从启动算起。各段注明相应的原始串口 SHA-256。摘录能定位断言，完整执行次序与未摘录行仍需原件核对。
 
 表中 25 个运行目录均核对过 `input.sha256` 和 `output.sha256`，每批前后一致。退出列是宿主退出码。先在对应批次中读取 `serial.log`、`host-status.txt` 和实际命令，再核对逐例报告。批次根目录按队内证据根目录相对定位。
 
@@ -134,6 +136,18 @@ D 的默认构建 `CARGO_NET_OFFLINE=true make -j2 all` 退出 0。RV64 为 `75f
 
 C 初版的两次诊断采样另存于组合目录下的 `loongarch-deadline-musl/irq-sample` 与 `loongarch-deadline-musl/register-sample`。采样按预设时间结束，不覆盖 260 秒宿主超时的原记录。
 
+**从 PC 复查用户态位置。** 取第 9.1 节的龙芯裸 EXT4，只读提取程序。将 `LA_EXT4` 指向解压后的裸盘。下列命令需要 `debugfs`、GNU binutils 和带 LoongArch 后端的 LLVM 工具。ELF 的 SHA-256 应为 `f27b922b564f340628f999cfe04367f0c562072aff8e3d13252903d477f99538`。符号表给出 `sigcnt` 位于 `0x120038c28`。调试行号对应 LTP 20240524 的 `verify_setitimer` 第 112 行。
+
+```bash
+set -euo pipefail
+elf=$(mktemp)
+debugfs -R 'cat /musl/ltp/testcases/bin/setitimer01' "${LA_EXT4:?}" >"$elf"
+sha256sum "$elf"
+readelf -Ws "$elf" | grep -w sigcnt
+addr2line -e "$elf" -afi 0x120004b00
+llvm-objdump -d --start-address=0x120004afc --stop-address=0x120004b08 "$elf"
+```
+
 ### 9.3 历史故障与性能对照
 
 #### 等待事件
@@ -146,6 +160,16 @@ C 初版的两次诊断采样另存于组合目录下的 `loongarch-deadline-mus
 | `141fddc` | musl | `405cbbfba7abffe9cd4255e77da425f1beb14b8d0cf2e146cdfbb99fc163df0b` |
 | `ee1184f` | glibc | `6599e37e5690e6ac6bec6800af57bd4bf0b448608dc8874737245e6d7187938b` |
 | `ee1184f` | musl | `f32d1d2adcf221651040f9d6f7b067e6a32f05b6d89927f9fe5c8f0e475709ca` |
+
+#### 退出时的内存回收
+
+[严格探针和扩展采样](evidence/vm-wait.txt#L166)取自 `alvenxos-rv64-mm-retire-review-evidence` 下的 `heap` 与 `heap-settled`。两次使用 `5712cb10a7abcddc0fd71e87857a1fbdfd74b7d4` 的同一内核，下列散列和两份探针的源码、ELF、串口散列可在摘录中对应。每次使用 32 MiB EXT4 开发盘、默认 BIOS、VirtIO MMIO、快照，宿主上限 75 秒。QEMU 小版本未随这两次命令保存。
+
+| 回收专项 | SHA-256 |
+|---|---|
+| 内核 | `8cf106faf93c3e38aa3a8ca799c11a92765081a4fec96c2ee361e3704e43e4a1` |
+| 严格探针盘 | `6497e3ba72689c8c17acea49cc694320b76b417f88f5c08fd674f207160901ee` |
+| 扩展采样盘 | `dc038d2365cd42fb9be128c8a886c4d19fbdee2bf2c054d66ebb46cdfd075777` |
 
 #### 锁页迁移
 
@@ -161,7 +185,7 @@ C 初版的两次诊断采样另存于组合目录下的 `loongarch-deadline-mus
 | 修复版原盘专项核 | `3c70007cafaaa6d08be2cf8d39e1dd7c7290d40cbce4905b187f0ab0c5800089` |
 | RV64 原复合盘 | `d6cc78e723533edacdf09e3133bebdd97e0c763c00bd57547daa0b8b4549a7ed` |
 
-#### 小文件读取
+#### 判分脚本与小文件读取
 
 队内目录 `alvenxos-rv64-io-followup-evidence-20261204` 的 `iozone-repeated-summary.json` 保存逐项输入。按 `baseline-iozone`、`candidate-iozone` 下的 `run-1` 和 `run-2` 查询 `serial.log`、`qemu-effective-argv.txt`、`context.txt` 与 `input.sha256`。原盘沿用第 9 节 RV 复合盘，以下给出专项内核 SHA-256。
 
@@ -171,4 +195,6 @@ C 初版的两次诊断采样另存于组合目录下的 `loongarch-deadline-mus
 | probe | `762aec1f176e24521a40e5ef30ae36458a46779128e088084ac266b9c6aedc1d` | `b015e3184032c98ca61d47cacd0e861610e5b07eb890eeea0225dcbb99ff28b4` |
 | candidate-read-ltp | 未在本批运行 | `cdd308efa4f6ed4e2389c5cb92401f2d925f1166c68f4d825bf7f1119dd6a7fb` |
 
-两次 probe 单独使用读边界镜像 `3236cf9af3282bd9fbe9ddf21c543688756d7997e275774872f31d4de9443f0e`。判分脚本 SHA-256 为 `889a637f053b12a91bf4429b96442efb3d5dc25170ae1377f0443785f9f63807`。
+正文 6.2 节的 glibc LTP 判分器取自 [autotest 的固定提交](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/judge_ltp-glibc.py)。本地文件 SHA-256 为 `12d06822d399c0ccd5c460a09e07b8aec00a6990864bd3ea10e1ce8ff7904347`。输入截取第一组 `ltp-glibc` 的起止标记之间的文本，按返回数组长度统计用例，累加 `score` 字段。此回放没有调用线上评测。
+
+两次 probe 单独使用读边界镜像 `3236cf9af3282bd9fbe9ddf21c543688756d7997e275774872f31d4de9443f0e`。iozone 判分脚本 SHA-256 为 `889a637f053b12a91bf4429b96442efb3d5dc25170ae1377f0443785f9f63807`。

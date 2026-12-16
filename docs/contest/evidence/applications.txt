@@ -191,3 +191,27 @@ host-status  0
 382  PASS case=0 waitid=3 status=136
 383  FPE PROBE COMPLETE
 385  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+
+A / RV64 / dual twelve / vfork01 (same serial as the 24 groups)
+6857  [SUITE-CASE-START] vfork01
+6858  RUN LTP CASE vfork01
+6859  vfork01     0  TINFO  :  Attribute values of parent and child match
+6860  vfork01     0  TINFO  :  Working directories of parent and child match
+6861  vfork01     0  TINFO  :  Device/inode number of parent and childs '/' match
+6862  vfork01     0  TINFO  :  Device/inode number of parent and childs '.' don't match
+6863  vfork01     1  TPASS  :  Call of vfork() successful
+6864  [test_runner] vfork01: session=1101 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+6865  [SUITE-CLEANUP] vfork01 session=1101 remaining=0
+6866  FAIL LTP CASE vfork01 : 0
+6867  [SUITE-CASE] vfork01 status=pass exit=0
+25634  [SUITE-CASE-START] vfork01
+25635  RUN LTP CASE vfork01
+25636  vfork01     0  TINFO  :  Attribute values of parent and child match
+25637  vfork01     0  TINFO  :  Working directories of parent and child match
+25638  vfork01     0  TINFO  :  Device/inode number of parent and childs '/' match
+25639  vfork01     0  TINFO  :  Device/inode number of parent and childs '.' don't match
+25640  vfork01     1  TPASS  :  Call of vfork() successful
+25641  [test_runner] vfork01: session=22144 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+25642  [SUITE-CLEANUP] vfork01 session=22144 remaining=0
+25643  FAIL LTP CASE vfork01 : 0
+25644  [SUITE-CASE] vfork01 status=pass exit=0

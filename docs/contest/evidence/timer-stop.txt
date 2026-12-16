@@ -1,0 +1,44 @@
+C / first deadline build / LoongArch64 musl / QEMU 10.0.2
+kernel.sha256  5bfc855b7b2668f2f1e020b7d09b9e502a5c145fe910964b050af1c9fd07105d
+disk.sha256  9b6ad5b4faa5f19313fac5d029f1ba6289252206568068e62d5b1c1cd6c2bbf7
+
+irq-sample / independent diagnostic boot
+serial.sha256  78244c975370cbd5551caa4b814cfc7c73e1ce4e40cd4ad604fa7e333e40d388
+139  setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+alignment.tsv.sha256  119f7b46fcc15af54a9abfd0f7f7eb87fef2f8ea9c269243a6a008a1855fc92f
+exceptions.log.sha256  1f39c6ea308c8fa0e4ad53eaf31836388c4cfb26a0337948229ee8ae50abe5b0
+alignment.tsv (first 6 lines and final line, trailing whitespace omitted)
+elapsed_sec	serial_lines	trace_bytes	vector11_records	event
+0.0003	0	0	0
+0.1026	28	205	1
+0.2066	106	421282	11
+0.3116	125	1147480	32
+0.3489	139	1599923	32	setitimer01.c:110 passed
+15.9870	139	1599923	32
+2026-12-16T11:29:15.098020+08:00 16s diagnostic cap, diagnostic rc=0, vector11=32, marker_s=0.34885084300003655
+
+register-sample / independent diagnostic boot
+serial.sha256  7492e76b2fa3e2c68ae399aabd1cd4a39693e19446cd994616085de37c35df7b
+139  setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+alignment.tsv.sha256  1e35f683f367db4697617f5530b95e5a0b1c58825d396957fbde6da6a0414049
+2026-12-16T11:31:04.036505+08:00	0.0008	0	start
+2026-12-16T11:31:04.359356+08:00	0.3236	139	setitimer01.c:110 passed
+2026-12-16T11:31:05.359739+08:00	1.3240	139	query 1 info registers
+2026-12-16T11:31:05.360326+08:00	1.3246	139	answer 1 bytes=3305
+2026-12-16T11:31:09.360576+08:00	5.3249	139	query 2 info registers
+2026-12-16T11:31:09.362568+08:00	5.3268	139	answer 2 bytes=3305
+2026-12-16T11:31:09.365847+08:00	5.3301	139	diagnostic end rc=0
+registers-1.txt.sha256  7bfc4386cb1bf6bf233091a1f6ddc3a98a56a945625d3ff6af05adb2cbb808a0
+ PC=0000000120004b00  FCSR0 0x00000000
+ GPR12: r12 0000000010000000 r13 0000000000000000 r14 000000000000000a r15 000000004006ec54
+ GPR20: r20 0000000000000040 r21 0000000000000000 r22 0000000120038c28 r23 0000000120023000
+ CSR000: CRMD   17               PRMD   7                EUEN   1                MISC   0
+ CSR004: ECFG   804              ESTAT  b0000            ERA    40078aec         BADV   40078ae8
+ CSR064: TID    0                TCFG   a0d0             TVAL   0                CNTC   0
+registers-2.txt.sha256  7bfc4386cb1bf6bf233091a1f6ddc3a98a56a945625d3ff6af05adb2cbb808a0
+ PC=0000000120004b00  FCSR0 0x00000000
+ GPR12: r12 0000000010000000 r13 0000000000000000 r14 000000000000000a r15 000000004006ec54
+ GPR20: r20 0000000000000040 r21 0000000000000000 r22 0000000120038c28 r23 0000000120023000
+ CSR000: CRMD   17               PRMD   7                EUEN   1                MISC   0
+ CSR004: ECFG   804              ESTAT  b0000            ERA    40078aec         BADV   40078ae8
+ CSR064: TID    0                TCFG   a0d0             TVAL   0                CNTC   0
