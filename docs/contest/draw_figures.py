@@ -10,9 +10,11 @@ ROOT = Path(__file__).resolve().parent
 REPORT = ROOT / "design-report.md"
 OUT = ROOT / "figures"
 W, SCALE = 1080, 3
-INK, MUTED, LINE = "#152848", "#485B77", "#CCD6E6"
-BLUE, VIOLET, RUST = "#214FC1", "#6040A4", "#AC4216"
-WHITE, SKY, LILAC, SAND = "#FFFFFF", "#EEF4FF", "#F3F0FC", "#FFF3E8"
+# AlvenX source palette and evidence visualization, revision 2026-09-05.1.
+INK, MUTED, LINE = "#0B1731", "#52647A", "#DCE8F7"
+BLUE, INDIGO, VIOLET, DEEP_VIOLET = "#2563EB", "#4F46E5", "#7C3AED", "#6D28D9"
+WHITE, SKY, LILAC, SURFACE = "#FFFFFF", "#EEF6FF", "#EDE9FE", "#F5F8FE"
+GRID, CONNECTOR = "#E7EDF6", "#94A3B8"
 
 
 @lru_cache(None)
@@ -76,7 +78,7 @@ class Figure:
         OUT.mkdir(exist_ok=True)
         h = self.im.height // SCALE
         size = (2 * W, 2 * h)
-        self.im.resize(size, Image.Resampling.LANCZOS).save(OUT / (name + ".png"))
+        self.im.resize(size, Image.Resampling.HAMMING).save(OUT / (name + ".png"))
 
 
 def architecture():
@@ -84,7 +86,7 @@ def architecture():
     for y, label in [(148, "用户程序"), (259, "架构入口"), (370, "兼容层"),
                      (481, "内核服务"), (607, "支撑模块"), (719, "平台与设备")]:
         f.text(31, y, label, 22, MUTED, True, "l")
-    f.box(176, 118, 1050, 178, "#F1F4F9")
+    f.box(176, 118, 1050, 178, SURFACE)
     f.text(613, 148, "runner 装载用户 ELF     ·     glibc / musl     ·     Git、LTP 与性能程序", 22)
     for left, arch, trap in [(176, "RV64", "ecall  进入     /     sret  返回"),
                              (624, "LoongArch64", "syscall  进入     /     ertn  返回")]:
@@ -92,7 +94,7 @@ def architecture():
         f.arrow(x, 178, x, 212)
         f.node(left, 214, 426, arch, trap)
         f.arrow(x, 304, x, 338)
-    f.box(176, 340, 1050, 400, INK)
+    f.box(176, 340, 1050, 400, INDIGO)
     f.text(613, 370, "Linux ABI     /     系统调用分派、用户内存检查与错误返回", 24, WHITE, True)
     services = [
         ("进程管理", "线程组、信号与等待", "axmm  /  axtask", "地址空间与每核队列"),
@@ -103,9 +105,9 @@ def architecture():
         left = 176 + 296 * i
         x = left + 141
         f.arrow(x, 400, x, 434)
-        f.node(left, 436, 282, title, role, LILAC, VIOLET)
+        f.node(left, 436, 282, title, role, LILAC, DEEP_VIOLET)
         f.arrow(x, 526, x, 560)
-        f.node(left, 562, 282, module, desc, "#F1F4F9", INK)
+        f.node(left, 562, 282, module, desc, SURFACE, INK)
     f.line(176, 673, 1050, 673, LINE)
     f.box(176, 688, 1050, 750, SKY)
     f.text(613, 719, "axhal  /  axdriver      ·      VirtIO 块盘与网卡      ·      RV64 MMIO  /  龙芯 PCI", 21, BLUE, True)
@@ -122,17 +124,17 @@ def git_io():
     f.arrow(324, 216, 391, 216, BLUE)
     f.arrow(687, 216, 754, 216, BLUE)
     f.arrow(903, 261, 903, 350)
-    f.text(31, 316, "02   发布文件", 23, VIOLET, True, "l")
+    f.text(31, 316, "02   发布文件", 23, DEEP_VIOLET, True, "l")
     f.text(540, 316, "检查挂载边界与目标是否存在", 20, MUTED)
-    f.node(756, 352, 294, "Git 创建临时文件", "renameat / renameat2", LILAC, VIOLET)
-    f.node(393, 352, 294, "sys_renameat", "路径解析与后端选择", LILAC, VIOLET)
-    f.node(30, 352, 294, "/tmp  ·  memfs", "在内存中更新目录项", LILAC, VIOLET)
+    f.node(756, 352, 294, "Git 创建临时文件", "renameat / renameat2", LILAC, DEEP_VIOLET)
+    f.node(393, 352, 294, "sys_renameat", "路径解析与后端选择", LILAC, DEEP_VIOLET)
+    f.node(30, 352, 294, "/tmp  ·  memfs", "在内存中更新目录项", LILAC, DEEP_VIOLET)
     f.arrow(756, 397, 689, 397, VIOLET)
     f.arrow(393, 397, 326, 397, VIOLET)
     f.line(30, 474, 1050, 474, LINE)
     f.text(31, 511, "03   同次启动验证", 23, INK, True, "l")
     f.text(1050, 511, "14 / 14 步退出为 0", 21, BLUE, True, "r")
-    f.box(30, 539, 1050, 598, "#F1F4F9")
+    f.box(30, 539, 1050, 598, SURFACE)
     f.text(540, 568, "两次提交     →     默认本地克隆     →     核对检出内容     →     两库 fsck --full --strict", 22)
     f.save("git-io")
 
@@ -147,26 +149,30 @@ def deadlines():
         f.text(x, 192, str(i), 20, INK if i in (0, 1, 2, 10) else MUTED)
         f.line(x, 213, x, 397, LINE, 1)
     start, due, tick = x0 + step, x0 + 2 * step, x0 + 10 * step
-    for y, title, sub, color, end in [(257, "B   周期检查", "5be8c3c", RUST, tick),
+    for y, title, sub, color, end in [(257, "B   周期检查", "5be8c3c", VIOLET, tick),
                                       (366, "D   最近期限", "ec337ec", BLUE, due)]:
-        f.text(31, y - 12, title, 22, color, True, "l")
+        f.text(31, y - 12, title, 22, DEEP_VIOLET if end == tick else BLUE, True, "l")
         f.text(31, y + 19, sub, 19, MUTED, False, "l")
         f.line(x0, y, tick, y, MUTED)
-        f.line(start, y, end, y, color, 7)
+        if end == tick:
+            for x in range(start, end, 16):
+                f.line(x, y, min(x + 4, end), y, color, 7)
+        else:
+            f.line(start, y, end, y, color, 7)
         f.d.ellipse(px(start - 7, y - 7, start + 7, y + 7), WHITE, color, 3 * SCALE)
         f.d.ellipse(px(end - 8, y - 8, end + 8, y + 8), color)
     for y in range(211, 355, 12):
-        f.line(due, y, due, y + 6, VIOLET, 2)
-    f.text(due + 12, 229, "到期", 20, VIOLET, True, "l")
-    f.text(1003, 229, "检查到期任务并记账", 20, RUST, True, "r")
+        f.line(due, y, due, y + 6, INDIGO, 2)
+    f.text(due + 12, 229, "到期", 20, INDIGO, True, "l")
+    f.text(1003, 229, "检查到期任务并记账", 20, DEEP_VIOLET, True, "r")
     f.text(due + 12, 337, "唤醒中断", 20, BLUE, True, "l")
     f.text(1003, 337, "调度记账", 20, INK, True, "r")
     f.line(tick, 355, tick, 377, INK, 4)
     f.line(30, 424, 1050, 424, LINE)
     f.text(31, 464, "返回用户态前的同周期检查", 23, INK, True, "l")
     f.text(1050, 464, "目标取本核最早唤醒时刻与 next_tick 的较早者", 20, MUTED, False, "r")
-    f.node(30, 501, 320, "定时器仍使能", "保持当前倒计时", "#F1F4F9", INK)
-    f.node(369, 501, 330, "已停用，IRQ 待处理", "交给原中断入口", "#F1F4F9", INK)
+    f.node(30, 501, 320, "定时器仍使能", "保持当前倒计时", SURFACE, INK)
+    f.node(369, 501, 330, "已停用，IRQ 待处理", "交给原中断入口", SURFACE, INK)
     f.node(718, 501, 332, "已停用，无待处理 IRQ", "按原相位重装 TCFG", SKY, BLUE)
     f.text(31, 623, "粗线标出从请求到检查的时间。实际返回还受中断处理和调度延迟影响。", 19, MUTED, False, "l")
     f.save("deadlines")
@@ -200,26 +206,26 @@ def sleep_chart():
         x = x0 + step * n
         f.text(x, 202, str(n), 20, MUTED)
         f.line(x, 230, x, 582, LINE, 1.5)
-    f.text(837, 202, "B  周期", 21, RUST, True)
+    f.text(837, 202, "B  周期", 21, DEEP_VIOLET, True)
     f.text(990, 202, "C  重装后", 21, BLUE, True)
     f.line(30, 227, 1050, 227, LINE)
     for i, (req, b, c, _, _) in enumerate(rows):
         y = 253 + 50 * i
         f.text(81, y, req, 22, INK, True, "r")
         xb, xc = x0 + step * float(b), x0 + step * float(c)
-        f.line(x0, y, x0 + step * 11, y, "#E8EDF5", 1)
+        f.line(x0, y, x0 + step * 11, y, GRID, 1)
         # Offset the symbols only if they would overlap at this scale.
         dy = 6 if abs(xb - xc) < 15 else 0
-        f.line(xb, y - dy, xc, y + dy, "#94A3BC", 3)
-        f.d.rectangle(px(xb - 6, y - dy - 6, xb + 6, y - dy + 6), RUST)
+        f.line(xb, y - dy, xc, y + dy, CONNECTOR, 3)
+        f.d.rectangle(px(xb - 6, y - dy - 6, xb + 6, y - dy + 6), VIOLET)
         f.d.ellipse(px(xc - 7, y + dy - 7, xc + 7, y + dy + 7), BLUE, WHITE, SCALE)
-        f.text(837, y, f"{b:.3f}", 22, RUST, True)
+        f.text(837, y, f"{b:.3f}", 22, DEEP_VIOLET, True)
         f.text(990, y, f"{c:.3f}", 22, BLUE, True)
     f.line(30, 588, 1050, 588, LINE)
     b_pass = sum(row[3] == "TPASS" for row in rows)
     c_pass = sum(row[4] == "TPASS" for row in rows)
-    f.d.rectangle(px(32, 622, 46, 636), RUST)
-    f.text(60, 629, f"B   固定周期     {b_pass}/7 档通过", 21, RUST, True, "l")
+    f.d.rectangle(px(32, 622, 46, 636), VIOLET)
+    f.text(60, 629, f"B   固定周期     {b_pass}/7 档通过", 21, DEEP_VIOLET, True, "l")
     f.d.ellipse(px(383, 621, 399, 637), BLUE)
     f.text(413, 629, f"C   重装保护     {c_pass}/7 档通过", 21, BLUE, True, "l")
     f.text(1050, 629, "逐档结论取自 LTP", 20, MUTED, False, "r")
