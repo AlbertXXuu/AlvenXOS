@@ -23,7 +23,7 @@
 
 首轮修订后的复审沿用相同的审查标准。Codex 复现了混入异架构串口和重复子断言的误收，随后修订验证程序与图 1，补充页表降权的失败路径及进程换装的待验条件。以原龙芯串口为正例，逐次改变架构、选集、退出、清场或子判据的 25 个反例均被拒绝。还从原输入重建两份复合盘，与留存盘逐字节比对，并复算两张性能表。以上为宿主侧复核，未增加来宾运行样本。
 
-后续独审要求复核判分标记、配对结果和网络对照。Codex 用原脚本回放三种格式反例，补入可执行回归测试，加入历史内存探针的失败与延后采样，并用原盘 ELF 的调试信息校对龙芯停点。新增内容沿用各自的运行版本与责任人。团队仍需核对个人采纳范围。
+后续独审要求复核判分标记、配对结果和网络对照。Codex 用原脚本回放三种格式反例，补入可执行回归测试，加入历史内存探针的失败与延后采样，并用原盘 ELF 的调试信息校对龙芯停点。还核对了中断记录和监视器采样时刻，从本队诊断目录整理出两份内存探针的复建输入，重新编译比对 ELF。新增内容沿用各自的运行版本与责任人。团队仍需核对个人采纳范围。
 
 依据技术方案第 2 页，Git 提交记录、开发文档、设计文档和答辩 PPT 都要单列工具、模型、场景、产出及交互记录。提交前由三人比对开发记录与实际采纳差异，缺项如实注明。
 
@@ -136,6 +136,11 @@ D 的默认构建 `CARGO_NET_OFFLINE=true make -j2 all` 退出 0。RV64 为 `75f
 
 C 初版的两次诊断采样另存于组合目录下的 `loongarch-deadline-musl/irq-sample` 与 `loongarch-deadline-musl/register-sample`。采样按预设时间结束，不覆盖 260 秒宿主超时的原记录。
 
+**如何区分两次取样。** 两次均沿用 C 初版内核、QEMU 10.0.2、龙芯复合盘快照、1 核和 1 GiB。各自以启动为零点，以串口第 139 行出现 `setitimer01.c:110` 设置成功为锚点。[采样摘录](evidence/timer-stop.txt)保存了两个时间轴。第 139 行指原始串口，随文文本去掉首部空白后行号可能不同。
+
+- **中断追踪。** 关闭 monitor，增加 `-d int -D trace.pipe`，由宿主接收并保存 `exceptions.log`。0.3489 秒出现锚点，到 15.9870 秒末次记录，串口均为 139 行。按字面串 `vector = 11 `（末尾含空格）计数，始终为 32。另有 532 条 `exception: 11 (Syscall)`，它们是系统调用异常，未计入定时中断。该次诊断上限为 16 秒。
+- **寄存器取样。** 另一次启动使用进程私有 Unix 套接字作为 QEMU HMP 控制台。0.3236 秒出现锚点，1.3240 秒和 5.3249 秒分别发出 `info registers`，即锚点后约 1 秒和 5 秒。读取 PC、通用寄存器、CRMD、ECFG、ESTAT、TCFG 和 TVAL。这两次短采样和原 260 秒超时分开留证。
+
 **从 PC 复查用户态位置。** 取第 9.1 节的龙芯裸 EXT4，只读提取程序。将 `LA_EXT4` 指向解压后的裸盘。下列命令需要 `debugfs`、GNU binutils 和带 LoongArch 后端的 LLVM 工具。ELF 的 SHA-256 应为 `f27b922b564f340628f999cfe04367f0c562072aff8e3d13252903d477f99538`。符号表给出 `sigcnt` 位于 `0x120038c28`。调试行号对应 LTP 20240524 的 `verify_setitimer` 第 112 行。
 
 ```bash
@@ -170,6 +175,28 @@ llvm-objdump -d --start-address=0x120004afc --stop-address=0x120004b08 "$elf"
 | 内核 | `8cf106faf93c3e38aa3a8ca799c11a92765081a4fec96c2ee361e3704e43e4a1` |
 | 严格探针盘 | `6497e3ba72689c8c17acea49cc694320b76b417f88f5c08fd674f207160901ee` |
 | 扩展采样盘 | `dc038d2365cd42fb9be128c8a886c4d19fbdee2bf2c054d66ebb46cdfd075777` |
+
+**重建两份来宾探针。** [扩展采样源码](evidence/mm-retire/probe.c)、[系统调用封装](evidence/mm-retire/raw.h)、[换装辅助程序](evidence/mm-retire/helper.c)和[还原严格判据的差异](evidence/mm-retire/strict.patch)来自本项目该批诊断目录。它们是 RV64 独立测试输入，使用直接 `ecall`，不计入原盘 LTP。以下命令从文档分支仓库根目录运行，在新目录中生成两份探针，保留原文件。
+
+```bash
+set -euo pipefail
+src="$PWD/docs/contest/evidence/mm-retire"
+out=$(mktemp -d)
+cp "$src"/{raw.h,helper.c,probe.c} "$out/"
+(
+    cd "$out"
+    flags=(-ffreestanding -fno-stack-protector -fno-pie -nostdlib -static -Wall -Wextra -Werror -O2)
+    riscv64-linux-gnu-gcc "${flags[@]}" -o mm_exec_helper helper.c
+    riscv64-linux-gnu-gcc "${flags[@]}" -o mm_retire.settled probe.c
+    patch -p0 < "$src/strict.patch"
+    riscv64-linux-gnu-gcc "${flags[@]}" -o mm_retire.strict probe.c
+    sha256sum mm_exec_helper mm_retire.settled mm_retire.strict
+)
+```
+
+本次用交叉 GCC 13.3.0、GNU ld 2.42 在空的临时目录编译。两份 `mm_retire` 和两盘共用的 `mm_exec_helper` 均与留存 ELF 逐字节相同。命令中先生成扩展版，再应用差异还原严格版，这是复建顺序，历史运行先后相反。核对输出时分别对应摘录中的 `heap-settled` 与 `heap`。
+
+重跑来宾需要另取第 9.3 节指明的历史提交，用 `ALVENX_TEST_ABI=glibc`、`ALVENX_TEST_SUITES=ltp`、`ALVENX_LTP_CASES=mm_retire:60` 和 `ALVENX_TEST_TRACE=0` 构建 `kernel-rv`。各盘的 `/glibc/ltp/testcases/bin/` 内放对应探针并命名为 `mm_retire`，辅助程序名为 `mm_exec_helper`，另需原来的 `/glibc/busybox`。重新制作文件系统后应记录新盘摘要。本轮只重建测试 ELF，来宾结论沿用历史记录。
 
 #### 锁页迁移
 
