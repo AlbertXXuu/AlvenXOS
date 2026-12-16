@@ -1,0 +1,193 @@
+A / RV64 / Git
+serial.sha256  5905159ee41df360c1d4e2f8884ed755f4497ee5a5cb8b5e1cca0fdb41604247
+host-status  host_exit=0
+finished_utc=2026-12-15T17:37:24Z
+152  ALVENX_GIT_STEP=version
+153  git version 2.49.1
+154  ALVENX_GIT_EXIT version=0
+155  ALVENX_GIT_STEP=stat_disk_path
+156  ALVENX_GIT_STAT path=/usr/bin/git mode=755 type=regular file
+157  ALVENX_GIT_EXIT stat_disk_path=0
+158  ALVENX_GIT_STEP=mode_matches_disk
+159  ALVENX_GIT_EXIT mode_matches_disk=0
+160  ALVENX_GIT_STEP=stat_git_core
+161  ALVENX_GIT_STAT path=/usr/libexec/git-core/git mode=755 type=regular file
+162  ALVENX_GIT_EXIT stat_git_core=0
+163  ALVENX_GIT_STEP=init
+164  ALVENX_GIT_EXIT init=0
+165  ALVENX_GIT_STEP=add_first
+166  ALVENX_GIT_EXIT add_first=0
+167  ALVENX_GIT_STEP=commit_first
+168  ALVENX_GIT_EXIT commit_first=0
+169  ALVENX_GIT_HEAD first=a7436aa6b7d4f19d3ff2336d62237976e3dfeff2 exit=0
+170  ALVENX_GIT_STEP=add_second
+171  ALVENX_GIT_EXIT add_second=0
+172  ALVENX_GIT_STEP=commit_second
+173  ALVENX_GIT_EXIT commit_second=0
+174  ALVENX_GIT_HEAD source=e63e3c848077d63250275af4dac6d8f542fe000f exit=0 parent=a7436aa6b7d4f19d3ff2336d62237976e3dfeff2 parent_exit=0
+175  ALVENX_GIT_STEP=clone_default
+176  ALVENX_GIT_EXIT clone_default=0
+177  ALVENX_GIT_HEAD clone=e63e3c848077d63250275af4dac6d8f542fe000f exit=0
+178  ALVENX_GIT_EXIT content_and_history=0
+179  ALVENX_GIT_STEP=fsck_source
+180  ALVENX_GIT_EXIT fsck_source=0
+181  ALVENX_GIT_STEP=fsck_clone
+182  ALVENX_GIT_EXIT fsck_clone=0
+183  ALVENX_GIT_STEP=cleanup
+184  ALVENX_GIT_EXIT cleanup=0
+189  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+
+A / RV64 / UnixBench / stock
+serial.sha256  994618e43685b60d460406cf8bdcf9d4a3ef93bd4f9828ee99b5d890b6faaaaf
+host-status  0
+163  #### OS COMP TEST GROUP START unixbench-glibc ####
+169  [TRACE] execve pid=7 cwd=/glibc requested=./multi.sh resolved=/glibc/multi.sh mode=0644 metadata=true
+170  [TRACE] execve-return pid=7 errno=13 ret=-13
+173  [SUITE-CLEANUP] SHELL1 session=2 remaining=0
+174  [SUITE-CASE] SHELL1 status=fail exit=1
+177  [TRACE] execve pid=13 cwd=/glibc requested=./multi.sh resolved=/glibc/multi.sh mode=0644 metadata=true
+178  [TRACE] execve-return pid=13 errno=13 ret=-13
+181  [SUITE-CLEANUP] SHELL8 session=8 remaining=0
+182  [SUITE-CASE] SHELL8 status=fail exit=1
+185  [TRACE] execve pid=19 cwd=/glibc requested=./multi.sh resolved=/glibc/multi.sh mode=0644 metadata=true
+186  [TRACE] execve-return pid=19 errno=13 ret=-13
+189  [SUITE-CLEANUP] SHELL16 session=14 remaining=0
+190  [SUITE-CASE] SHELL16 status=fail exit=1
+191  #### OS COMP TEST GROUP END unixbench-glibc ####
+194  #### OS COMP TEST GROUP START unixbench-musl ####
+200  [TRACE] execve pid=25 cwd=/musl requested=./multi.sh resolved=/musl/multi.sh mode=0644 metadata=true
+201  [TRACE] execve-return pid=25 errno=13 ret=-13
+204  [SUITE-CLEANUP] SHELL1 session=20 remaining=0
+205  [SUITE-CASE] SHELL1 status=fail exit=1
+208  [TRACE] execve pid=31 cwd=/musl requested=./multi.sh resolved=/musl/multi.sh mode=0644 metadata=true
+209  [TRACE] execve-return pid=31 errno=13 ret=-13
+212  [SUITE-CLEANUP] SHELL8 session=26 remaining=0
+213  [SUITE-CASE] SHELL8 status=fail exit=1
+216  [TRACE] execve pid=37 cwd=/musl requested=./multi.sh resolved=/musl/multi.sh mode=0644 metadata=true
+217  [TRACE] execve-return pid=37 errno=13 ret=-13
+220  [SUITE-CLEANUP] SHELL16 session=32 remaining=0
+221  [SUITE-CASE] SHELL16 status=fail exit=1
+222  #### OS COMP TEST GROUP END unixbench-musl ####
+224  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+
+A / RV64 / UnixBench / control
+serial.sha256  ec364864f54cae571a2691e8ad054e151927a34472d0628ecc11557af2861478
+host-status  0
+163  #### OS COMP TEST GROUP START unixbench-glibc ####
+169  [TRACE] execve pid=7 cwd=/glibc requested=./multi.sh resolved=/glibc/multi.sh mode=0755 metadata=true
+175  Unixbench SHELL1 test(lpm): 64
+177  [SUITE-CLEANUP] SHELL1 session=2 remaining=0
+178  [SUITE-CASE] SHELL1 status=reported exit=0
+181  [TRACE] execve pid=597 cwd=/glibc requested=./multi.sh resolved=/glibc/multi.sh mode=0755 metadata=true
+187  Unixbench SHELL8 test(lpm): 7
+189  [SUITE-CLEANUP] SHELL8 session=592 remaining=0
+190  [SUITE-CASE] SHELL8 status=reported exit=0
+193  [TRACE] execve pid=1122 cwd=/glibc requested=./multi.sh resolved=/glibc/multi.sh mode=0755 metadata=true
+199  Unixbench SHELL16 test(lpm): 3
+201  [SUITE-CLEANUP] SHELL16 session=1117 remaining=0
+202  [SUITE-CASE] SHELL16 status=reported exit=0
+203  #### OS COMP TEST GROUP END unixbench-glibc ####
+206  #### OS COMP TEST GROUP START unixbench-musl ####
+212  [TRACE] execve pid=1643 cwd=/musl requested=./multi.sh resolved=/musl/multi.sh mode=0755 metadata=true
+218  Unixbench SHELL1 test(lpm): 49
+220  [SUITE-CLEANUP] SHELL1 session=1638 remaining=0
+221  [SUITE-CASE] SHELL1 status=reported exit=0
+224  [TRACE] execve pid=2098 cwd=/musl requested=./multi.sh resolved=/musl/multi.sh mode=0755 metadata=true
+230  Unixbench SHELL8 test(lpm): 6
+232  [SUITE-CLEANUP] SHELL8 session=2093 remaining=0
+233  [SUITE-CASE] SHELL8 status=reported exit=0
+236  [TRACE] execve pid=2558 cwd=/musl requested=./multi.sh resolved=/musl/multi.sh mode=0755 metadata=true
+242  Unixbench SHELL16 test(lpm): 3
+244  [SUITE-CLEANUP] SHELL16 session=2553 remaining=0
+245  [SUITE-CASE] SHELL16 status=reported exit=0
+246  #### OS COMP TEST GROUP END unixbench-musl ####
+248  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+
+A / RV64 / dual twelve
+serial.sha256  01f843ff05a885eb08cdfdaba41c923ae121a51604865301bae4127d1223750f
+host-status  0
+162  #### OS COMP TEST GROUP START basic-glibc ####
+472  #### OS COMP TEST GROUP END basic-glibc ####
+473  #### OS COMP TEST GROUP START busybox-glibc ####
+529  #### OS COMP TEST GROUP START busybox-glibc ####
+728  #### OS COMP TEST GROUP END busybox-glibc ####
+732  #### OS COMP TEST GROUP END busybox-glibc ####
+733  #### OS COMP TEST GROUP START lua-glibc ####
+743  #### OS COMP TEST GROUP START lua-glibc ####
+753  #### OS COMP TEST GROUP END lua-glibc ####
+757  #### OS COMP TEST GROUP END lua-glibc ####
+758  #### OS COMP TEST GROUP START ltp-glibc ####
+14806  #### OS COMP TEST GROUP END ltp-glibc ####
+14807  #### OS COMP TEST GROUP START iozone-glibc ####
+15269  #### OS COMP TEST GROUP END iozone-glibc ####
+15270  #### OS COMP TEST GROUP START iperf-glibc ####
+15277  #### OS COMP TEST GROUP START iperf-glibc ####
+15403  #### OS COMP TEST GROUP END iperf-glibc ####
+15409  #### OS COMP TEST GROUP END iperf-glibc ####
+15410  #### OS COMP TEST GROUP START cyclictest-glibc ####
+15415  #### OS COMP TEST GROUP START cyclictest-glibc ####
+15504  #### OS COMP TEST GROUP END cyclictest-glibc ####
+15868  #### OS COMP TEST GROUP END cyclictest-glibc ####
+15869  #### OS COMP TEST GROUP START netperf-glibc ####
+15875  #### OS COMP TEST GROUP START netperf-glibc ####
+15920  ====== netperf TCP_CRR begin ======
+15923  [431.973830 0:2 oscomp_runner::test_elf_runner:269] Test busybox timed out after 90s (state=Ready)
+15924  [test_runner] netperf-glibc: script left 4 live task(s) from suite 2722: [2722, 2724, 2733, 2734]
+15930  [SUITE-CLEANUP] netperf-glibc session=2722 remaining=0
+15932  #### OS COMP TEST GROUP END netperf-glibc ####
+15933  #### OS COMP TEST GROUP START libcbench-glibc ####
+16020  #### OS COMP TEST GROUP END libcbench-glibc ####
+16021  #### OS COMP TEST GROUP START unixbench-glibc ####
+16184  #### OS COMP TEST GROUP END unixbench-glibc ####
+16185  #### OS COMP TEST GROUP START lmbench-glibc ####
+16380  #### OS COMP TEST GROUP END lmbench-glibc ####
+16381  #### OS COMP TEST GROUP START libctest-glibc ####
+18871  #### OS COMP TEST GROUP END libctest-glibc ####
+18873  #### OS COMP TEST GROUP START basic-musl ####
+19183  #### OS COMP TEST GROUP END basic-musl ####
+19184  #### OS COMP TEST GROUP START busybox-musl ####
+19240  #### OS COMP TEST GROUP START busybox-musl ####
+19314  oscomp_runner::test_elf_runner: Test busybox timed out after 90s (state=Ready)
+19502  #### OS COMP TEST GROUP END busybox-musl ####
+19506  #### OS COMP TEST GROUP END busybox-musl ####
+19507  #### OS COMP TEST GROUP START lua-musl ####
+19517  #### OS COMP TEST GROUP START lua-musl ####
+19527  #### OS COMP TEST GROUP END lua-musl ####
+19531  #### OS COMP TEST GROUP END lua-musl ####
+19532  #### OS COMP TEST GROUP START ltp-musl ####
+33597  #### OS COMP TEST GROUP END ltp-musl ####
+33598  #### OS COMP TEST GROUP START iozone-musl ####
+34060  #### OS COMP TEST GROUP END iozone-musl ####
+34061  #### OS COMP TEST GROUP START iperf-musl ####
+34068  #### OS COMP TEST GROUP START iperf-musl ####
+34194  #### OS COMP TEST GROUP END iperf-musl ####
+34200  #### OS COMP TEST GROUP END iperf-musl ####
+34201  #### OS COMP TEST GROUP START cyclictest-musl ####
+34206  #### OS COMP TEST GROUP START cyclictest-musl ####
+34361  #### OS COMP TEST GROUP END cyclictest-musl ####
+34655  #### OS COMP TEST GROUP END cyclictest-musl ####
+34656  #### OS COMP TEST GROUP START netperf-musl ####
+34662  #### OS COMP TEST GROUP START netperf-musl ####
+34707  ====== netperf TCP_CRR begin ======
+34717  ====== netperf TCP_CRR end: success ======
+34719  #### OS COMP TEST GROUP END netperf-musl ####
+34721  [SUITE-CLEANUP] netperf-musl session=23766 remaining=0
+34723  #### OS COMP TEST GROUP END netperf-musl ####
+34724  #### OS COMP TEST GROUP START libcbench-musl ####
+34811  #### OS COMP TEST GROUP END libcbench-musl ####
+34812  #### OS COMP TEST GROUP START unixbench-musl ####
+34975  #### OS COMP TEST GROUP END unixbench-musl ####
+34976  #### OS COMP TEST GROUP START lmbench-musl ####
+35171  #### OS COMP TEST GROUP END lmbench-musl ####
+35172  #### OS COMP TEST GROUP START libctest-musl ####
+36909  #### OS COMP TEST GROUP END libctest-musl ####
+36911  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+
+A + LoongArch core / FPE
+serial.sha256  8e9516a19029950f5b3b65bbd0e0f2131c9aa6f1d8b66076127e27c41ef9f37b
+host-status  0
+60  FPE-WAIT child=3 signo=17 si_code=3 si_pid=3 si_status=8 waitpid=136
+61  CORE case=0 pid=3 pc=0x200064 size=40960
+382  PASS case=0 waitid=3 status=136
+383  FPE PROBE COMPLETE
+385  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)

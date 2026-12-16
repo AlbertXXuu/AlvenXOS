@@ -1,0 +1,1091 @@
+OpenSBI v1.5.1
+   ____                    _____ ____ _____
+  / __ \                  / ____|  _ \_   _|
+ | |  | |_ __   ___ _ __ | (___ | |_) || |
+ | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
+ | |__| | |_) |  __/ | | |____) | |_) || |_
+  \____/| .__/ \___|_| |_|_____/|____/_____|
+        | |
+        |_|
+
+Platform Name             : riscv-virtio,qemu
+Platform Features         : medeleg
+Platform HART Count       : 1
+Platform IPI Device       : aclint-mswi
+Platform Timer Device     : aclint-mtimer @ 10000000Hz
+Platform Console Device   : uart8250
+Platform HSM Device       : ---
+Platform PMU Device       : ---
+Platform Reboot Device    : syscon-reboot
+Platform Shutdown Device  : syscon-poweroff
+Platform Suspend Device   : ---
+Platform CPPC Device      : ---
+Firmware Base             : 0x80000000
+Firmware Size             : 327 KB
+Firmware RW Offset        : 0x40000
+Firmware RW Size          : 71 KB
+Firmware Heap Offset      : 0x49000
+Firmware Heap Size        : 35 KB (total), 2 KB (reserved), 11 KB (used), 21 KB (free)
+Firmware Scratch Size     : 4096 B (total), 416 B (used), 3680 B (free)
+Runtime SBI Version       : 2.0
+
+Domain0 Name              : root
+Domain0 Boot HART         : 0
+Domain0 HARTs             : 0*
+Domain0 Region00          : 0x0000000000100000-0x0000000000100fff M: (I,R,W) S/U: (R,W)
+Domain0 Region01          : 0x0000000010000000-0x0000000010000fff M: (I,R,W) S/U: (R,W)
+Domain0 Region02          : 0x0000000002000000-0x000000000200ffff M: (I,R,W) S/U: ()
+Domain0 Region03          : 0x0000000080040000-0x000000008005ffff M: (R,W) S/U: ()
+Domain0 Region04          : 0x0000000080000000-0x000000008003ffff M: (R,X) S/U: ()
+Domain0 Region05          : 0x000000000c400000-0x000000000c5fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region06          : 0x000000000c000000-0x000000000c3fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region07          : 0x0000000000000000-0xffffffffffffffff M: () S/U: (R,W,X)
+Domain0 Next Address      : 0x0000000080800000
+Domain0 Next Arg1         : 0x00000000bfe00000
+Domain0 Next Mode         : S-mode
+Domain0 SysReset          : yes
+Domain0 SysSuspend        : yes
+
+Boot HART ID              : 0
+Boot HART Domain          : root
+Boot HART Priv Version    : v1.12
+Boot HART Base ISA        : rv64imafdch
+Boot HART ISA Extensions  : sstc,zicntr,zihpm,zicboz,zicbom,sdtrig,svadu
+Boot HART PMP Count       : 16
+Boot HART PMP Granularity : 2 bits
+Boot HART PMP Address Bits: 54
+Boot HART MHPM Info       : 16 (0x0007fff8)
+Boot HART Debug Triggers  : 2 triggers
+Boot HART MIDELEG         : 0x0000000000001666
+Boot HART MEDELEG         : 0x0000000000f0b509
+
+       d8888                            .d88888b.   .d8888b.
+      d88888                           d88P" "Y88b d88P  Y88b
+     d88P888                           888     888 Y88b.
+    d88P 888 888d888  .d8888b  .d88b.  888     888  "Y888b.
+   d88P  888 888P"   d88P"    d8P  Y8b 888     888     "Y88b.
+  d88P   888 888     888      88888888 888     888       "888
+ d8888888888 888     Y88b.    Y8b.     Y88b. .d88P Y88b  d88P
+d88P     888 888      "Y8888P  "Y8888   "Y88888P"   "Y8888P"
+
+arch = riscv64
+platform = riscv64-qemu-virt
+target = riscv64gc-unknown-none-elf
+build_mode = release
+log_level = warn
+
+smp = 1
+[myfs] mounting ext4 (read-only) via ext4_view...
+[disk] miss #1 start=1024 need=1024 cache=0..0
+[myfs] trying EXT4 root on /dev/vda1
+[disk] miss #1 start=1024 need=1024 cache=0..0
+[myfs] ext4 mounted successfully
+[disk] miss #2 start=2232320 need=32768 cache=1024..33792
+[disk] miss #3 start=35786752 need=32768 cache=2232320..2265088
+==== oscomp-runner start ====
+[TRACE] verbose tracing = true (switch it in compat/oscomp-runner/src/trace.rs)
+Initializing trap handling...
+Trap handling initialized.
+[dev] net eth0 (10.0.2.15)
+[dev] 21 device(s) registered
+[dev] block    7:0   /dev/loop0 [vda] 0 bytes, 512 B/block
+[dev] block    7:1   /dev/loop1 [vda] 0 bytes, 512 B/block
+[dev] block    7:2   /dev/loop2 [vda] 0 bytes, 512 B/block
+[dev] block    7:3   /dev/loop3 [vda] 0 bytes, 512 B/block
+[dev] block    7:4   /dev/loop4 [vda] 0 bytes, 512 B/block
+[dev] block    7:5   /dev/loop5 [vda] 0 bytes, 512 B/block
+[dev] block    7:6   /dev/loop6 [vda] 0 bytes, 512 B/block
+[dev] block    7:7   /dev/loop7 [vda] 0 bytes, 512 B/block
+[dev] block  254:0   /dev/vda [vda] 4313841664 bytes, 512 B/block
+[dev] block  254:1   /dev/vda1 [vda] 4294967296 bytes, 512 B/block
+[dev] block  254:2   /dev/vda2 [vda] 16777216 bytes, 512 B/block
+[dev] char     1:3   /dev/null [null] data sink / 1:3 (mem)
+[dev] char     1:5   /dev/zero [zero] infinite zeroes / 1:5 (mem)
+[dev] char     1:7   /dev/full [full] write returns ENOSPC / 1:7 (mem)
+[dev] char     1:8   /dev/random [random] xorshift64* DRBG (not cryptographically secure) / 1:8 (random)
+[dev] char     1:9   /dev/urandom [urandom] xorshift64* DRBG (not cryptographically secure) / 1:9 (random)
+[dev] char     5:0   /dev/tty [tty] 16550-compatible serial console (RX via IRQ) / 5:0 (tty)
+[dev] char     5:1   /dev/console [console] 16550-compatible serial console (RX via IRQ) / 5:1 (tty)
+[dev] char    10:237 /dev/loop-control [loop-control] character device / 10:237 (loop-control)
+[dev] char   254:0   /dev/rtc0 [rtc0] goldfish real-time clock / 254:0 (rtc)
+[dev] net      0:0   eth0 [virtio_net] mac 52:54:00:12:34:56, ip 10.0.2.15
+[  0.144431 0:2 oscomp_runner::process:2906] Process Heap Initialization: pid=1, heap_base=0x40000000, initial_brk=0x40000000, stack_base=0x3ef00000, stack_size=1048576
+[TRACE] init: pid1 created (kernel-resident reaper, no task)
+[init] PID 1 ready: ppid=0, exe=/init, reaper of orphans
+==================================================
+Starting automatic test suite execution...
+==================================================
+Filesystem loaded successfully.
+Filesystem ready (ext4 read-only via ext4_view).
+[disk] miss #4 start=35823616 need=32768 cache=35786752..35819520
+[TRACE] switch: main -> gc
+[TRACE] switch: gc -> main
+[disk] miss #5 start=141877248 need=32768 cache=35823616..35856384
+[disk] miss #6 start=141910016 need=32768 cache=141877248..141910016
+[disk] miss #7 start=141942784 need=32768 cache=141910016..141942784
+[disk] miss #8 start=141975552 need=32768 cache=141942784..141975552
+[disk] miss #9 start=142008320 need=32768 cache=141975552..142008320
+[disk] miss #10 start=142041088 need=32768 cache=142008320..142041088
+[disk] miss #11 start=142073856 need=32768 cache=142041088..142073856
+[disk] miss #12 start=142106624 need=32768 cache=142073856..142106624
+[disk] miss #13 start=142139392 need=32768 cache=142106624..142139392
+[disk] miss #14 start=142172160 need=32768 cache=142139392..142172160
+[disk] miss #15 start=142204928 need=32768 cache=142172160..142204928
+[disk] miss #16 start=142237696 need=32768 cache=142204928..142237696
+[disk] miss #17 start=142270464 need=32768 cache=142237696..142270464
+[disk] miss #18 start=142303232 need=32768 cache=142270464..142303232
+[disk] miss #19 start=142336000 need=32768 cache=142303232..142336000
+[disk] miss #20 start=142368768 need=32768 cache=142336000..142368768
+[disk] miss #21 start=142401536 need=32768 cache=142368768..142401536
+[disk] miss #22 start=142434304 need=32768 cache=142401536..142434304
+[disk] miss #23 start=142467072 need=32768 cache=142434304..142467072
+[disk] miss #24 start=142499840 need=32768 cache=142467072..142499840
+[disk] miss #25 start=142532608 need=32768 cache=142499840..142532608
+[disk] miss #26 start=142565376 need=32768 cache=142532608..142565376
+[disk] miss #27 start=142598144 need=32768 cache=142565376..142598144
+[disk] miss #28 start=142630912 need=32768 cache=142598144..142630912
+[disk] miss #29 start=142663680 need=32768 cache=142630912..142663680
+[disk] miss #30 start=142696448 need=32768 cache=142663680..142696448
+[disk] miss #31 start=142729216 need=32768 cache=142696448..142729216
+[disk] miss #32 start=142761984 need=32768 cache=142729216..142761984
+[disk] miss #33 start=142794752 need=32768 cache=142761984..142794752
+[disk] miss #34 start=2232320 need=32768 cache=142794752..142827520
+[disk] miss #35 start=35786752 need=32768 cache=2232320..2265088
+[disk] miss #36 start=35823616 need=32768 cache=35786752..35819520
+[disk] miss #37 start=2147614720 need=32768 cache=35823616..35856384
+[disk] miss #38 start=2181169152 need=32768 cache=2147614720..2147647488
+[disk] miss #39 start=2288562176 need=32768 cache=2181169152..2181201920
+[disk] miss #40 start=2288594944 need=32768 cache=2288562176..2288594944
+[test_runner] RV64 original disk suite ABI=glibc filter=Some("iozone")
+#### OS COMP TEST GROUP START iozone-glibc ####
+[SUITE-PLAN] cmd-01
+[SUITE-PLAN] cmd-02
+[SUITE-PLAN] cmd-03
+[SUITE-PLAN] cmd-04
+[SUITE-PLAN] cmd-05
+[SUITE-PLAN] cmd-06
+[SUITE-PLAN] cmd-07
+[SUITE-PLAN] cmd-08
+iozone automatic measurements
+[test_runner] setup: session=2 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=2 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone automatic measurements
+[SUITE-CASE-START] cmd-01
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:00:00 1970
+
+	Auto Mode
+	Record Size 1 kB
+	File size set to 4096 kB
+	Command line used: ./iozone -a -r 1k -s 4m
+	Output is in kBytes/sec
+	Time Resolution = 0.000031 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+                                                                    random    random      bkwd     record     stride
+              kB  reclen    write    rewrite      read    reread      read     write      read    rewrite       read    fwrite  frewrite     fread   freread
+            4096       1     18162     19458     20504     21962     11062     10893     11549      10208      11097     20950     19135     19367     18672
+
+iozone test complete.
+[test_runner] cmd-01: session=3 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-01 session=3 remaining=0
+[SUITE-CASE] cmd-01 status=reported exit=0
+iozone throughput write/read measurements
+[test_runner] setup: session=4 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=4 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughput write/read measurements
+[SUITE-CASE-START] cmd-02
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:00:04 1970
+
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 0 -i 1 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000032 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for  4 initial writers 	=   18334.55 kB/sec
+	Parent sees throughput for  4 initial writers 	=   16652.06 kB/sec
+	Min throughput per process 			=    4429.65 kB/sec
+	Max throughput per process 			=    4757.04 kB/sec
+	Avg throughput per process 			=    4583.64 kB/sec
+	Min xfer 					=     991.00 kB
+
+	Children see throughput for  4 rewriters 	=   18221.09 kB/sec
+	Parent sees throughput for  4 rewriters 	=   16943.01 kB/sec
+	Min throughput per process 			=    4498.26 kB/sec
+	Max throughput per process 			=    4721.16 kB/sec
+	Avg throughput per process 			=    4555.27 kB/sec
+	Min xfer 					=     988.00 kB
+
+	Children see throughput for  4 readers 		=   19510.33 kB/sec
+	Parent sees throughput for  4 readers 		=   18008.63 kB/sec
+	Min throughput per process 			=    4754.99 kB/sec
+	Max throughput per process 			=    5120.92 kB/sec
+	Avg throughput per process 			=    4877.58 kB/sec
+	Min xfer 					=     973.00 kB
+
+	Children see throughput for 4 re-readers 	=   20061.51 kB/sec
+	Parent sees throughput for 4 re-readers 	=   18429.45 kB/sec
+	Min throughput per process 			=    4941.20 kB/sec
+	Max throughput per process 			=    5162.46 kB/sec
+	Avg throughput per process 			=    5015.38 kB/sec
+	Min xfer 					=     991.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-02: session=5 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-02 session=5 remaining=0
+[SUITE-CASE] cmd-02 status=reported exit=0
+iozone throughput random-read measurements
+[test_runner] setup: session=26 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=26 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughput random-read measurements
+[SUITE-CASE-START] cmd-03
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:00:19 1970
+
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 0 -i 2 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000029 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for  4 initial writers 	=   19303.38 kB/sec
+	Parent sees throughput for  4 initial writers 	=   17693.51 kB/sec
+	Min throughput per process 			=    4725.79 kB/sec
+	Max throughput per process 			=    4967.50 kB/sec
+	Avg throughput per process 			=    4825.84 kB/sec
+	Min xfer 					=    1005.00 kB
+
+	Children see throughput for  4 rewriters 	=   18033.57 kB/sec
+	Parent sees throughput for  4 rewriters 	=   16887.15 kB/sec
+	Min throughput per process 			=    4385.98 kB/sec
+	Max throughput per process 			=    4631.54 kB/sec
+	Avg throughput per process 			=    4508.39 kB/sec
+	Min xfer 					=     998.00 kB
+
+	Children see throughput for 4 random readers 	=    9755.81 kB/sec
+	Parent sees throughput for 4 random readers 	=    9302.95 kB/sec
+	Min throughput per process 			=    2403.76 kB/sec
+	Max throughput per process 			=    2494.28 kB/sec
+	Avg throughput per process 			=    2438.95 kB/sec
+	Min xfer 					=     985.00 kB
+
+	Children see throughput for 4 random writers 	=   10192.71 kB/sec
+	Parent sees throughput for 4 random writers 	=    9535.54 kB/sec
+	Min throughput per process 			=    2456.28 kB/sec
+	Max throughput per process 			=    2604.44 kB/sec
+	Avg throughput per process 			=    2548.18 kB/sec
+	Min xfer 					=     968.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-03: session=27 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-03 session=27 remaining=0
+[SUITE-CASE] cmd-03 status=reported exit=0
+iozone throughput read-backwards measurements
+[test_runner] setup: session=48 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=48 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughput read-backwards measurements
+[SUITE-CASE-START] cmd-04
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:00:37 1970
+
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 0 -i 3 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000029 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for  4 initial writers 	=   19141.44 kB/sec
+	Parent sees throughput for  4 initial writers 	=   17487.04 kB/sec
+	Min throughput per process 			=    4744.94 kB/sec
+	Max throughput per process 			=    4885.45 kB/sec
+	Avg throughput per process 			=    4785.36 kB/sec
+	Min xfer 					=    1007.00 kB
+
+	Children see throughput for  4 rewriters 	=   17723.65 kB/sec
+	Parent sees throughput for  4 rewriters 	=   16312.02 kB/sec
+	Min throughput per process 			=    4215.14 kB/sec
+	Max throughput per process 			=    4630.09 kB/sec
+	Avg throughput per process 			=    4430.91 kB/sec
+	Min xfer 					=     981.00 kB
+
+	Children see throughput for 4 reverse readers 	=    9965.63 kB/sec
+	Parent sees throughput for 4 reverse readers 	=    9558.01 kB/sec
+	Min throughput per process 			=    2385.02 kB/sec
+	Max throughput per process 			=    2598.72 kB/sec
+	Avg throughput per process 			=    2491.41 kB/sec
+	Min xfer 					=     974.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-04: session=49 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-04 session=49 remaining=0
+[SUITE-CASE] cmd-04 status=reported exit=0
+iozone throughput stride-read measurements
+[test_runner] setup: session=66 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=66 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughput stride-read measurements
+[SUITE-CASE-START] cmd-05
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:00:51 1970
+
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 0 -i 5 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000029 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for  4 initial writers 	=   19756.15 kB/sec
+	Parent sees throughput for  4 initial writers 	=   17812.20 kB/sec
+	Min throughput per process 			=    4876.02 kB/sec
+	Max throughput per process 			=    5047.49 kB/sec
+	Avg throughput per process 			=    4939.04 kB/sec
+	Min xfer 					=     993.00 kB
+
+	Children see throughput for  4 rewriters 	=   18676.97 kB/sec
+	Parent sees throughput for  4 rewriters 	=   17099.53 kB/sec
+	Min throughput per process 			=    4425.57 kB/sec
+	Max throughput per process 			=    4894.04 kB/sec
+	Avg throughput per process 			=    4669.24 kB/sec
+	Min xfer 					=     939.00 kB
+
+	Children see throughput for 4 stride readers 	=   10546.69 kB/sec
+	Parent sees throughput for 4 stride readers 	=   10110.73 kB/sec
+	Min throughput per process 			=    2588.53 kB/sec
+	Max throughput per process 			=    2723.11 kB/sec
+	Avg throughput per process 			=    2636.67 kB/sec
+	Min xfer 					=     987.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-05: session=67 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-05 session=67 remaining=0
+[SUITE-CASE] cmd-05 status=reported exit=0
+iozone throughput fwrite/fread measurements
+[test_runner] setup: session=84 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=84 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughput fwrite/fread measurements
+[SUITE-CASE-START] cmd-06
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:01:05 1970
+
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 6 -i 7 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000030 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for  4 fwriters 	=   18575.99 kB/sec
+	Parent sees throughput for  4 fwriters 		=   17287.30 kB/sec
+	Min throughput per process 			=    4521.03 kB/sec
+	Max throughput per process 			=    4810.20 kB/sec
+	Avg throughput per process 			=    4644.00 kB/sec
+	Min xfer 					=    1024.00 kB
+
+	Children see throughput for  4 freaders 	=   19761.58 kB/sec
+	Parent sees throughput for  4 freaders 		=   18245.23 kB/sec
+	Min throughput per process 			=    4787.53 kB/sec
+	Max throughput per process 			=    5133.40 kB/sec
+	Avg throughput per process 			=    4940.40 kB/sec
+	Min xfer 					=    1024.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-06: session=85 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-06 session=85 remaining=0
+[SUITE-CASE] cmd-06 status=reported exit=0
+iozone throughput pwrite/pread measurements
+[test_runner] setup: session=98 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=98 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughput pwrite/pread measurements
+[SUITE-CASE-START] cmd-07
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:01:15 1970
+
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 9 -i 10 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000032 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for 4 pwrite writers 	=   19301.78 kB/sec
+	Parent sees throughput for 4 pwrite writers 	=   17373.78 kB/sec
+	Min throughput per process 			=    4740.04 kB/sec
+	Max throughput per process 			=    4948.80 kB/sec
+	Avg throughput per process 			=    4825.45 kB/sec
+	Min xfer 					=     992.00 kB
+
+	Children see throughput for 4 pread readers 	=   20758.16 kB/sec
+	Parent sees throughput for 4 pread readers 	=   18796.06 kB/sec
+	Min throughput per process 			=    5124.93 kB/sec
+	Max throughput per process 			=    5276.72 kB/sec
+	Avg throughput per process 			=    5189.54 kB/sec
+	Min xfer 					=    1011.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-07: session=99 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-07 session=99 remaining=0
+[SUITE-CASE] cmd-07 status=reported exit=0
+iozone throughtput pwritev/preadv measurements
+[test_runner] setup: session=112 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=112 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughtput pwritev/preadv measurements
+[SUITE-CASE-START] cmd-08
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:01:28 1970
+
+	Selected test not available on the version.
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 11 -i 12 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000032 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for  4 initial writers 	=   17805.12 kB/sec
+	Parent sees throughput for  4 initial writers 	=   16683.10 kB/sec
+	Min throughput per process 			=    4276.03 kB/sec
+	Max throughput per process 			=    4616.36 kB/sec
+	Avg throughput per process 			=    4451.28 kB/sec
+	Min xfer 					=    1014.00 kB
+
+	Children see throughput for  4 rewriters 	=   19866.98 kB/sec
+	Parent sees throughput for  4 rewriters 	=   18211.67 kB/sec
+	Min throughput per process 			=    4834.07 kB/sec
+	Max throughput per process 			=    5132.34 kB/sec
+	Avg throughput per process 			=    4966.74 kB/sec
+	Min xfer 					=     986.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-08: session=113 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-08 session=113 remaining=0
+[SUITE-CASE] cmd-08 status=reported exit=0
+#### OS COMP TEST GROUP END iozone-glibc ####
+[test_runner] RV64 original disk suite ABI=musl filter=Some("iozone")
+#### OS COMP TEST GROUP START iozone-musl ####
+[SUITE-PLAN] cmd-01
+[SUITE-PLAN] cmd-02
+[SUITE-PLAN] cmd-03
+[SUITE-PLAN] cmd-04
+[SUITE-PLAN] cmd-05
+[SUITE-PLAN] cmd-06
+[SUITE-PLAN] cmd-07
+[SUITE-PLAN] cmd-08
+iozone automatic measurements
+[test_runner] setup: session=126 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=126 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone automatic measurements
+[SUITE-CASE-START] cmd-01
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:01:38 1970
+
+	Auto Mode
+	Record Size 1 kB
+	File size set to 4096 kB
+	Command line used: ./iozone -a -r 1k -s 4m
+	Output is in kBytes/sec
+	Time Resolution = 0.000027 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+                                                                    random    random      bkwd     record     stride
+              kB  reclen    write    rewrite      read    reread      read     write      read    rewrite       read    fwrite  frewrite     fread   freread
+            4096       1     21506     22236     23034     23322     12057     11483     11597      11088      10936     18922     18209     18158     17573
+
+iozone test complete.
+[test_runner] cmd-01: session=127 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-01 session=127 remaining=0
+[SUITE-CASE] cmd-01 status=reported exit=0
+iozone throughput write/read measurements
+[test_runner] setup: session=128 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=128 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughput write/read measurements
+[SUITE-CASE-START] cmd-02
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:01:42 1970
+
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 0 -i 1 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000028 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for  4 initial writers 	=   19571.06 kB/sec
+	Parent sees throughput for  4 initial writers 	=   17725.67 kB/sec
+	Min throughput per process 			=    4807.97 kB/sec
+	Max throughput per process 			=    4932.09 kB/sec
+	Avg throughput per process 			=    4892.76 kB/sec
+	Min xfer 					=     994.00 kB
+
+	Children see throughput for  4 rewriters 	=   19014.08 kB/sec
+	Parent sees throughput for  4 rewriters 	=   17696.49 kB/sec
+	Min throughput per process 			=    4668.23 kB/sec
+	Max throughput per process 			=    4902.81 kB/sec
+	Avg throughput per process 			=    4753.52 kB/sec
+	Min xfer 					=    1004.00 kB
+
+	Children see throughput for  4 readers 		=   18417.07 kB/sec
+	Parent sees throughput for  4 readers 		=   17299.85 kB/sec
+	Min throughput per process 			=    4514.11 kB/sec
+	Max throughput per process 			=    4738.85 kB/sec
+	Avg throughput per process 			=    4604.27 kB/sec
+	Min xfer 					=    1018.00 kB
+
+	Children see throughput for 4 re-readers 	=   20285.57 kB/sec
+	Parent sees throughput for 4 re-readers 	=   18734.31 kB/sec
+	Min throughput per process 			=    4981.93 kB/sec
+	Max throughput per process 			=    5197.81 kB/sec
+	Avg throughput per process 			=    5071.39 kB/sec
+	Min xfer 					=    1009.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-02: session=129 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-02 session=129 remaining=0
+[SUITE-CASE] cmd-02 status=reported exit=0
+iozone throughput random-read measurements
+[test_runner] setup: session=150 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=150 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughput random-read measurements
+[SUITE-CASE-START] cmd-03
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:01:56 1970
+
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 0 -i 2 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000029 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for  4 initial writers 	=   17537.08 kB/sec
+	Parent sees throughput for  4 initial writers 	=   15865.81 kB/sec
+	Min throughput per process 			=    4294.43 kB/sec
+	Max throughput per process 			=    4496.53 kB/sec
+	Avg throughput per process 			=    4384.27 kB/sec
+	Min xfer 					=     992.00 kB
+
+	Children see throughput for  4 rewriters 	=   18601.68 kB/sec
+	Parent sees throughput for  4 rewriters 	=   17370.15 kB/sec
+	Min throughput per process 			=    4470.92 kB/sec
+	Max throughput per process 			=    4809.91 kB/sec
+	Avg throughput per process 			=    4650.42 kB/sec
+	Min xfer 					=    1002.00 kB
+
+	Children see throughput for 4 random readers 	=   10072.15 kB/sec
+	Parent sees throughput for 4 random readers 	=    9702.24 kB/sec
+	Min throughput per process 			=    2462.92 kB/sec
+	Max throughput per process 			=    2559.01 kB/sec
+	Avg throughput per process 			=    2518.04 kB/sec
+	Min xfer 					=    1012.00 kB
+
+	Children see throughput for 4 random writers 	=    9213.19 kB/sec
+	Parent sees throughput for 4 random writers 	=    8833.58 kB/sec
+	Min throughput per process 			=    2274.69 kB/sec
+	Max throughput per process 			=    2321.46 kB/sec
+	Avg throughput per process 			=    2303.30 kB/sec
+	Min xfer 					=    1017.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-03: session=151 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-03 session=151 remaining=0
+[SUITE-CASE] cmd-03 status=reported exit=0
+iozone throughput read-backwards measurements
+[test_runner] setup: session=172 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=172 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughput read-backwards measurements
+[SUITE-CASE-START] cmd-04
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:02:14 1970
+
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 0 -i 3 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000032 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for  4 initial writers 	=   16380.02 kB/sec
+	Parent sees throughput for  4 initial writers 	=   14954.40 kB/sec
+	Min throughput per process 			=    3995.73 kB/sec
+	Max throughput per process 			=    4216.85 kB/sec
+	Avg throughput per process 			=    4095.00 kB/sec
+	Min xfer 					=     974.00 kB
+
+	Children see throughput for  4 rewriters 	=   17178.96 kB/sec
+	Parent sees throughput for  4 rewriters 	=   16225.42 kB/sec
+	Min throughput per process 			=    4204.09 kB/sec
+	Max throughput per process 			=    4403.32 kB/sec
+	Avg throughput per process 			=    4294.74 kB/sec
+	Min xfer 					=     996.00 kB
+
+	Children see throughput for 4 reverse readers 	=    9410.26 kB/sec
+	Parent sees throughput for 4 reverse readers 	=    9021.00 kB/sec
+	Min throughput per process 			=    2309.80 kB/sec
+	Max throughput per process 			=    2389.46 kB/sec
+	Avg throughput per process 			=    2352.57 kB/sec
+	Min xfer 					=    1007.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-04: session=173 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-04 session=173 remaining=0
+[SUITE-CASE] cmd-04 status=reported exit=0
+iozone throughput stride-read measurements
+[test_runner] setup: session=190 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=190 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughput stride-read measurements
+[SUITE-CASE-START] cmd-05
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:02:28 1970
+
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 0 -i 5 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000030 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for  4 initial writers 	=   19577.96 kB/sec
+	Parent sees throughput for  4 initial writers 	=   17992.69 kB/sec
+	Min throughput per process 			=    4780.80 kB/sec
+	Max throughput per process 			=    5010.89 kB/sec
+	Avg throughput per process 			=    4894.49 kB/sec
+	Min xfer 					=     995.00 kB
+
+	Children see throughput for  4 rewriters 	=   19701.39 kB/sec
+	Parent sees throughput for  4 rewriters 	=   18445.29 kB/sec
+	Min throughput per process 			=    4849.02 kB/sec
+	Max throughput per process 			=    5105.91 kB/sec
+	Avg throughput per process 			=    4925.35 kB/sec
+	Min xfer 					=     990.00 kB
+
+	Children see throughput for 4 stride readers 	=   10253.89 kB/sec
+	Parent sees throughput for 4 stride readers 	=    9865.10 kB/sec
+	Min throughput per process 			=    2537.51 kB/sec
+	Max throughput per process 			=    2615.80 kB/sec
+	Avg throughput per process 			=    2563.47 kB/sec
+	Min xfer 					=     997.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-05: session=191 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-05 session=191 remaining=0
+[SUITE-CASE] cmd-05 status=reported exit=0
+iozone throughput fwrite/fread measurements
+[test_runner] setup: session=208 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=208 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughput fwrite/fread measurements
+[SUITE-CASE-START] cmd-06
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:02:42 1970
+
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 6 -i 7 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000029 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for  4 fwriters 	=   16738.40 kB/sec
+	Parent sees throughput for  4 fwriters 		=   15662.70 kB/sec
+	Min throughput per process 			=    4065.22 kB/sec
+	Max throughput per process 			=    4284.75 kB/sec
+	Avg throughput per process 			=    4184.60 kB/sec
+	Min xfer 					=    1024.00 kB
+
+	Children see throughput for  4 freaders 	=   16952.88 kB/sec
+	Parent sees throughput for  4 freaders 		=   15942.02 kB/sec
+	Min throughput per process 			=    4163.19 kB/sec
+	Max throughput per process 			=    4361.53 kB/sec
+	Avg throughput per process 			=    4238.22 kB/sec
+	Min xfer 					=    1024.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-06: session=209 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-06 session=209 remaining=0
+[SUITE-CASE] cmd-06 status=reported exit=0
+iozone throughput pwrite/pread measurements
+[test_runner] setup: session=222 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=222 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughput pwrite/pread measurements
+[SUITE-CASE-START] cmd-07
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:02:51 1970
+
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 9 -i 10 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000029 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for 4 pwrite writers 	=   19286.46 kB/sec
+	Parent sees throughput for 4 pwrite writers 	=   17617.61 kB/sec
+	Min throughput per process 			=    4792.97 kB/sec
+	Max throughput per process 			=    4903.18 kB/sec
+	Avg throughput per process 			=    4821.61 kB/sec
+	Min xfer 					=     997.00 kB
+
+	Children see throughput for 4 pread readers 	=   20435.55 kB/sec
+	Parent sees throughput for 4 pread readers 	=   18828.67 kB/sec
+	Min throughput per process 			=    4963.62 kB/sec
+	Max throughput per process 			=    5264.73 kB/sec
+	Avg throughput per process 			=    5108.89 kB/sec
+	Min xfer 					=    1011.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-07: session=223 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-07 session=223 remaining=0
+[SUITE-CASE] cmd-07 status=reported exit=0
+iozone throughtput pwritev/preadv measurements
+[test_runner] setup: session=236 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setup session=236 remaining=0
+[test_runner] iozone setup exit 0: ./busybox echo iozone throughtput pwritev/preadv measurements
+[SUITE-CASE-START] cmd-08
+	Iozone: Performance Test of File I/O
+	        Version $Revision: 3.506 $
+		Compiled for 64 bit mode.
+		Build: linux
+
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+	             Alexey Skidanov, Sudhir Kumar.
+
+	Run began: Thu Jan  1 00:03:05 1970
+
+	Selected test not available on the version.
+	Record Size 1 kB
+	File size set to 1024 kB
+	Command line used: ./iozone -t 4 -i 11 -i 12 -r 1k -s 1m
+	Output is in kBytes/sec
+	Time Resolution = 0.000029 seconds.
+	Processor cache size set to 1024 kBytes.
+	Processor cache line size set to 32 bytes.
+	File stride size set to 17 * record size.
+	Throughput test with 4 processes
+	Each process writes a 1024 kByte file in 1 kByte records
+
+	Children see throughput for  4 initial writers 	=   19044.48 kB/sec
+	Parent sees throughput for  4 initial writers 	=   17089.52 kB/sec
+	Min throughput per process 			=    4647.86 kB/sec
+	Max throughput per process 			=    4883.98 kB/sec
+	Avg throughput per process 			=    4761.12 kB/sec
+	Min xfer 					=     976.00 kB
+
+	Children see throughput for  4 rewriters 	=   19309.20 kB/sec
+	Parent sees throughput for  4 rewriters 	=   17883.01 kB/sec
+	Min throughput per process 			=    4754.07 kB/sec
+	Max throughput per process 			=    4897.25 kB/sec
+	Avg throughput per process 			=    4827.30 kB/sec
+	Min xfer 					=    1003.00 kB
+
+
+
+iozone test complete.
+[test_runner] cmd-08: session=237 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] cmd-08 session=237 remaining=0
+[SUITE-CASE] cmd-08 status=reported exit=0
+#### OS COMP TEST GROUP END iozone-musl ####
+[test_runner] all suites completed.
+[reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+==================================================
+All test suites completed!
+==================================================

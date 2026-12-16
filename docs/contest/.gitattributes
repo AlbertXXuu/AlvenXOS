@@ -1,0 +1,3 @@
+design-report.pdf binary
+evidence/*.txt text eol=lf
+evidence/*.tsv text eol=lf

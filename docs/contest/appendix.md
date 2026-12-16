@@ -1,0 +1,154 @@
+# AlvenXOS 设计附录与证据索引
+
+[返回内核设计正文](design-report.md) · [查看批次清单](evidence/runs.tsv) · [离线复核程序](verify_evidence.py)
+
+## 8. 参赛条件、AI 使用与评审清单
+
+### 8.1 届次和提交要求
+
+暂按[组委会 2026 年全国赛内核实现页面](https://course.educg.net/pages/contest/contest.jsp?contestCID=0&contestID=Z7zWWwTfti0&my=false&tabDocID=3467784)及[《2026 年全国大学生计算机系统能力大赛操作系统设计赛技术方案》](https://cxcyglpt.dlutci.edu.cn/static/uploads/res/compattach/202605/20260508173342_4558.pdf)准备。该届全国赛决赛安排在 8 月。本稿引用的 12 月回执供后续国赛准备，目标届次、平台仓库和截止时间由组长按相应正式通知重新确认。
+
+- **来源与过程，第 1–3 页。** 首次提交应标明基础版本，外部内容在使用位置注明出处，设计文档及答辩材料汇总用途、授权和本队增量。2026 方案要求初赛至少 8 次、决赛至少 4 次有说明的提交。需按参赛阶段核对有效记录，不能直接拿仓库总提交数抵充。
+- **工程与许可，第 1、5–6 页。** 工程须有完整源码、编译辅助文件、与本地一致的 Docker 配置，并取得平台完整功能和性能测试记录及有效成绩。源码许可需符合 GPL、Apache、BSD、木兰中的至少一种，技术文档及答辩材料采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。本稿记录要求，项目整体授权、文档发布授权及逐文件兼容性仍待队伍确认。
+- **评审与实机，第 3–4、7 页。** 2026 初赛测例和过程材料各占 50%。决赛另含现场虚拟机和物理板卡测试、设计文档及答辩。VisionFive 2、2K1000LA 尚无本批实测。进展幻灯片、演示视频、最终答辩材料与正式回执另行准备。
+
+### 8.2 AI 工具使用记录
+
+| 环节 | 工具、交互与成果 | 复核状态 |
+|---|---|---|
+| 工程与验证 | 前期 Codex 项目会话按团队指令参与合并候选准备、运行入口适配、QEMU 诊断、定时器试验和回执汇总。本文以 Git 差异、原串口和散列核对结果 | 各人补当时实际模型、日期、输入输出、采纳的文件与改动、人工检查和完整交互存档。历史模型未确认的条目暂留空 |
+| 本次设计稿 | OpenAI Codex，基于 GPT-6。团队委托阅读往届国赛设计，围绕本项目两条运行链撰稿并仅提交文档分支。反馈要求优先采用 GitLab 原件，发布后对齐 `ec337ec`。据此完成架构图、源码追踪、实测对照表、复现步骤和来源清单 | 本轮只读已有试验数据，未重新构建或执行测试。组长及模块负责人待复核技术表述、署名及许可。此表为交互摘要，原会话需另行保留 |
+
+图示依据本队源码及第 3.6、6.1 节的实测表。团队要求从大赛侧栏的优秀作品中参考图文组织方法，并用代码生成图片。OpenAI Codex（基于 GPT-6）据此编写绘图程序、先生成四张 PNG。独审后按团队委托追查系统调用、内存、调度与 I/O 实现，新增十幅图，修订验收命令，整理脱敏串口并用历史正反例复核检查程序。按评审需要编排本地 PDF，核对图表、书签和长散列。按团队反馈，插图采用 AlvenX 图表色板，保留线型与标记形状以区分数据系列。组内复核时可按第 6.3 节重新生成。
+
+依据技术方案第 2 页，Git 提交记录、开发文档、设计文档和答辩 PPT 都要单列工具、模型、场景、产出及交互记录。提交前由三人比对开发记录与实际采纳差异，缺项如实注明。
+
+### 8.3 下一次评审需要的证据
+
+| 优先级 | 负责人 | 可验收的交付 |
+|---|---|---|
+| 阻塞 | 陈星宇、AlbertXXuu | 在同一龙芯网络负载对齐 UDP 收发、定时 IRQ、watchdog 唤醒和队列调度，分别取得双目录五项结果、组尾、清场与宿主退出。保留原时限及失败日志 |
+| 阻塞 | AlbertXXuu | D 的双架构整盘记录，单列 RV64 TCP_CRR、libctest、UnixBench 和 pipe。核对 [tools/Dockerfile](../../tools/Dockerfile) 的 QEMU 7.0.0 和 [arceos/Dockerfile](../../arceos/Dockerfile) 的 9.2.4 与实测 10.0.2 的差异，补可复建镜像摘要 |
+| 待验证 | 内存负责人、陈星宇 | 同限额回收压力及校验、多核定时迁移、真实板卡启动、外设和长稳记录。说明 CPU 数、时钟源、运行时间与失败条件 |
+| 提交前 | 三人，组长汇总 | 固定线上提交、内核及盘散列，归档原始串口和判分版本，补平台流水号、可访问证据链接、个人增量与 AI 记录、授权和目标届次通知 |
+
+### 8.4 国赛优秀作品的参考范围
+
+以下按 **PDF 文件从 1 开始的页序** 标注。2026 年的 Unicus、HITOS、拼好核来自[大赛官网](https://os.educg.net/#/index?TYPE=26OS_K)的“优秀作品开源”栏目。2025 年名次依据 [OS 赛道获奖目录](https://github.com/oscomp/os-competition-info/blob/main/os-kernel-winners.md)。以下正文用于设计表达和评审方法对照，图、文字、代码和成绩均未从样本移入本稿。早期研发是否另有借鉴，由各模块负责人逐项申报。
+
+| 样本与实际阅读位置 | 本稿采用的组织方法与本队区别 |
+|---|---|
+| 哈工大（深圳）Unicus [Kairix 决赛文档](https://gitlab.eduxiji.net/educg-group-48535-3229427/T2026181239910993-776/-/blob/fbe3ce550e622265babd347996f92b8abc9dc2fa/Unicus%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)，PDF 9、70 页，图 1-1、9-1 | 总览图区分公共层与架构入口，异常处理图并排说明两种路径。图 1 追踪本队两种陷入指令抵达同一 ABI 分派的位置 |
+| 哈工大 [HITOS 内核设计文档](https://gitlab.eduxiji.net/educg-group-48535-3229427/T2026102139911088-2581/-/blob/284aab00884a779a5d693817c24b62a0d76f8e7b/HITOS%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)，PDF 5、31 页，第 1、11 章 | 将总体依赖和一次用户程序执行过程分开解释。图 2 用 Git 程序读入和对象写入核对文件系统边界 |
+| 杭电拼好核 [KernelX 设计文档](https://gitlab.eduxiji.net/educg-group-48535-3229427/T2026103369910030-2889/-/blob/12ac84b6401cbddf75ca937ad485f8437cb3dc1d/%E8%AE%BE%E8%AE%A1%E6%96%87%E6%A1%A3.pdf)，PDF 6、12 页，图 1、2 | 从系统结构细化到文件系统抽象。本文按实际后端区分只读 EXT4、内存文件与独立挂载，分别说明可验证的写入范围 |
+| 火箭队 [RocketOS 决赛文档](https://gitlab.eduxiji.net/T202510213995926/oskernel2025-rocketos/-/blob/f8b51fbbf7ea1242391a3bfecc22e7bc47121a9d/docs/RocketOS%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)，第 1、5 章，PDF 5–6、37、39 页 | 总体架构与模块调用分开呈现。AlvenXOS 将磁盘区域、只读根和可写目录分别纳入路径分析，解释谁接受写入、谁保持原始字节 |
+| rustflyer [NighthawkOS 决赛文档](https://gitlab.eduxiji.net/T202518123995755/oskernel2025-nighthawkos/-/blob/main/NighthawkOS%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)，第 2、6、7、10 章，PDF 7–8、51、75、94 页 | 先标明架构差异，再交代等待行为与参考来源。本队用已有 axtask 每核队列和任务票号解释唤醒，不把其异步调度结构套入本项目 |
+| [Starry Mix 公开决赛文档](https://github.com/chyyuu/starry-mix/blob/main/%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)，第 1、7、13 章，PDF 6–7、32、39、61 页 | 将上游组件和团队改动分列。对比其文件系统重构，本项目保留 ext4-view，只读路径更容易校验，代价是必须另证写入的持久性 |
+| [NoAxiom 公开决赛文档](https://github.com/NoAxiom/NoAxiom-OS/blob/main/docs/final.pdf)，第 1、7、8、9 章，PDF 6–7、68、104、115–116 页 | 从完整应用检查内核接口。本文把 Git 的对象库一致性、来源库与克隆库的严格校验作为可重复判据 |
+| 武大 [OSOSOS 公开决赛材料](https://gitlab.eduxiji.net/T2026104869910278/oskernel2026-ososos/-/blob/main/docs/%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)，PDF 8、59–60 页 | 参考其开发过程和时钟分节方式。本队用固定周期、首次改造、失效现场及恢复版串联实测。仅作 2026 参赛资料参考 |
+
+[Starry Mix 赛时仓库](https://gitlab.eduxiji.net/educg-group-36002-2710490/starry-mix)和 [NoAxiom 赛时仓库](https://gitlab.eduxiji.net/educg-group-36002-2710490/T202510336995214-148)匿名访问进入登录页，表中这两份正文来自队伍公开 PDF，未核对其与赛时仓库版本逐字一致。
+
+## 9. 实测输入索引
+
+以下为本机原始记录的定位信息。表中内核和盘散列均为 SHA-256。原盘、内核、开发入口差异与原始日志存放在队内证据目录，未随本 Markdown 上传。审阅时按批次目录和文件名索取，避免把本机绝对路径当作队友可访问的链接。默认构建产物用于核对构建，专项结果只对应下表指定的实跑内核。
+
+### 9.1 盘与构建标识
+
+| 盘 | 内容 | SHA-256 |
+|---|---|---|
+| RV | RV64 竞赛复合盘 | `d6cc78e723533edacdf09e3133bebdd97e0c763c00bd57547daa0b8b4549a7ed` |
+| LA | 龙芯竞赛复合盘 | `9b6ad5b4faa5f19313fac5d029f1ba6289252206568068e62d5b1c1cd6c2bbf7` |
+| Git | RV64 Git 开发用 EXT4 | `61a5a58565ca554a280c649383ffed3a1ee12afebd36827bffd9785814bd366f` |
+| UB | RV64 UnixBench 受控开发盘 | `da8dbcd70bb4131a2b7557c00614f73ec7083f8de06ad9f2f477fa56d073c865` |
+
+D 的默认构建 `CARGO_NET_OFFLINE=true make -j2 all` 退出 0。RV64 为 `75fff35c32317f7a9fdc4eef962d37c339bdddd4f03a7660e179ebe655eb164e`，龙芯为 `67745facef8a43da8e624783c309e15ad212c310452b8e069ab444804162276f`。未把下表的定向运行算入这两份默认产物。
+
+| 额外输入 | SHA-256 |
+|---|---|
+| A 的 Git 诊断入口差异 | `01377a616b667c96c67909a6ff17fb70f98148622c3c27496b9f70ec88b85309` |
+| Git 开发盘 smoke.sh | `133917d29a27369b2bd60c7e354c214eadfbb4bc73d27e518efe502539014ba6` |
+| A 的龙芯 core 补丁 | `6760e309cf2499b09ba280d13d265cc86e5c85f5b530891ae414fc840cbac662` |
+| B 到 C 初版 | `729e9931688dd85fe0879851a0f1506a4f838c1e391dd6b1c8a771cc97dfc8f7` |
+| C 初版到恢复版 | `5146927babc62ade85d898b0ce8d1074f7df5f0897931520ee6f7d3418c244f5` |
+| B 到 D 完整差异 | `39b2e52c085a92833029547a5414510ad7deef19d300f3746460b7b8e247fbda` |
+
+### 9.2 原始运行批次
+
+表中 25 个运行目录均核对过 `input.sha256` 和 `output.sha256`，每批前后一致。退出列是宿主退出码。先在对应批次中读取 `serial.log`、`host-status.txt` 和实际命令，再核对逐例报告。批次根目录按队内证据根目录相对定位。
+
+| 代码与用途 | 盘 | 内核 SHA-256 | 退出 | 目录标识 |
+|---|---|---|---:|---|
+| D · RV64 basic | RV | `13fca3f3f156cd0219309ec56482b75d25a7fc265dac34fbe20e68eea4750c8d` | 0 | `发布/runs/check-dual-riscv64.vDxu4ZO2` |
+| D · 龙芯 basic | LA | `9b0f24700519067428f93114749752ca61db4f151e54f5324459f39aac09a796` | 0 | `发布/runs/check-dual-loongarch64.ogCag27s` |
+| D · RV64 五项及网络 | RV | `efea20af84d390d842c07f0a467586cec39da493328f60451f2708722393574c` | 0 | `发布/rv-ltp-net/run` |
+| D · 龙芯五项 | LA | `bc3c58568423de2a5bf5d22e8db122d1ba2772814574834a8e6b3aca7767ee5f` | 0 | `发布/la-ltp/run` |
+| D · 龙芯网络，停于 glibc | LA | `ce190fc69bc326d26b3f3854d52f9ea357c337d1688f2f4cda482cbb2e7853df` | 124 | `发布/la-net/run` |
+| D · 龙芯网络，仅 musl | LA | `ffe17208b678ea1075f37dc7513601340012b278e0568637a83e778ac4321c4f` | 124 | `发布/la-net-musl/run` |
+| B · RV64 basic | RV | `a7371ecb240f85ae41ba495de123cf5a9a82259559831060ed7111a97fc1e3bf` | 0 | `组合/runs/check-dual-riscv64.ciMNDoAE` |
+| B · 龙芯 basic | LA | `49114dee74fefe43b5d9336e0015c25615de9b59ea77d069ee6cce16d187faef` | 0 | `组合/runs/check-dual-loongarch64.lpbHx2YW` |
+| B · 龙芯网络，停于 glibc | LA | `66d1e28c6a2676d787b5697a6fda56c66b2db5bea2275ff951b890061f1e9a6e` | 124 | `组合/loongarch-netperf/run` |
+| B · 龙芯网络，仅 musl | LA | `0f7e9bb3c0c3d35c1782ec691a7b60e1d6c8fed14bd96e1458e117b196eba200` | 124 | `组合/loongarch-netperf-musl/run` |
+| B · RV64 musl 计时 | RV | `7be4e81f7f13ee256ef377e5db8fcf89f9d48e4f8f9e1b97988078c8369a7ec2` | 0 | `组合/rv64-clock-musl/run` |
+| B · 龙芯 musl 计时 | LA | `e8138d6d533cfd0e53dc00ededb8cac502ed313523ecefef36582f6233ded099` | 0 | `组合/loongarch-clock-musl/run` |
+| C · 龙芯 musl 初版 | LA | `5bfc855b7b2668f2f1e020b7d09b9e502a5c145fe910964b050af1c9fd07105d` | 124 | `组合/loongarch-deadline-musl/run` |
+| C · 重装后龙芯 musl | LA | `c3e6db66c91c0d52aca78da74d7f3ee7ae94b603cea814b123bbac066900db28` | 0 | `组合/loongarch-deadline-musl-rearm/run` |
+| A · RV64 basic | RV | `0e7b3568e4684179511d629ad3c05fe51a7570b141fd48134879b2925787d028` | 0 | `基础/runs/check-dual-riscv64.JSaalTYZ` |
+| A · 龙芯 basic | LA | `9611eb8d3ee3424d083e94cfc05e0c69200127a4a820cb9a3878d1a8aa50760d` | 0 | `基础/runs/check-dual-loongarch64.TLlC6I4E` |
+| A · RV64 整盘 | RV | `d226e389bb317b0856a3167e296bb6550d10a5f5f5a01e01043221e84899a8c3` | 0 | `整盘/rv64-dual-twelve/run` |
+| A · RV64 Git 专用入口 | Git | `3c5ed1850d71dc34531cf7f74b8984b1841160ecbafa622a43243280a748b316` | 0 | `alvenxos-git-7a031a6.nyTF7HD3` |
+| A · UnixBench 原盘诊断 | RV | `7c10aefb0b2f9f4dc71f26f1a5b5d7c6c826cb75c102fc9fe1f34421c3ad0f2e` | 0 | `脚本/stock/run` |
+| A · UnixBench 开发盘对照 | UB | `7c10aefb0b2f9f4dc71f26f1a5b5d7c6c826cb75c102fc9fe1f34421c3ad0f2e` | 0 | `脚本/control/run` |
+| A · RV64 glibc 网络诊断 | RV | `9e30344b2a88aa01520ecc29a286ac3d9169cfa9516f2af7697a27701dcb584b` | 0 | `alvenxos-netperf-7a031a6.uS3N77ZG/run` |
+| A 加 core · 龙芯两目录 | LA | `7f21d6a04ddf0ea23577ed555b6512f998990a8e795e4d6fe61001f1b49b31b1` | 0 | `转储/run-la.8Q4IJypP/run` |
+| A 加 core · RV64 两目录 | RV | `d5ab37ef3a92fde0439f17f9cca6a16a3f0b35fd63c36ca597a2ab2bc68a04d2` | 0 | `转储/run-rv.sSkAeMRx/run` |
+| A 加 core · 龙芯正负探针 | LA | `eafd459bc4e7187fdc084d74193472cce313106531bd5338dff47ca584471585` | 0 | `转储/run-probe.mZ8W60Cb/run` |
+| A 加 core · 龙芯浮点探针 | LA | `3bb4921a71c4262f45b9ae6773bebc414cf20dd9377ecc27ca6208a24a398163` | 0 | `alvenxos-la-fpe-7a031a6.9cRNPsM4/run` |
+
+- 发布目录为 `alvenxos-release-7a031a6.pXoFid47`
+- 组合目录为 `alvenxos-joint-7a031a6.rMi2ALfk`
+- 基础目录为 `alvenxos-dual-basic-20261216-7a031a6.BxMLOTyA`
+- 整盘目录为 `alvenxos-rv64-full-20261216-7a031a6.XLW4yK6P/7a031a63638fe072be8279698ebf1f875c5a91f3`
+- 脚本目录为 `alvenxos-unixbench-20261216-7a031a6.o6yPShpj`
+- 转储目录为 `alvenxos-la-core-7a031a6.tuzm29bJ`
+
+C 初版的两次诊断采样另存于组合目录下的 `loongarch-deadline-musl/irq-sample` 与 `loongarch-deadline-musl/register-sample`。采样按预设时间结束，不覆盖 260 秒宿主超时的原记录。
+
+### 9.3 历史故障与性能对照
+
+#### 等待事件
+
+本次对照的内核 SHA-256 如下。原档目录为 `rv64-score-evidence-20261203/<完整提交>/<libc>/<批次>/`，按上表定位。
+
+| 版本 | 目录 | 内核 SHA-256 |
+|---|---|---|
+| `141fddc` | glibc | `d859f921f997d586ae4e53990f9d0d2c00c5e3236323e9f14e6a96cce1c6ccd1` |
+| `141fddc` | musl | `405cbbfba7abffe9cd4255e77da425f1beb14b8d0cf2e146cdfbb99fc163df0b` |
+| `ee1184f` | glibc | `6599e37e5690e6ac6bec6800af57bd4bf0b448608dc8874737245e6d7187938b` |
+| `ee1184f` | musl | `f32d1d2adcf221651040f9d6f7b067e6a32f05b6d89927f9fe5c8f0e475709ca` |
+
+#### 锁页迁移
+
+现存串口位于 `rv64-locked-move-evidence` 的 `baseline`、`cross`、`guards/cross` 和 `stock` 子目录，各有 `input.sha256` 和 `host-status.txt`。探针及 Linux 参考记录归入 `rv64-vmsplice-evidence/integrated-ad5ab03/cross`。这组实验的 QEMU 小版本还需核实。
+
+| 历史专项输入 | SHA-256 |
+|---|---|
+| 静态探针 vm_lock | `7381fcd10cb34248b0de9f938dff8cea7adc7602b0ec77ca2a22518d0a35e876` |
+| 两版共用开发盘 | `4397f9043a73055ab13ea36aa343425ae9ade21dd1c4c017994b4a28e6f4d44b` |
+| 父提交诊断核 | `8726cde9175036f4ed79261e806c345859e56b5acbaa9955be54f29c022c141d` |
+| 修复版诊断核 | `95866edc6a172431fe31692a9380de43140444e4e1600ca1b48c0bea2b91fa59` |
+| 修复版负例盘 | `cd9669e59dcc05f9ed040dc0ad8f224dd52cc9015bd6fa6137612c541b8923bc` |
+| 修复版原盘专项核 | `3c70007cafaaa6d08be2cf8d39e1dd7c7290d40cbce4905b187f0ab0c5800089` |
+| RV64 原复合盘 | `d6cc78e723533edacdf09e3133bebdd97e0c763c00bd57547daa0b8b4549a7ed` |
+
+#### 小文件读取
+
+队内目录 `alvenxos-rv64-io-followup-evidence-20261204` 的 `iozone-repeated-summary.json` 保存逐项输入。按 `baseline-iozone`、`candidate-iozone` 下的 `run-1` 和 `run-2` 查询 `serial.log`、`qemu-effective-argv.txt`、`context.txt` 与 `input.sha256`。原盘沿用第 9 节 RV 复合盘，以下给出专项内核 SHA-256。
+
+| 批次 | 优化前 | 优化后 |
+|---|---|---|
+| iozone | `be231479b08465ec44f1c700ec0f3182c231d650c2d521426b8236975fbd4384` | `866886fcf485392755c6364c4a56b53e64de22e4890d977664d48df5f81b6644` |
+| probe | `762aec1f176e24521a40e5ef30ae36458a46779128e088084ac266b9c6aedc1d` | `b015e3184032c98ca61d47cacd0e861610e5b07eb890eeea0225dcbb99ff28b4` |
+| candidate-read-ltp | 未在本批运行 | `cdd308efa4f6ed4e2389c5cb92401f2d925f1166c68f4d825bf7f1119dd6a7fb` |
+
+两次 probe 单独使用读边界镜像 `3236cf9af3282bd9fbe9ddf21c543688756d7997e275774872f31d4de9443f0e`。判分脚本 SHA-256 为 `889a637f053b12a91bf4429b96442efb3d5dc25170ae1377f0443785f9f63807`。

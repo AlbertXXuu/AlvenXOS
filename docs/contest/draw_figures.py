@@ -83,11 +83,12 @@ class Figure:
 
 def architecture():
     f = Figure(1, "两种陷入入口，共用一套 Linux ABI", "AlvenXOS   /   ec337ec", 773)
-    for y, label in [(148, "用户程序"), (259, "架构入口"), (370, "兼容层"),
+    for y, label in [(148, "用户态"), (259, "内核态"), (370, "内核入口"),
                      (481, "内核服务"), (607, "支撑模块"), (719, "平台与设备")]:
         f.text(31, y, label, 22, MUTED, True, "l")
     f.box(176, 118, 1050, 178, SURFACE)
-    f.text(613, 148, "runner 装载用户 ELF     ·     glibc / musl     ·     Git、LTP 与性能程序", 22)
+    f.text(613, 148, "用户 ELF     ·     glibc / musl     ·     Git、LTP 与性能程序", 22)
+    f.line(30, 196, 1050, 196, MUTED, 1)
     for left, arch, trap in [(176, "RV64", "ecall  进入     /     sret  返回"),
                              (624, "LoongArch64", "syscall  进入     /     ertn  返回")]:
         x = left + 213
@@ -95,7 +96,7 @@ def architecture():
         f.node(left, 214, 426, arch, trap)
         f.arrow(x, 304, x, 338)
     f.box(176, 340, 1050, 400, INDIGO)
-    f.text(613, 370, "Linux ABI     /     系统调用分派、用户内存检查与错误返回", 24, WHITE, True)
+    f.text(613, 370, "runner    ·    ELF 装载   /   Linux ABI 分派   /   用户内存检查与错误返回", 22, WHITE, True)
     services = [
         ("进程管理", "线程组、信号与等待", "axmm  /  axtask", "地址空间与每核队列"),
         ("文件系统", "描述符、路径与挂载", "EXT4  /  memfs", "另有 VFAT 与 ext2 后端"),
@@ -115,7 +116,7 @@ def architecture():
 
 
 def git_io():
-    f = Figure(2, "只读根盘上的 Git 如何写入对象库", "RV64   /   7a031a6   /   开发盘", 615)
+    f = Figure(6, "只读根盘上的 Git 如何写入对象库", "RV64   /   7a031a6   /   开发盘", 615)
     f.text(31, 139, "01   载入程序", 23, BLUE, True, "l")
     f.text(1050, 139, "整盘挂载失败后再尝试 /dev/vda1", 20, MUTED, False, "r")
     f.node(30, 171, 294, "VirtIO 块盘", "DiskRegion")
@@ -140,7 +141,7 @@ def git_io():
 
 
 def deadlines():
-    f = Figure(3, "短睡眠提前唤醒，调度仍按 100 Hz 记账", "龙芯   /   时序示意", 656)
+    f = Figure(10, "睡眠按期唤醒，调度保留 100 Hz 相位", "龙芯   /   时序示意", 656)
     f.text(31, 135, "假设线程在 1 ms 时请求睡眠 1 ms，目标时刻为 2 ms。", 22, INK, False, "l")
     f.text(1050, 135, "单调时钟  /  ms", 20, MUTED, False, "r")
     x0, step = 240, 78
@@ -164,9 +165,9 @@ def deadlines():
     for y in range(211, 355, 12):
         f.line(due, y, due, y + 6, INDIGO, 2)
     f.text(due + 12, 229, "到期", 20, INDIGO, True, "l")
-    f.text(1003, 229, "检查到期任务并记账", 20, DEEP_VIOLET, True, "r")
+    f.text(1003, 229, "检查到期任务与调度时点", 20, DEEP_VIOLET, True, "r")
     f.text(due + 12, 337, "唤醒中断", 20, BLUE, True, "l")
-    f.text(1003, 337, "调度记账", 20, INK, True, "r")
+    f.text(1003, 337, "调度时点", 20, INK, True, "r")
     f.line(tick, 355, tick, 377, INK, 4)
     f.line(30, 424, 1050, 424, LINE)
     f.text(31, 464, "返回用户态前的同周期检查", 23, INK, True, "l")
@@ -197,7 +198,7 @@ def sleep_data():
 
 def sleep_chart():
     rows = sleep_data()
-    f = Figure(4, "七档睡眠请求的额外等待时间", "龙芯   /   musl   /   单轮", 685)
+    f = Figure(14, "七档睡眠请求的额外等待时间", "龙芯   /   musl   /   单轮", 685)
     f.text(31, 137, "额外等待 = 实测睡眠中位数 − 请求时长", 22, INK, False, "l")
     f.text(1050, 137, "LTP nanosleep01    ·    单位 ms", 20, MUTED, False, "r")
     f.text(34, 202, "请求", 21, INK, True, "l")
@@ -232,8 +233,206 @@ def sleep_chart():
     f.save("sleep-overrun")
 
 
+def paired(number, title, version, name, lanes, rows, conclusion):
+    """Parallel paths. Each row is a step, read down a column."""
+    height = 236 + 111 * len(rows)
+    f = Figure(number, title, version, height)
+    for i, (x, bg, fg) in enumerate([(30, SKY, BLUE), (554, LILAC, DEEP_VIOLET)]):
+        f.text(x + 248, 129, lanes[i], 23, fg, True)
+        for j, row in enumerate(rows):
+            y = 163 + j * 111
+            if j:
+                f.arrow(x + 248, y - 21, x + 248, y - 2, fg)
+            f.node(x, y, 496, *row[i], bg, fg)
+    f.text(540, height - 41, conclusion, 21, INK, True)
+    f.save(name)
+
+
+def sequence(number, title, version, name, actors, events, result):
+    """A local box denotes a state check. Arrows cross object boundaries."""
+    f = Figure(number, title, version, 280 + len(events) * 77)
+    centers = (201, 540, 879)
+    for x, actor in zip(centers, actors):
+        f.box(x - 156, 121, x + 156, 175, INK)
+        f.text(x, 148, actor, 22, WHITE, True)
+        f.line(x, 175, x, 197 + 77 * len(events), LINE, 3)
+    for i, (src, dst, text) in enumerate(events):
+        y = 226 + 77 * i
+        x1, x2 = centers[src], centers[dst]
+        if src == dst:
+            f.box(x1 - 152, y - 24, x1 + 152, y + 24, LILAC)
+            f.text(x1, y, text, 20, DEEP_VIOLET, True)
+        else:
+            f.arrow(x1, y + 12, x2, y + 12, BLUE)
+            f.text((x1 + x2) / 2, y - 10, text, 20, BLUE, True)
+        f.text(32, y, str(i + 1), 17, MUTED)
+    f.text(540, 234 + 77 * len(events), result, 21, INK, True)
+    f.save(name)
+
+
+def process_figures():
+    paired(2, "同一条系统调用的两种入口", "ec337ec   /   用户态陷入", "traps",
+           ("RV64", "LoongArch64"), [
+               (("ecall", "sscratch 换栈，保存 sepc"),
+                ("syscall", "PRMD.PPLV 分流，保存 ERA")),
+               (("切换内核地址空间", "写 satp，执行 sfence.vma"),
+                ("恢复内核运行环境", "直接映射窗口，取任务内核栈")),
+               (("分派旧式 clone", "第 4 参数 tls，第 5 参数 child_tid"),
+                ("分派旧式 clone", "第 4 参数 child_tid，第 5 参数 tls")),
+               (("sret", "恢复用户 satp 与用户寄存器"),
+                ("ertn", "恢复 PGDL、ERA 与 PRMD")),
+           ], "共用的陷入帧约定    ·    x[17] 保存调用号，x[10…15] 保存参数")
+    paired(3, "共享资源与退出记录的归属", "ec337ec   /   任务生命周期", "lifetime",
+           ("进程式创建", "线程式创建"), [
+               (("新建线程组", "子进程的 TID 与 TGID 相同"),
+                ("CLONE_THREAD", "新 TID，沿用原 TGID")),
+               (("独立地址空间", "私有页按条件共享，写时复制"),
+                ("共享地址空间", "每个线程保留独立陷入现场")),
+               (("组长退出", "若还有成员，保留退出记录"),
+                ("非组长退出", "移出成员集合，自行回收 PCB")),
+               (("组空且组长已退出", "父进程可取得终止状态"),
+                ("不独立交给父进程 wait", "线程库可通过清零 TID 字完成会合")),
+           ], "父进程用 WNOWAIT 可观察事件并保留记录，消费式等待才将其取走")
+
+
+def memory_figures():
+    f = Figure(4, "私有可写页在首次写入时分离", "ec337ec   /   4 KiB", 557)
+    for x, heading in [(30, "fork 完成后"), (561, "子进程写入后")]:
+        f.text(x, 134, heading, 24, INK, True, "l")
+        f.node(x, 179, 222, "父 PTE", "只读，保留 COW")
+        f.node(x, 329, 222, "子 PTE", "只读，保留 COW" if x == 30 else "可写，清除 COW",
+               LILAC, DEEP_VIOLET)
+        if x == 30:
+            f.node(x + 300, 254, 186, "物理帧 F", "父子共享", SURFACE, INK)
+            f.arrow(x + 222, 224, x + 299, 281, BLUE)
+            f.arrow(x + 222, 374, x + 299, 317, VIOLET)
+        else:
+            f.node(x + 300, 179, 186, "原帧 F", "内容不变", SURFACE, INK)
+            f.node(x + 300, 329, 186, "新帧 F′", "写入副本", LILAC, DEEP_VIOLET)
+            f.arrow(x + 222, 224, x + 299, 224, BLUE)
+            f.arrow(x + 222, 374, x + 299, 374, VIOLET)
+    f.line(538, 129, 538, 421, LINE)
+    f.box(30, 453, 1050, 533, SKY)
+    f.text(540, 478, "父子 VMA 均允许写入，PTE 暂时撤去写权限。", 22, BLUE, True)
+    f.text(540, 509, "分配新帧失败时保留原映射，不向共享帧开放写权限。", 20, INK)
+    f.save("cow")
+    sequence(5, "写者退出后，谁还持有这 64 页", "RV64   /   e2a7650", "pinned",
+             ("子进程", "管道中的页引用", "父进程"), [
+                 (0, 0, "锁定 256 KiB 源区"),
+                 (0, 1, "vmsplice 分给 8 条管道"),
+                 (0, 0, "等长迁移，改 8 个字节"),
+                 (0, 2, "解除映射并退出，父进程等待返回"),
+                 (1, 1, "保留固定引用"),
+                 (1, 2, "tee 与 splice 交付两份数据"),
+                 (2, 2, "逐字节核对并检查 EOF"),
+             ], "第 2–9 轮空闲页数    253,712  →  253,648  →  253,712    ·    首轮另计")
+
+
+def files_figures():
+    f = Figure(7, "三个描述符，两次打开，一个文件", "ec337ec   /   示例", 550)
+    for x, title in zip((153, 527, 908), ("FdTable 槽位", "共享偏移和打开状态", "覆盖层对象")):
+        f.text(x, 139, title, 23, INK, True)
+    for i, (label, desc) in enumerate([("fd 3", "首次 open"), ("fd 7", "复制 fd 3"), ("fd 8", "再次 open")]):
+        top = 177 + i * 107
+        f.node(30, top, 246, label, desc)
+        f.arrow(276, top + 45, 375, [251, 306, 436][i], BLUE)
+    f.node(377, 233, 300, "打开对象 A", "读满 100 B 后偏移为 100", LILAC, DEEP_VIOLET)
+    f.node(377, 391, 300, "打开对象 B", "尚未读，偏移为 0", LILAC, DEEP_VIOLET)
+    f.node(775, 303, 272, "RegularFile", "同一文件内容", SURFACE, INK)
+    f.arrow(677, 278, 774, 325, VIOLET)
+    f.arrow(677, 436, 774, 369, VIOLET)
+    f.text(540, 516, "unlink 移除名称。已有打开引用仍然存活，关闭一个槽位不会撤销其他引用。", 21)
+    f.save("fd")
+    sequence(8, "读者准备睡眠时，写者先送来数据", "ec337ec   /   一种交错", "pipe",
+             ("读者", "管道缓冲与代数", "写者"), [
+                 (1, 0, "先读 g，锁内发现缓冲空"),
+                 (0, 0, "释放缓冲锁"),
+                 (2, 1, "提交字节，代数变为 g + 1"),
+                 (2, 2, "通知时尚无等待读者"),
+                 (0, 0, "持等待队列锁复核 g"),
+                 (0, 1, "代数已变，跳过睡眠重查"),
+             ], "代数变化只提示重新检查，数据可能已被其他读者取走。")
+
+
+def io_chart():
+    data = REPORT.read_text(encoding="utf-8").split("| 测点 | glibc 优化前", 1)[1]
+    rows = [r.strip("|").split("|") for r in data.splitlines()[2:9]]
+    f = Figure(9, "单进程最高吞吐的变化", "RV64   /   iozone   /   ABBA", 692)
+    f.text(30, 141, "相对优化前的变化率（%）", 21, INK, True, "l")
+    f.text(833, 141, "glibc  ●", 22, BLUE, True)
+    f.text(984, 141, "musl  ■", 22, DEEP_VIOLET, True)
+    for n in range(0, 13, 2):
+        x = 160 + 49 * n
+        f.line(x, 204, x, 590, LINE)
+        f.text(x, 181, str(n), 20, MUTED)
+    for i, row in enumerate(rows):
+        y = 233 + 54 * i
+        f.text(30, y, row[0].strip(), 22, INK, True, "l")
+        for j, color in enumerate([BLUE, VIOLET]):
+            n = float(row[3 + j * 3].strip().rstrip("%"))
+            if not 0 <= n <= 12:
+                raise ValueError("Revisit iozone axis bounds")
+            h, x = y - 8 + 16 * j, 160 + n * 49
+            f.line(160, h, x, h, color, 4)
+            if j:
+                f.d.rectangle(px(x - 5, h - 5, x + 5, h + 5), color)
+            else:
+                f.d.ellipse(px(x - 6, h - 6, x + 6, h + 6), color)
+            f.text(833 + 151 * j, y, f"+{n:.2f}%", 21, DEEP_VIOLET if j else BLUE, True)
+    f.box(30, 612, 1050, 670, SURFACE)
+    f.text(540, 641, "换用父进程合计吞吐，musl 重读下降 2.12%，fread 下降 0.81%。", 22, INK, True)
+    f.save("iozone")
+
+
+def timing_figures():
+    f = Figure(11, "跨过三个周期，上层只收到一次通知", "ec337ec   /   源码推演", 478)
+    for n in range(0, 46, 5):
+        x = 102 + 20 * n
+        f.text(x, 151, str(n), 21, MUTED)
+        f.line(x, 182, x, 260, LINE, 1)
+    f.line(102, 221, 1002, 221, MUTED, 2)
+    for n in (10, 20, 30):
+        x = 102 + 20 * n
+        f.d.rectangle(px(x - 7, 214, x + 7, 228), VIOLET)
+    f.d.ellipse(px(793, 212, 811, 230), BLUE)
+    f.line(902, 194, 902, 248, INK, 4)
+    f.text(1031, 151, "ms", 18, MUTED)
+    f.text(502, 285, "三个调度时点", 20, DEEP_VIOLET, True)
+    f.text(799, 285, "IRQ", 20, BLUE, True)
+    f.text(924, 285, "下一时点", 20, INK, True)
+    f.node(30, 325, 303, "35 ms 处理 IRQ", "原 next_tick = 10 ms")
+    f.node(381, 325, 316, "推进 3 个周期", "next_tick = 40 ms", LILAC, DEEP_VIOLET)
+    f.node(745, 325, 305, "返回 true 一次", "调用一次调度 tick", SURFACE, INK)
+    f.arrow(334, 370, 380, 370)
+    f.arrow(698, 370, 744, 370)
+    f.save("late-irq")
+    sequence(12, "通知与超时同时命中一次等待", "同一阻塞期   /   可能交错", "wakeup",
+             ("定时回调", "任务状态与运行队列", "队列通知"), [
+                 (0, 0, "票号匹配，准备唤醒"),
+                 (2, 1, "先尝试解除阻塞"),
+                 (1, 1, "Blocked → Ready 成功"),
+                 (1, 1, "完成切换后入队一次"),
+                 (0, 1, "再尝试同一状态转换"),
+                 (1, 1, "已非 Blocked，跳过"),
+             ], "先通过票号检查并不预留运行队列位置。重新阻塞后的跨核交错需要另验。")
+    sequence(13, "一次浮点异常如何成为可等待的退出事件", "龙芯   /   A 加转储补丁", "core",
+             ("来宾探针", "异常与转储路径", "父进程"), [
+                 (0, 1, "浮点除法触发 ECODE 18"),
+                 (1, 1, "登记 SIGFPE"),
+                 (1, 1, "核对身份、可转储性和限额"),
+                 (1, 1, "写出 40,960 B ELF core"),
+                 (1, 2, "发布带转储标志的状态"),
+                 (2, 2, "核对信号和转储标志"),
+             ], "QEMU 探针观察    ·    waitid 见 CLD_DUMPED 与 SIGFPE，waitpid 状态字为 136")
+
+
 if __name__ == "__main__":
     architecture()
+    process_figures()
+    memory_figures()
     git_io()
+    files_figures()
+    io_chart()
     deadlines()
+    timing_figures()
     sleep_chart()
