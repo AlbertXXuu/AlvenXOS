@@ -22,38 +22,9 @@ AlvenXOS 要让同一批 Linux 用户程序在 RV64 和 LoongArch64 上完成真
 
 两端共享系统调用语义和进程对象。启动入口、陷入现场、总线和时钟由架构相关代码处理。测试程序是普通来宾进程，runner 在内核中负责装载、限时、回收和输出结果。
 
-```mermaid
-graph TB
-    U["用户态 ELF · glibc / musl · Git / LTP / 性能程序"]
-    RV["RV64 · ecall / sret"]
-    LA["LoongArch64 · syscall / ertn"]
-    S["Linux ABI · 参数与用户内存检查 · errno"]
-    P["进程、线程组、信号与等待"]
-    V["FD 表、路径解析、挂载与可写覆盖层"]
-    N["套接字与就绪通知"]
-    M["axmm · 地址空间、缺页与回收"]
-    T["axtask · 运行队列与每核定时队列"]
-    B["块设备 · EXT4 读取 / FAT16 挂载"]
-    I["axnet · smoltcp"]
-    H["axhal / axdriver · RV64 MMIO / LoongArch64 PCI"]
-    R["runner · ELF 装载、会话清理与串口判定"]
-    R --> U
-    U --> RV
-    U --> LA
-    RV --> S
-    LA --> S
-    S --> P
-    S --> V
-    S --> N
-    P --> M
-    P --> T
-    V --> B
-    N --> I
-    M --> H
-    T --> H
-    B --> H
-    I --> H
-```
+![图 1　RV64 与 LoongArch64 从各自的陷入入口进入同一系统调用分派，进程、文件和网络服务分别使用所示的支撑模块。](figures/architecture.png)
+
+**图 1　双架构内核分层。** 箭头表示从来宾程序进入内核的主要调用方向。以打开文件为例，RV64 的 `ecall` 和龙芯的 `syscall` 都进入共享分派，之后按同一套路径和描述符规则处理。图中的平台层为各模块提供底层能力。
 
 **启动边界。** RV64 从 OpenSBI 进入内核。龙芯将跳板置于已加载内核段之后的 RAM，避开 QEMU 的固件闪存映射。[构建脚本](../../compat/tools/build_runner.sh)分别选择 MMIO 和 PCI 总线。ArceOS 完成内存、设备、文件系统和调度初始化。[runner 主入口](../../compat/oscomp-runner/src/main.rs)安装陷入处理、启用时钟、登记设备并创建常驻的 PID 1。这个 PCB 负责接管孤儿进程，正常终场只应剩它。
 
@@ -72,6 +43,10 @@ graph TB
 ## 3. 运行链一 · 从 VirtIO 块盘到 Git 对象库
 
 ### 3.1 读入程序与提交写入分开处理
+
+![图 2　从 VirtIO 读入只读 EXT4 上的 Git 程序，经系统调用把临时文件发布到内存中的 /tmp。](figures/git-io.png)
+
+**图 2　RV64 开发盘中的读写边界。** 沿蓝色箭头从左向右读入程序，再沿紫色箭头从右向左追踪写入。两份对象库都在本次启动的可写目录里，原盘可以留作独立校验。
 
 1. [块设备层](../../compat/oscomp-runner/src/drivers/blockdev.rs)把整盘和分区注册成磁盘区域。[myfs](../../compat/oscomp-runner/src/myfs.rs)先尝试从整盘读 EXT4，失败再查 `/dev/vda1`。两处都失败会退回 RAM 文件系统。验收必须同时看到 EXT4 挂载成功和盘内 ELF 真正执行，只有启动横幅不足以证明读到了指定盘。
 2. [EXT4 适配层](../../compat/oscomp-runner/src/ext4_vfs.rs)提供目录、文件和元数据读取。[ELF 装载器](../../compat/oscomp-runner/src/elf_loader.rs)准备映射、栈和陷入上下文。两架构经各自的 [RV64 入口](../../compat/oscomp-runner/src/trap/mod.rs)及[龙芯入口](../../compat/oscomp-runner/src/trap_la64/mod.rs)进入同一[系统调用分派](../../compat/oscomp-runner/src/syscall.rs)。
@@ -94,6 +69,10 @@ B 在龙芯上用 100 Hz 周期中断检查到期任务。对于刚错过一次�
 
 - **下一次硬件中断**取最早睡眠目标和下一调度时点中较早者。队列里的墙钟时刻先扣除 epoch 偏移，再与单调时钟域的调度时点比较。
 - **下一次调度记账**保持原有 10 ms 相位。提前到来的唤醒中断处理过期事件并重装，只有跨过调度时点才推进调度时钟。用户态和内核态分别处理用户时间和待结算的内核时间。
+
+![图 3　若在第 1 ms 请求睡眠 1 ms，周期检查到第 10 ms 才处理，最近期限唤醒可在第 2 ms 触发中断。](figures/deadlines.png)
+
+**图 3　周期检查与最近期限唤醒。** 在这个示例中，D 于第 2 ms 检查唤醒事件，第 10 ms 仍按原相位记账。下方三个分支对应返回用户态前的重装保护。实际延迟见第 6.1 节。
 
 龙芯 [HAL](../../arceos/modules/axhal/src/time.rs) 用平台计数单位换算绝对期限，饱和减法处理已过期目标，向上对齐到四个计数，最小为四。一次写入 TCFG，置使能位、清周期位。中断确认仍由[陷入入口](../../compat/oscomp-runner/src/trap_la64/mod.rs)写 TICLR。寄存器定义见 [LoongArch 手册第 7.6 节](https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html#timer-configuration)。
 
@@ -154,6 +133,10 @@ B 在龙芯上用 100 Hz 周期中断检查到期任务。对于刚错过一次�
 
 测试 LTP 20240524 的 `/musl/ltp/testcases/bin/nanosleep01`。对照组为 B 的两架构，实验组为 C 的龙芯重装版。两架构使用各自原盘上的 ELF。各组合独立启动 **1 轮**，下表给出该轮样本中位数。最后两列通过情况直接取 LTP 的逐档判据。样本数是单轮内部迭代数。
 
+![图 4　龙芯 musl 单轮七档睡眠测试，B 有两档通过，C 七档通过。1 ms 档额外等待从 8.999 ms 降到 0.203 ms。](figures/sleep-overrun.png)
+
+**图 4　龙芯 musl 的单轮对照。** 横轴表示额外等待时长，方块与圆点的水平距离表示改动幅度。以 1 ms 请求为例，B 的睡眠中位数为 9.999 ms，减去请求时长得到 8.999 ms。C 的对应值为 0.203 ms。100 ms 档两者只相差 0.115 ms，改进幅度随请求时长而变。
+
 | 请求 ms | 样本数 | B RV64 中位数 ms | B 龙芯中位数 ms | C 重装后龙芯中位数 ms | B 龙芯 | C 龙芯 |
 |---:|---:|---:|---:|---:|---|---|
 | 1 | 500 | 1.147 | 9.999 | 1.203 | TFAIL | TPASS |
@@ -210,6 +193,17 @@ echo "$out"
 
 对照串口中的用例计划、子断言、退出值、`SUITE-CLEANUP` 及最后的 PCB 表。宿主超时、缺少组尾、用例未执行、`TCONF` 和只产出指标分别列示。复现 A 的 RV64 十二套时另取 A 干净源码，取消所有专项变量，仅显式设置 `ALVENX_TEST_ABI=both`，`make -j2 kernel-rv`，用 RV64 的默认 BIOS、VirtIO MMIO、受限用户网络、快照及 7,200 秒宿主上限。开发 Git、core 探针和调试日志还需要第 9 节注明的专用输入或入口。
 
+### 6.3 复现本文插图
+
+图 1 至图 4 均由[绘图程序](draw_figures.py)生成，仓库中已包含可直接查看的 PNG。图 1、2 按源码调用关系绘制，图 3 是时序示意，图 4 直接读取第 6.1 节表格中的 B、C 两列中位数与 LTP 判据。
+
+在**文档分支**的仓库根目录使用 Python 3.9 及以上版本和 Pillow 10 及以上版本运行以下命令。程序会覆盖四张插图，不会启动 QEMU。当前图使用 Windows 微软雅黑与 Pillow 11.1.0。Linux 可使用 Noto Sans CJK，也可通过 `ALVEN_FONT` 和 `ALVEN_FONT_BOLD` 指定中文常规、粗体字体文件。
+
+```bash
+python -m pip install Pillow==11.1.0
+python docs/contest/draw_figures.py
+```
+
 ## 7. 基础版本、复用组件与授权
 
 仓库的首提交提供工作起点。它不能替代第三方原始版本、历史许可和逐处来源标注。下表按 D 的清单、锁文件和随附说明列出关键依赖。复核入口为 [runner 清单](../../compat/oscomp-runner/Cargo.toml)、[runner 锁文件](../../compat/oscomp-runner/Cargo.lock)及 [ArceOS 清单](../../arceos/Cargo.toml)。
@@ -223,12 +217,15 @@ echo "$out"
 | [musl 1.2.5](../../compat/vendor/musl/README.md)、[glibc locale](../../compat/vendor/glibc-locale/README.md)、[libgcc](../../compat/vendor/libgcc/README.md) | RV64 解释器及四个调度调用的 ABI 补丁、Ubuntu 2.35-0ubuntu3 的 C.UTF-8 数据、交叉工具链展开运行库 | musl 以归档内 COPYRIGHT 为准，主体 MIT。locale 保留 COPYRIGHT 与 LGPL 文本。libgcc 保留 GPLv3 及 GCC Runtime Library Exception，核对实际工具链 |
 | 内存分支 `9bf2827` 提及 xin-os | 需对照引入前后的映射、压缩和回收实现逐项核查 | 内存负责人补仓库地址、提交、复制或借鉴范围、文件内标注与授权。现阶段不能将整段归为本队原创 |
 
-### 往届资料如何使用
+### 国赛优秀作品的参考范围
 
-页码按 **PDF 文件从 1 开始的页序**。2025 年名次依据 [OS 赛道获奖目录](https://github.com/oscomp/os-competition-info/blob/main/os-kernel-winners.md)。以下正文用于设计表达和评审方法对照，图、文字、代码和成绩均未从样本移入本稿。早期研发是否另有借鉴，由各模块负责人逐项申报。
+以下按 **PDF 文件从 1 开始的页序** 标注。2026 年的 Unicus、HITOS、拼好核来自[大赛官网](https://os.educg.net/#/index?TYPE=26OS_K)的“优秀作品开源”栏目。2025 年名次依据 [OS 赛道获奖目录](https://github.com/oscomp/os-competition-info/blob/main/os-kernel-winners.md)。以下正文用于设计表达和评审方法对照，图、文字、代码和成绩均未从样本移入本稿。早期研发是否另有借鉴，由各模块负责人逐项申报。
 
 | 样本与实际阅读位置 | 本稿采用的组织方法与本队区别 |
 |---|---|
+| 哈工大（深圳）Unicus [Kairix 决赛文档](https://gitlab.eduxiji.net/educg-group-48535-3229427/T2026181239910993-776/-/blob/fbe3ce550e622265babd347996f92b8abc9dc2fa/Unicus%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)，PDF 9、70 页，图 1-1、9-1 | 总览图区分公共层与架构入口，异常处理图并排说明两种路径。图 1 追踪本队两种陷入指令抵达同一 ABI 分派的位置 |
+| 哈工大 [HITOS 内核设计文档](https://gitlab.eduxiji.net/educg-group-48535-3229427/T2026102139911088-2581/-/blob/284aab00884a779a5d693817c24b62a0d76f8e7b/HITOS%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)，PDF 5、31 页，第 1、11 章 | 将总体依赖和一次用户程序执行过程分开解释。图 2 用 Git 程序读入和对象写入核对文件系统边界 |
+| 杭电拼好核 [KernelX 设计文档](https://gitlab.eduxiji.net/educg-group-48535-3229427/T2026103369910030-2889/-/blob/12ac84b6401cbddf75ca937ad485f8437cb3dc1d/%E8%AE%BE%E8%AE%A1%E6%96%87%E6%A1%A3.pdf)，PDF 6、12 页，图 1、2 | 从系统结构细化到文件系统抽象。本文按实际后端区分只读 EXT4、内存文件与独立挂载，分别说明可验证的写入范围 |
 | 火箭队 [RocketOS 决赛文档](https://gitlab.eduxiji.net/T202510213995926/oskernel2025-rocketos/-/blob/f8b51fbbf7ea1242391a3bfecc22e7bc47121a9d/docs/RocketOS%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)，第 1、5 章，PDF 5–6、37、39 页 | 总体架构与模块调用分开呈现。AlvenXOS 将磁盘区域、只读根和可写目录分别纳入路径分析，解释谁接受写入、谁保持原始字节 |
 | rustflyer [NighthawkOS 决赛文档](https://gitlab.eduxiji.net/T202518123995755/oskernel2025-nighthawkos/-/blob/main/NighthawkOS%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)，第 2、6、7、10 章，PDF 7–8、51、75、94 页 | 先标明架构差异，再交代等待行为与参考来源。本队用已有 axtask 每核队列和任务票号解释唤醒，不把其异步调度结构套入本项目 |
 | [Starry Mix 公开决赛文档](https://github.com/chyyuu/starry-mix/blob/main/%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)，第 1、7、13 章，PDF 6–7、32、39、61 页 | 将上游组件和团队改动分列。对比其文件系统重构，本项目保留 ext4-view，只读路径更容易校验，代价是必须另证写入的持久性 |
@@ -253,6 +250,8 @@ echo "$out"
 |---|---|---|
 | 工程与验证 | 前期 Codex 项目会话按团队指令参与合并候选准备、运行入口适配、QEMU 诊断、定时器试验和回执汇总。本文以 Git 差异、原串口和散列核对结果 | 各人补当时实际模型、日期、输入输出、采纳的文件与改动、人工检查和完整交互存档。历史模型未确认的条目暂留空 |
 | 本次设计稿 | OpenAI Codex，基于 GPT-6。团队委托阅读往届国赛设计，围绕本项目两条运行链撰稿并仅提交文档分支。反馈要求优先采用 GitLab 原件，发布后对齐 `ec337ec`。据此完成架构图、源码追踪、实测对照表、复现步骤和来源清单 | 本轮只读已有试验数据，未重新构建或执行测试。组长及模块负责人待复核技术表述、署名及许可。此表为交互摘要，原会话需另行保留 |
+
+图示的原始输入是本队源码与第 6.1 节的实测表。团队要求从大赛侧栏的优秀作品中参考图文组织方法，并用代码生成图片。OpenAI Codex（基于 GPT-6）据此编写绘图程序、生成四张 PNG 并核对显示和数据。组内复核时可按第 6.3 节重新生成。
 
 依据技术方案第 2 页，Git 提交记录、开发文档、设计文档和答辩 PPT 都要单列工具、模型、场景、产出及交互记录。提交前由三人比对开发记录与实际采纳差异，缺项如实注明。
 
