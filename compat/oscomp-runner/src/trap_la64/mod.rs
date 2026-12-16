@@ -35,7 +35,7 @@ use crate::task::{
     current_user_token, deliver_signal, exit_current_and_run_next_by_signal,
     suspend_current_and_run_next, SIGBUS, SIGILL, SIGSEGV,
 };
-use crate::timer::{check_timer, poll_real_timers};
+use crate::timer::{handle_deadline_interrupt, poll_real_timers};
 
 pub use context::TrapContext;
 
@@ -308,9 +308,12 @@ pub fn trap_handler() -> ! {
         }
         if estat & ESTAT_IS_TIMER != 0 {
             clear_timer_interrupt();
-            check_timer();
-            crate::task::account_cpu_time(true, 1);
-            suspend_current_and_run_next();
+            if handle_deadline_interrupt() {
+                crate::task::account_cpu_time(true, 1);
+                suspend_current_and_run_next();
+            } else {
+                axtask::preempt_if_pending();
+            }
         } else if !external_pending {
             panic!("unexpected LoongArch interrupt: ESTAT={:#x}", estat);
         }
@@ -548,6 +551,9 @@ pub fn trap_return() -> ! {
     unsafe extern "C" {
         fn __restore(frame: usize, pgdl: usize) -> !;
     }
+    // Helpers above may reschedule. Arm the returning CPU, never a remote one.
+    axhal::asm::disable_irqs();
+    crate::timer::set_next_trigger();
     unsafe { __restore(frame_kva, pgdl) }
 }
 
@@ -567,10 +573,10 @@ pub extern "C" fn la64_trap_from_kernel(_cx: *mut TrapContext) {
         }
         if estat & ESTAT_IS_TIMER != 0 {
             clear_timer_interrupt();
-            check_timer();
-            // Unlocked accounting only: this may interrupt any lock-holding
-            // code path (see `task::note_kernel_tick`).
-            crate::task::note_kernel_tick();
+            if handle_deadline_interrupt() {
+                // Kernel IRQs may interrupt code holding a PCB lock.
+                crate::task::note_kernel_tick();
+            }
             return;
         }
         if external_pending {

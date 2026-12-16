@@ -44,6 +44,14 @@ pub fn enable_deadline_clock(period: u64) {
     // when it initializes the timer immediately before returning to userspace.
     let clock = unsafe { DEADLINE_CLOCK.current_ref_mut_raw() };
     if clock.period == period {
+        // Reuse this CPU's earliest wakeup and existing tick phase. Never
+        // advance the scheduler or expire events on the user-return path.
+        #[cfg(target_arch = "loongarch64")]
+        if axhal::time::local_timer_needs_rearm() {
+            // SAFETY: the local IrqSave above covers both the read and rearm.
+            let earliest = unsafe { TIMER_LIST.current_ref_raw().next_deadline() };
+            clock.arm(earliest);
+        }
         return;
     }
     clock.period = period;
