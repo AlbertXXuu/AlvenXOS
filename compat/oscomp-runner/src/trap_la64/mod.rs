@@ -39,6 +39,13 @@ use crate::timer::{check_timer, poll_real_timers};
 
 pub use context::TrapContext;
 
+/// Linux user_pt_regs fields absent from the architecture-neutral trap page.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CoreTrap {
+    pub orig_a0: usize,
+    pub badv: usize,
+}
+
 global_asm!(include_str!("trap.S"));
 
 // ---------------------------------------------------------------- CSRs
@@ -59,6 +66,7 @@ const ECODE_SYS: usize = 0xb; // syscall
 const ECODE_BRK: usize = 0xc; // breakpoint
 const ECODE_INE: usize = 0xd; // instruction not implemented
 const ECODE_IPE: usize = 0xe; // privileged instruction error
+const ECODE_FPE: usize = 0x12; // floating-point exception (not FPU disabled)
 
 // `ECFG` line numbers.
 const ECFG_TIMER_LINE: usize = 11;
@@ -282,6 +290,15 @@ pub fn trap_handler() -> ! {
         }
     }
 
+    // BADV is stale on unrelated traps. Keep only addresses for user access faults.
+    // Never read a CSR later in the exit path after a possible context switch.
+    if ecode != ECODE_SYS {
+        let address = match ecode {
+            ECODE_PIL | ECODE_PIS | ECODE_PIF | ECODE_PME | ECODE_PPI | ECODE_ALE => badv,
+            _ => 0,
+        };
+        crate::task::record_core_trap(CoreTrap { orig_a0: 0, badv: address });
+    }
     let mut restart_wait = None;
     if ecode == ESTAT_INT && has_pending_interrupt(estat) {
         // ------------------------------------------------------ interrupt
@@ -310,6 +327,8 @@ pub fn trap_handler() -> ! {
                     let args = [cx.x[10], cx.x[11], cx.x[12], cx.x[13], cx.x[14], cx.x[15]];
                     (cx, syscall_pc, sys_num, args)
                 };
+                // Save the incoming a0 before the syscall replaces r4 with its return value.
+                crate::task::record_core_trap(CoreTrap { orig_a0: args[0], badv: 0 });
                 let result = syscall_dispatch(sys_num, args);
                 if matches!(sys_num, SYS_WAITPID | SYS_WAITID)
                     && result == -(axerrno::LinuxError::EINTR.code() as isize)
@@ -454,6 +473,10 @@ fn handle_exception(ecode: usize, badv: usize, estat: usize) -> bool {
             let pc = current_trap_cx().sepc;
             axlog::warn!("Unaligned access at addr={:#x}, pc={:#x}", badv, pc);
             current_add_signal(SIGBUS);
+            false
+        }
+        ECODE_FPE => {
+            current_add_signal(crate::task::SIGFPE);
             false
         }
         ECODE_BRK => {

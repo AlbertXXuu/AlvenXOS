@@ -166,6 +166,18 @@ fn current_task_ext_ptr() -> *mut crate::TaskExtImpl {
     ptr
 }
 
+#[cfg(target_arch = "loongarch64")]
+pub(crate) fn record_core_trap(info: crate::trap::CoreTrap) {
+    // SAFETY: only the current user task accesses this distinct extension field.
+    unsafe { (*current_task_ext_ptr()).core_trap = info }
+}
+
+#[cfg(target_arch = "loongarch64")]
+pub(crate) fn core_trap() -> crate::trap::CoreTrap {
+    // SAFETY: the extension belongs to this task and the snapshot is copied.
+    unsafe { (*current_task_ext_ptr()).core_trap }
+}
+
 /// View a `TrapContext` as a mutable byte slice (for `AddrSpace::read`).
 ///
 /// # Safety
@@ -1114,7 +1126,7 @@ pub fn exit_current_and_run_next_by_signal(signum: usize) -> ! {
     );
 
     let pcb = current_pcb();
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(has_user_trap)]
     crate::core_dump::fatal_exit(&pcb, signum);
     crate::syscall::robust::cleanup(&pcb);
     clear_child_tid(&pcb);

@@ -2681,7 +2681,7 @@ pub fn request_group_exit(tgid: Pid, exit_code: i32) -> usize {
 /// * killed by signal: `signum & 0x7f`, so `status & 0x7f != 0`
 ///   (`WIFSIGNALED(status)` is true and `WTERMSIG(status) == signum`).
 ///
-/// The core-dump bit (`0x80`) is not reported because no core is written.
+/// Preserve the core bit supplied by wait_status after a successful core write.
 pub fn encode_wait_status(exit_code: i32, exit_signal: usize) -> u32 {
     if exit_signal != 0 {
         (exit_signal as u32) & 0xff

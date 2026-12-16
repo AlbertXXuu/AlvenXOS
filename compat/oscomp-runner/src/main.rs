@@ -31,7 +31,7 @@ mod trace;
 //    只出现在架构层内部。
 #[cfg(target_arch = "riscv64")]
 mod board;
-#[cfg(target_arch = "riscv64")]
+#[cfg(has_user_trap)]
 mod core_dump;
 #[cfg(target_arch = "riscv64")]
 mod sbi;
@@ -141,6 +141,9 @@ pub struct TaskExtImpl {
     /// Being per-task is what keeps one process's syscall from clobbering
     /// another's saved registers.
     pub trap_cx: TrapContext,
+    // User trap metadata stays in the task, outside the 72-slot assembly/signal frame.
+    #[cfg(target_arch = "loongarch64")]
+    core_trap: trap::CoreTrap,
     /// 维度三：内核态 tick 计数（`stime` 的原料）。
     ///
     /// 内核态时钟中断可能落在**任意持锁点**上（比如某个 syscall 正持有
@@ -163,6 +166,8 @@ impl TaskExtImpl {
             is_user,
             trap_ctx_vaddr: crate::process::layout::trap_context_base(),
             trap_cx: TrapContext::zeroed(),
+            #[cfg(target_arch = "loongarch64")]
+            core_trap: trap::CoreTrap::default(),
             kernel_ticks: core::sync::atomic::AtomicU64::new(0),
         }
     }

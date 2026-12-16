@@ -239,7 +239,7 @@ pub fn lookup(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str) -> Option
         return Some(ProcEntry { is_dir: true, size: 512 });
     }
     // 维度五：`/proc/sys/kernel/pid_max`、`/proc/sys/kernel/threads-max`。
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(has_user_trap)]
     if path == "/proc/sys/kernel/core_pattern" {
         return Some(ProcEntry { is_dir: false, size: 5 });
     }
@@ -407,7 +407,7 @@ pub fn entries(
     if path == "/proc/sys/kernel" {
         return Some(alloc::vec![
             (String::from("sem"), false),
-            #[cfg(target_arch = "riscv64")]
+            #[cfg(has_user_trap)]
             (String::from("core_pattern"), false),
             (String::from("msgmax"), false),
             (String::from("msgmnb"), false),
@@ -531,7 +531,7 @@ fn content(guard: &MutexGuard<'_, ProcessControlBlock>, path: &str, read_address
         out.push(b'\n');
         return Some(out);
     }
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(has_user_trap)]
     if path == "/proc/sys/kernel/core_pattern" { return Some(b"core\n".to_vec()); }
     if path == "/proc/sys/kernel/pid_max" || path == "/proc/sys/kernel/threads-max" {
         return Some(b"32768\n".to_vec());

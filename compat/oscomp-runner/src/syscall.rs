@@ -1153,7 +1153,7 @@ fn sys_clone(
         output_buf: parent.output_buf.clone(),
         model: {
             let mut model = parent.model.fork_copy(is_thread, flags & CLONE_NEWUTS != 0);
-            #[cfg(target_arch = "riscv64")]
+            #[cfg(has_user_trap)]
             { model.dumpable = parent.model.dumpable.clone(); }
             model
         },
@@ -1648,7 +1648,7 @@ fn replace_process_image(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> A
         let kept = guard.model.exec_keep();
         guard.model = kept;
         guard.model.task_comm = Some(process::executable_comm(&execfn));
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(has_user_trap)]
         {
             let ordinary = match &backing {
                 process::ExecBacking::File(access) => {
@@ -6787,7 +6787,7 @@ fn sys_prctl(option: usize, arg2: usize, _arg3: usize, _arg4: usize) -> AxResult
         PR_SET_DUMPABLE => {
             let pcb = current_pcb();
             let mut guard = pcb.lock();
-            if cfg!(target_arch = "riscv64") && arg2 > 1 { return Err(AxError::InvalidInput); }
+            if cfg!(has_user_trap) && arg2 > 1 { return Err(AxError::InvalidInput); }
             guard.model.dumpable.store(arg2 != 0, Ordering::Release);
             Ok(0)
         }
@@ -7879,7 +7879,7 @@ where
         return Err(linux_err(LinuxError::EPERM));
     }
     cred.fixup_uid_capabilities(&guard.model.cred);
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(has_user_trap)]
     if (cred.euid, cred.egid, cred.fsuid, cred.fsgid) !=
         (guard.model.cred.euid, guard.model.cred.egid, guard.model.cred.fsuid, guard.model.cred.fsgid) {
         guard.model.dumpable.store(false, Ordering::Release);
@@ -7966,7 +7966,7 @@ fn sys_setfsuid(uid: usize) -> AxResult<isize> {
     if guard.model.cred.capabilities.has(crate::cred::CAP_SETUID)
         || [guard.model.cred.uid, guard.model.cred.euid, guard.model.cred.suid].contains(&(uid as u32))
     {
-        if cfg!(target_arch = "riscv64") && old != uid as u32 { guard.model.dumpable.store(false, Ordering::Release); }
+        if cfg!(has_user_trap) && old != uid as u32 { guard.model.dumpable.store(false, Ordering::Release); }
         guard.model.cred.set_fsuid(uid as u32);
     }
     Ok(old as isize)
@@ -7980,7 +7980,7 @@ fn sys_setfsgid(gid: usize) -> AxResult<isize> {
     if guard.model.cred.capabilities.has(crate::cred::CAP_SETGID)
         || [guard.model.cred.gid, guard.model.cred.egid, guard.model.cred.sgid].contains(&(gid as u32))
     {
-        if cfg!(target_arch = "riscv64") && old != gid as u32 { guard.model.dumpable.store(false, Ordering::Release); }
+        if cfg!(has_user_trap) && old != gid as u32 { guard.model.dumpable.store(false, Ordering::Release); }
         guard.model.cred.fsgid = gid as u32;
     }
     Ok(old as isize)

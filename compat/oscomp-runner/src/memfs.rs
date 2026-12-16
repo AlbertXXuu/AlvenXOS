@@ -1871,7 +1871,7 @@ impl FileSystem {
     /// Publish a completed diagnostic image under the normal writable overlay.
     /// Validate the final directory entry without following a symlink. Holding
     /// the namespace and attribute locks binds all checks to the chosen inode.
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(has_user_trap)]
     pub fn write_core(&self, path: &str, cred: &crate::cred::Cred, data: Vec<u8>) -> AxResult {
         self.require_overlay_mutation()?;
         if self.ext2_path(path).is_some() { return Err(AxError::OperationNotSupported); }

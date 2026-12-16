@@ -850,7 +850,7 @@ pub struct ProcModel {
     pub nice: i32,
     pub scheduling: SchedSettings,
     pub task_ref: axtask::WeakTaskRef,
-    /// `prctl(PR_SET_DUMPABLE)`：影响 `/proc/<pid>` 的可读性，本项目只记录。
+    /// `prctl(PR_SET_DUMPABLE)`：控制转储与部分进程信息访问。
     pub dumpable: Arc<core::sync::atomic::AtomicBool>,
     /// `prctl(PR_SET_PDEATHSIG)`：父进程退出时给自己发的信号。
     pub pdeath_signal: usize,

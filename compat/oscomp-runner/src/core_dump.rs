@@ -1,4 +1,4 @@
-//! RV64 ELF64 postmortem images for ordinary user processes.
+//! ELF64 postmortem images for ordinary user processes.
 use crate::{cred, memfs, process, task, trap::TrapContext};
 use alloc::{sync::Arc, vec::Vec};
 use axerrno::{AxError, AxResult};
@@ -9,8 +9,20 @@ use memory_addr::{PAGE_SIZE_4K, VirtAddr};
 
 const ELF_HEADER: usize = 64;
 const PROGRAM_HEADER: usize = 56;
-const PRSTATUS: usize = 376;
+#[cfg(target_arch = "riscv64")]
+const MACHINE: u16 = 243;
+#[cfg(target_arch = "loongarch64")]
+const MACHINE: u16 = 258;
+#[cfg(target_arch = "riscv64")]
+const GREG_COUNT: usize = 32;
+#[cfg(target_arch = "loongarch64")]
+const GREG_COUNT: usize = 45;
+const FPVALID: usize = 112 + GREG_COUNT * 8;
+const PRSTATUS: usize = FPVALID + 8; // int pr_fpvalid and alignment padding
+#[cfg(target_arch = "riscv64")]
 const FPREGSET: usize = 264;
+#[cfg(target_arch = "loongarch64")]
+const FPREGSET: usize = 272;
 const NOTE_PREFIX: usize = 20; // namesz/descsz/type, "CORE\0", four-byte alignment
 const NOTES: usize = 2 * NOTE_PREFIX + PRSTATUS + FPREGSET;
 
@@ -94,7 +106,9 @@ fn image(
     out.resize(file_size, 0);
     out[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     put16(&mut out, 16, 4);
-    put16(&mut out, 18, 243);
+    put16(&mut out, 18, MACHINE);
+    // Linux v6.12 binfmt_elf uses ELF_CORE_EFLAGS (0), not the executable ABI flags.
+    put32(&mut out, 48, 0);
     put32(&mut out, 20, 1);
     put64(&mut out, 32, ELF_HEADER as u64);
     put16(&mut out, 52, ELF_HEADER as u16);
@@ -115,12 +129,30 @@ fn image(
     {
         put32(status, 32 + 4 * i, v as u32);
     }
-    // RISC-V elf_gregset_t is pc, x1 .. x31. Kernel trampoline state never enters this note.
-    put64(status, 112, cx.sepc as u64);
-    for i in 1..32 {
-        put64(status, 112 + i * 8, cx.x[i] as u64);
+    #[cfg(target_arch = "riscv64")]
+    {
+        put64(status, 112, cx.sepc as u64);
+        for i in 1..32 {
+            put64(status, 112 + i * 8, cx.x[i] as u64);
+        }
     }
-    put32(status, 368, 1);
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // Invert trap_la64/trap.S SAVE_GPRS plus the separate sp/t0 saves.
+        // r0 and the ten reserved slots stay zero. Never copy kernel frame fields.
+        const SLOT: [usize; 32] = [
+            0, 1, 4, 2, 10, 11, 12, 13, 14, 15, 16, 17, 3, 5, 6, 7,
+            8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        ];
+        for (reg, &slot) in SLOT.iter().enumerate().skip(1) {
+            put64(status, 112 + reg * 8, cx.x[slot] as u64);
+        }
+        let trap = task::core_trap();
+        put64(status, 112 + 32 * 8, trap.orig_a0 as u64);
+        put64(status, 112 + 33 * 8, cx.sepc as u64);
+        put64(status, 112 + 34 * 8, trap.badv as u64);
+    }
+    put32(status, FPVALID, 1);
     let fp = note(
         &mut out[notes_start + NOTE_PREFIX + PRSTATUS..],
         2,
@@ -129,7 +161,16 @@ fn image(
     for i in 0..32 {
         put64(fp, i * 8, cx.fp[i]);
     }
+    #[cfg(target_arch = "riscv64")]
     put32(fp, 256, cx.fcsr as u32);
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // Linux SAVE_FCC stores one condition bit in each byte, FCC0 first.
+        for bit in 0..8 {
+            fp[256 + bit] = ((cx.fcsr >> (32 + bit)) & 1) as u8;
+        }
+        put32(fp, 264, cx.fcsr as u32);
+    }
     for (i, (start, mem_len, offset, len, flags)) in loads.into_iter().enumerate() {
         let ph = ELF_HEADER + (i + 1) * PROGRAM_HEADER;
         let mode = u32::from(flags.contains(MappingFlags::EXECUTE))
