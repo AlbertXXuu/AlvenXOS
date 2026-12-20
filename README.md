@@ -1,8 +1,10 @@
 # AlvenXOS
 
-[国赛内核设计评审稿](docs/contest/design-report.md) · [PDF 阅读版](docs/contest/design-report.pdf) · [实测附录](docs/contest/appendix.md) · [运行验收](docs/ACCEPTANCE.md)
+[华东区域赛 · OS 原理 · 内核设计](docs/contest/design-report.md) · [PDF 阅读版](docs/contest/design-report.pdf) · [实测附录](docs/contest/appendix.md) · [运行验收](docs/ACCEPTANCE.md)
 
 AlvenXOS 是面向操作系统设计赛的内核。仓库内的 ArceOS 提供平台初始化、页表、调度与 VirtIO 支撑，`compat/oscomp-runner` 实现 Linux ABI 适配、用户 ELF、进程及 I/O。现有双架构启动和基础验收使用 QEMU `virt` 上的 RV64 和 LoongArch64，每种架构使用 1 hart、1 GiB。
+
+**评审入口**　第 1 章从转储状态和短睡眠两项演示开始。工程、构建环境与开发历史见[附录第 8.1 节](docs/contest/appendix.md)。本文档对应的内核为 `ec337ec`，该内核提交本身不含 `docs/contest/`。复核时请从包含本稿的版本打开文档和配套脚本。
 
 ## 从启动到用户态
 

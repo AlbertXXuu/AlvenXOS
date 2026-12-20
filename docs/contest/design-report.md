@@ -1,24 +1,63 @@
 # AlvenXOS 双架构操作系统内核设计
 
-**内核实现赛道 · 技术评审稿**　|　实测记录截至 2026 年 12 月 16 日　|　[构建入口](../../README.md) · [验收约定](../ACCEPTANCE.md) · [内核实现说明](../kernel-internals.md)
+**2026 华东区域赛 · OS 原理赛道 · 内核实现方向**　|　[交付与过程](appendix.md) · [构建入口](../../README.md) · [验收约定](../ACCEPTANCE.md) · [内核实现说明](../kernel-internals.md)
 
 AlvenXOS 在 ArceOS 上为 RV64 和 LoongArch64 实现 Linux 用户程序运行环境。我们把内核设计落在几个可以连续追问的问题上。进程替换执行映像时，哪些资源应该保留？写者已退出，读端为何还能读出刚修改的页面？程序从只读根盘载入，Git 又在哪里提交文件？一次短睡眠到期，如何避免多算一次调度周期？
 
-**验证结论。** 已发布的 `ec337ec` 在单核 QEMU 10.0.2 上跑完两架构、两种 libc 的 basic 128/128 与定向 LTP 20/20。RV64 通过两组 netperf，龙芯两次均在 UDP_STREAM 超时。同版十二套连续执行、实板、长期压力与正式平台判分尚待取证。历史专项可解释设计的演变，不能代替当前版本的验收。
+**实测截至 2026 年 12 月 16 日。** 已发布的 `ec337ec` 在单核 QEMU 10.0.2 上跑完两架构、两种 libc 的 basic 128/128 与定向 LTP 20/20。RV64 通过两组 netperf，龙芯两次均在 UDP_STREAM 超时。同版十二套连续执行、实板、长期压力与正式平台判分尚待取证。历史专项可解释设计的演变，不能代替当前版本的验收。
 
-**阅读路径。** 第 2 章从系统调用进入进程和虚拟内存，第 3 章沿数据的读写与传递解释文件和网络，第 4 章讨论中断、竞争与回收。第 5 章把十个能力域与实测逐项对应，第 6 章提供复现命令，第 7 章列出来源与团队分工。可直接查看[原始串口脱敏文本](evidence/la-ltp.txt)、[离线复核程序](verify_evidence.py)和[附录与批次散列](appendix.md)。
+**阅读路径。** 第 2 章从系统调用进入进程和虚拟内存，第 3 章沿数据的读写与传递解释文件和网络，第 4 章讨论中断、竞争与回收。第 5 章把十个能力域与实测逐项对应，第 6 章提供复现命令，第 7 章列出来源与分工。可直接查看[原始串口脱敏文本](evidence/la-ltp.txt)、[离线复核程序](verify_evidence.py)和[附录与批次散列](appendix.md)。
 
 ## 1. 评审对象与版本边界
 
 | 记号 | 代码身份 | 本文采用的证据 |
 |---|---|---|
-| 起点 | [`32cff5e3f6eed5b400d9e148226b0a4e6baaca57`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/32cff5e3f6eed5b400d9e148226b0a4e6baaca57) | 本仓库可追溯的首个提交，已经包含 ArceOS 及多进程 runner。上游各组件引入点另见第 7 节 |
+| 起点 | [`32cff5e3f6eed5b400d9e148226b0a4e6baaca57`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/32cff5e3f6eed5b400d9e148226b0a4e6baaca57) | 本仓库可追溯的首个提交，已经包含 ArceOS 及多进程 runner。上游各组件引入点另见第 7 章 |
 | A | [`7a031a63638fe072be8279698ebf1f875c5a91f3`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/7a031a63638fe072be8279698ebf1f875c5a91f3) | 三笔变更发布前的 GitLab `main`，树 `22e9ff1839cf913f6449bcae81ec18dd8d6ce757`。双架构基础、RV64 整盘、另编的诊断入口各自记账 |
 | B | A → [`4c485ffe540942233cd62c3abc8d68986c77a7c9`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/4c485ffe540942233cd62c3abc8d68986c77a7c9) → [`5be8c3c948d458de29b6909b8790e4f0b56e2e5e`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/5be8c3c948d458de29b6909b8790e4f0b56e2e5e) | 两笔已随 D 发布的提交分别修正 UnixBench 制盘权限、接入龙芯 core 与等待状态。组合后复核 basic、时钟与网络 |
 | C | B 加最近期限唤醒补丁，再加重装保护。两个阶段各有独立内核 | 龙芯 musl 三项 LTP。保留第一阶段超时和第二阶段成功的记录 |
 | D | [`ec337ec65654613f74b878e4ce6de443497b25e6`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/ec337ec65654613f74b878e4ce6de443497b25e6)，树 `a70312e52fd50c13c3388705b652b78d6ceef500` | 本稿对应的已发布 `main`。从 B 到 D 的二进制格式 Git 差异与 C 完整补丁的 SHA-256 相同。五项 LTP 与网络使用另外编译的内核 |
 
 下文源文件链接指向文档分支所基于的 D 版实现。[A 至 D 的差异](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/compare/7a031a63638fe072be8279698ebf1f875c5a91f3...ec337ec65654613f74b878e4ce6de443497b25e6)可逐文件查看。基础用例、整盘和诊断内核即使来自同一提交，也不能互换测试结论。
+
+### 1.1 三项设计选择与反例
+
+**让短睡眠脱离调度周期。** 龙芯旧实现每 10 ms 检查一次到期任务，1 ms 的请求也可能等到下一拍。[定时改动](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/ec337ec65654613f74b878e4ce6de443497b25e6)让硬件先响应最近期限，保留 100 Hz 调度相位。代价是内核必须可靠地重装一次性计时器。C 初版在 [setitimer01](evidence/la-first.txt) 停住，补上重装保护后，龙芯 musl 的七档睡眠从 B 的 2 档通过变为 7 档通过。跨周期的记账精度另见第 4.3 节。
+
+**让父进程区分普通退出与转储。** RV64 接入[等待事件](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/ee1184ff25bd127e8785c832f7b2233d45c35c78)后，普通退出可读，转储用例仍在打开 `core_pattern` 时中断。我们复用子事件筛选，在[龙芯转储路径](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/5be8c3c948d458de29b6909b8790e4f0b56e2e5e)按目标架构编码寄存器，保留限额和写入失败检查。D 的 [waitid10](evidence/la-ltp.txt#L120)同时返回子信号与转储类别。
+
+**缩短小读路径，保留锁外复制。** [RV64 优化](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/0efbdc4f7c2a9024b26371afeedfb0f6700b1e67)对满足条件、单次不超过 4 KiB 的内存文件读取采用栈缓冲，减少堆分配，避免在文件锁内因写用户页而再次缺页。历史 [iozone 对照](evidence/io-candidate-1.txt#L727)中，musl 重读单进程峰值升 0.20%，四进程合计降 2.12%。两种口径见第 3.6 节。
+
+### 1.2 课堂演示 · 两个看似矛盾的结果
+
+先预测，再在含本稿的仓库根目录用 Bash 查看记录。行号指向随文文本，行首另有数字时是原串口行号。下面两段只读文件，现场运行内核按第 6.2 节另取新串口。
+
+#### 子进程收到致命信号，为什么测试程序退出 0？
+
+先猜测父进程能看到哪些字段，以及只知道退出值 136 能否判断转储成功。
+
+```bash
+sed -n '33,40p;101,108p' docs/contest/evidence/vm-wait.txt
+sed -n '120,144p' docs/contest/evidence/la-ltp.txt
+```
+
+**观察。** 历史 RV64 的 `waitid01` 先报 `ENOSYS`，修订后读到普通退出值 123。两次 `waitid10` 都在打开 `core_pattern` 时得到 `ENOENT`。切换到 D 的龙芯 glibc 记录，子 PID 7 收到 `SIGFPE`，父进程读到 `si_status=8`、`si_signo=SIGCHLD` 和 `si_code=CLD_DUMPED`。五条断言都通过，所以 `waitid10` 自身退出 0。
+
+**追问。** 若文件写入失败，父进程还应收到转储类别吗？沿[标志设置](../../compat/oscomp-runner/src/core_dump.rs#L280)、[事件解码](../../compat/oscomp-runner/src/process.rs#L1777)和[结果写回](../../compat/oscomp-runner/src/syscall.rs#L1781)检查。仅有信号退出值还缺转储成功标志。这里跨版本、跨架构展示事件含义，不能据此单独归因于龙芯移植。
+
+#### 只睡 1 ms，为什么实测接近 10 ms？
+
+假设一个线程刚错过一次 100 Hz 检查，请预测下一次检查前还有多久。再从两次运行中找出请求值、中位数与 LTP 的判断。
+
+```bash
+sed -n '186,189p' docs/contest/evidence/la-period.txt
+sed -n '186,188p' docs/contest/evidence/la-rearm.txt
+sed -n '404,406p' docs/contest/evidence/la-ltp.txt
+```
+
+**观察。** 龙芯 musl 的 B、C 重装版各启动一次，每次该档迭代 500 次。中位数从 9.999 ms 变为 1.203 ms，减去请求值后额外等待为 8.999 ms 和 0.203 ms，原判据分别为 TFAIL、TPASS。D 的另一次定向回归为 1.166 ms，单列保留。
+
+**追问。** 提前唤醒会多记一次 CPU 时间吗？查看[每核定时队列](../../arceos/modules/axtask/src/timers.rs#L63)与第 4.2 节的停点。睡眠到期和调度周期到期有不同条件。若 `setitimer01` 停住，先查中断与重装。单次启动内的 500 次采样无法说明跨启动波动，也无法解释网络负载下的超时。
 
 ## 2. 内核架构、进程与地址空间
 
@@ -100,7 +139,9 @@ AlvenXOS 在 ArceOS 上为 RV64 和 LoongArch64 实现 Linux 用户程序运行�
 
 新帧写入成功后，[提交路径](../../compat/oscomp-runner/src/syscall.rs#L1641)清理旧的健壮锁状态，在 PCB 锁内替换地址空间、页表根和堆边界，分离共享文件表后关闭带 `CLOEXEC` 的描述符。信号动作重置，原来忽略的信号继续忽略。释放 `vfork` 等待者后，当前任务直接通过新现场返回用户态。
 
-**多线程换装的边界。** 这条路径可以确认当前 PCB 换了映像，尚未证实同组其他线程会终止并被回收。最小反例应让两个线程共享映射和文件表，由非组长线程执行 `execve`。让组长持续通过管道写入序号，在新映像启动后核对是否还有新的写入，同时比对 TID、TGID、两个分别带和不带 `CLOEXEC` 的描述符，以及旧映射的最后一个引用何时释放。
+**多线程换装的边界。** D 的[换装路径](../../compat/oscomp-runner/src/syscall.rs#L1641-1712)只替换当前 PCB 的映像，未见成功时终止并回收其余同组线程的步骤。[父进程取得终止事件](../../compat/oscomp-runner/src/process.rs#L1643-1655)又依赖组长退出和成员清空。旧线程能否继续执行、父进程是否久候，均待实测。组退出请求也见于[转储处理](../../compat/oscomp-runner/src/core_dump.rs#L280)，不能据此推断换装路径执行了相同动作。
+
+验证时让非组长线程执行 `execve`。等新映像报告启动后，独立观察者才给旧组长发送唯一令牌。若仍收到对应回复，即能排除管道里积压的旧数据。核对 TID、TGID、带与不带 `CLOEXEC` 的两个描述符和旧映射的最后一次释放。让新映像退出，再记录父进程限时等待的实际返回。
 
 另一个具体边界在 [`build_initial_stack`](../../compat/oscomp-runner/src/syscall.rs#L1247)，D 的该路径仍把 `riscv64` 写到 `AT_PLATFORM` 指向的字符串中。验证龙芯时应让被替换后的进程直接读辅助向量，单凭解释器启动不能证明该字段正确。
 
@@ -158,6 +199,14 @@ A 的 [RV64 两目录 `vfork01`](evidence/applications.txt#L196) 均报告调用
 | 物理帧 | 按物理地址维护所有者数和额外固定引用数 | 只有映射或后端的所有者与内核固定引用均已释放时，才允许归还非零私有帧 |
 
 [页表适配](../../arceos/modules/axhal/src/paging.rs#L33)为 RV64 选择 Sv39，为龙芯选择 LA64 页表。两端都使用页表操作接口访问映射，权限转换仍受架构约束。例如 [RV64 的可写 PTE 同时置读位](../../arceos/modules/axmm/src/backend/mod.rs#L47)。仅带用户标志的 `PROT_NONE` 映射可以保留内核可读的页，但不授予用户访问权。若 `mprotect` 仅修改驻留页，尚未分配的栈页会在第一次写入时继续使用旧权限。因此[权限变更](../../arceos/modules/axmm/src/aspace.rs#L1435)也更新区域描述，并在授予写权限前先拆开私有 COW 页。对于原本禁止写入的共享后端，增加写权限会被拒绝。
+
+#### 同一个堆为何可能读出两个边界
+
+D 的 [clone 路径](../../compat/oscomp-runner/src/syscall.rs#L1098-1112)可共享地址空间，却把 `brk` 复制进各自的 PCB。[原始 brk(0) 查询](../../compat/oscomp-runner/src/syscall.rs#L2023-2031)直接读调用者记录。收缩时，[共享映射先被撤销](../../compat/oscomp-runner/src/syscall.rs#L2054-2071)，随后调用者更新自身边界。[同组同步](../../compat/oscomp-runner/src/syscall.rs#L8968-8982)只把较大的值传播给其他成员。
+
+**源码推导，待来宾验证。** 同组线程甲、乙使用独立栈和屏障，初值 H 页对齐，页长 P 为 4096 字节。全程绕开 libc 的堆缓存，不穿插其他分配。甲请求 H+3P，确认返回目标，乙查到同值后收缩至 H+P，也须确认成功。此时两者应同报 H+P。若甲的原始 `brk(0)` 仍返回 H+3P，乙返回 H+P，而区间 [H+P, H+3P) 的映射已经撤销，就能定位记录与共享映射的分歧。
+
+`CLONE_VM` 还允许不同 TGID 共享地址空间，须另测同组同步之外的情况。这里讨论程序断点，不能据此断定映射选址的 `mmap_top` 存在同类问题。
 
 #### 从首次访问到异常返回
 
@@ -491,17 +540,19 @@ D 的原盘两次龙芯串口都显示首项指向 `127.0.0.1`，服务端端口
 | cyclictest / libcbench / lmbench | 4/4、27/27、24/24 | 4/4、27/27、24/24 |
 | iozone | 8 项仅记录 | 8 项仅记录 |
 
+**如何读 vfork01。** A 的 RV64 [两目录记录](evidence/applications.txt#L195-216)都提示父子进程的 `.` 设备号或 inode 不一致。唯一的 TPASS 确认 `vfork()` 调用成功，用例退出 0。上表保留原报告的 521 和 514，目录身份仍需逐项比对。
+
 相对 `3606e20`，原有 43 项异常仍出现，新增上述脚本超时。A 的 glibc netperf 单独诊断 5/5，整组 9.733243 s，TCP_CRR 用时 5.105651 s，保留整盘失败。五项 musl LTP 失败在 Debian RV64 用相同程序和解释器复现，后续按断言排查。A 的独立 basic 回放中 RV64 musl 因 pipe 父子输出交错得 99/102，另外三组各 102/102。这里记录的是本地公开判分器回放。
 
 ### 5.3 十个能力域的证据边界
 
-表中 D 对应本文主线，其他提交均在各自的测试环境中解释。表内源码链接可定位实现，串口链接可检查实际走到的步骤。下次复验优先选择能区分两个解释的输入。
+表中 D 对应本文主线，历史结果各自注明来源。末列列出下一项验证。
 
 | 能力与章节 | 代码入口 | 已观察到的结果 | 下一项有区分力的检查 |
 |---|---|---|---|
 | Linux ABI · 2.2 | [分派与参数解码](../../compat/oscomp-runner/src/syscall.rs#L364) | D 的 [RV64](evidence/rv-basic.txt) 与[龙芯](evidence/la-basic.txt)各有两组 basic | 令线程 ID 字和 TLS 基址落在不同页，核对 clone 参数次序及写回错误 |
-| 进程线程 · 2.3 | [事件选择](../../compat/oscomp-runner/src/process.rs#L1749) | 历史 waitid 对照见[事件摘录](evidence/vm-wait.txt)。D 复验 fork01、waitid10 | 两个等待者竞争，同步核对 WNOWAIT、一次消费和坏指针 |
-| 虚拟内存 · 2.4 | [页表与区域](../../arceos/modules/axmm/src/aspace.rs) | [锁页迁移](evidence/vm-wait.txt)修复后九轮逐字节校验 | 强制复制分配失败，再读父子内容、权限和空闲帧数 |
+| 进程线程 · 2.3 | [事件选择](../../compat/oscomp-runner/src/process.rs#L1749) | 历史 waitid 对照见[事件摘录](evidence/vm-wait.txt)。D 复验 fork01、waitid10 | 让非组长 exec，核对旧线程和父进程 wait。另测两个等待者的一次消费与 WNOWAIT |
+| 虚拟内存 · 2.4 | [页表与区域](../../arceos/modules/axmm/src/aspace.rs) | [锁页迁移](evidence/vm-wait.txt)修复后九轮逐字节校验 | 缩堆后两线程分别查 brk(0) 与映射。另测复制分配失败时父子页权限及空闲帧 |
 | VFS 与 FD · 3.1–3.3 | [文件对象](../../compat/oscomp-runner/src/memfs.rs) | A 的 Git 步骤全部完成，D 的 basic 覆盖 dup、mount | 同一内容分别写入内存层与块后端，卸载并冷启动后回读 |
 | IPC、设备与事件 · 3.4–3.5 | [网络重试](../../compat/oscomp-runner/src/net.rs#L311) | D 的 [RV64 网络](evidence/rv-ltp-net.txt)跑完，[龙芯首项](evidence/la-net.txt)未返回 | 将控制连接、数据计数、定时信号和监督任务放在同一时间轴 |
 | 陷入与切换 · 2.2、4.5 | [龙芯异常入口](../../compat/oscomp-runner/src/trap_la64/mod.rs#L481) | A 加补丁的浮点探针与 D 的 waitid10 分开取证 | 在不同栈深度抢占，恢复后核对浮点现场与栈保护区 |
@@ -512,11 +563,11 @@ D 的原盘两次龙芯串口都显示首项指向 `127.0.0.1`，服务端端口
 
 ### 5.4 从单核 QEMU 到板卡
 
-本次模拟环境是单核、1 GiB。两端基本组都从 VirtIO 读到文件系统，回环网络使用来宾自身的协议栈。实板的固件交接、时钟源、块设备和网卡均可能不同。即使程序的算术结果相同，设备中断未确认或 DMA 缓冲区未同步，也可能只在连续读写下暴露。板卡验证按依赖关系推进，失败时保留最后一次成功事件。
+两架构在单核 QEMU 中都通过 VirtIO 读到文件系统，回环网络使用来宾协议栈。实板时钟源、设备中断和 DMA 同步仍待验证。
 
-1. **先固定输入。** 每块板记录型号、内存、核数、启动固件、设备树摘要、工具链与内核散列。保持相应架构的用户 ELF、测试数据与预期结果相同。若换平台需重编内核，另外登记差异和新散列。
-2. **再核对时钟与 I/O。** 用串口标记进入 Rust、建立页表、首个定时 IRQ 与首次块设备完成。以外部时间源核对单调时钟，先读取已知数据并比对摘要，再在独立可写介质上验证卸载重挂。没有收到完成中断时同时记录提交计数和设备状态，区分未发出、未完成与完成后未唤醒。
-3. **最后进入负载。** 首个用户 ELF、各 libc 的 basic 和五项 LTP 是最短功能对照。通过后再做外部对端收发、多核压力、长时间运行和十二套连续执行。按固定间隔记录可用页、FD、活动 PCB、失败次数及吞吐。结束后等回收完成再比较稳态。当前没有这批代码的实板和长期曲线。
+1. **固定输入。** 记录板型、内存、核数、固件、设备树、工具链及内核摘要。复用同架构 ELF 与测试数据，若重编则另列差异。
+2. **检查时钟与设备。** 串口标记 Rust 入口、建表、首个定时 IRQ 和块请求完成。用外部时源核对单调时钟，验证已知数据和卸载重挂。丢失中断时，用提交计数和设备状态区分未发出、未完成或未唤醒。
+3. **施加负载。** 从首个用户 ELF、双 libc basic 与五项 LTP 开始，再测外部收发、多核压力和十二套连续执行。定期采集空闲页、FD、活动 PCB、失败及吞吐，结束后等回收完成再比较稳态。
 
 ## 6. 性能实验与复现
 
@@ -538,7 +589,7 @@ D 的原盘两次龙芯串口都显示首项指向 `127.0.0.1`，服务端端口
 | 100 | 10 | 100.207 | 100.356 | 100.241 | TPASS | TPASS |
 | 1000 | 2 | 1000.288 | 1003.215 | 1000.228 | TPASS | TPASS |
 
-参看 [B 的 RV64](evidence/rv-period.txt)、[B 的龙芯](evidence/la-period.txt)及 [C 的龙芯](evidence/la-rearm.txt)串口。B 的 RV64 七档通过，龙芯两档通过。C 的龙芯七档通过。D 的五项选集增加 fork 与 waitid，龙芯 musl 1 ms 的单轮中位数为 1.166 ms，单独留作回归点。1 ms 档的额外等待减少约 97.7%，分母为 8.999 ms。对 1000 ms 档，每次启动只有两个样本，无法估计尾延迟。上述结果只描述对应的单核 QEMU 运行。
+参看 [B 的 RV64](evidence/rv-period.txt)、[B 的龙芯](evidence/la-period.txt)及 [C 的龙芯](evidence/la-rearm.txt)串口。B 的 RV64 七档通过，龙芯两档通过。C 的龙芯七档通过。D 的五项选集增加 fork 与 waitid，龙芯 musl 1 ms 的单轮中位数为 1.166 ms，单独留作回归点。B 到 C 的 1 ms 档额外等待减少约 97.7%，分母为 8.999 ms。对 1000 ms 档，每次启动只有两个样本，无法估计尾延迟。上述结果只描述对应的单核 QEMU 运行。
 
 **下一轮实验设计。** 固定宿主 CPU、QEMU、输入盘、内存、编译选项及脚本时限。在每种架构和 libc 下分别交替运行 B 与 D，至少三轮独立冷启动，保留每轮原值。计时记录各档中位数与超限次数，netperf 同时记录吞吐量、事务率及完成次数，超时单列。内存组固定可用 RAM，记录匿名页工作集 MiB、回收页数、恢复延迟 µs 和回读校验。仅对同一条件下完成的运行汇总，另报告未完成次数。
 
@@ -546,14 +597,24 @@ D 的原盘两次龙芯串口都显示首项指向 `127.0.0.1`，服务端端口
 
 #### 先核对已有回执
 
-在文档分支仓库根目录运行下列命令，仅需 Python 3.10 及以上版本的标准库。无需 Rust、原盘或 QEMU。
+在含本稿的仓库根目录运行下列命令，仅需 Python 3.10 及以上版本的标准库。PDF 中的校验入口跳转至本节。配套脚本与附录须来自同一版本，旧稿的脚本不支持实物重验。
 
 ```bash
 python3 -B docs/contest/verify_evidence.py
 python3 -B docs/contest/test_verifier.py -v
 ```
 
-[复核程序](verify_evidence.py)读取[批次清单](evidence/runs.tsv)，比较 14 份文本的 SHA-256 与记录的前后输入摘要。对 D 的两个 basic 批次、RV64 五项加网络、龙芯五项调用[仓库报告器](../../compat/tools/rv64-suite-report.py)，再核对选例、组尾、退出、清场和终场。**离线程序返回 0 表示归档与报告相符。** 输出保留三次宿主超时，包括 D 的两个龙芯网络批次和 C 初版的 `setitimer01` 停点。单次新运行用下面的 `--la-ltp` 模式，任何超时均拒绝通过。
+**第一层，记录自洽。** [复核程序](verify_evidence.py)将[14 批清单](evidence/runs.tsv)的标识、版本、内核、盘与[附录第 9 章](appendix.md)逐批对应，核对退出、前后摘要和随文串口。D 的两架构 basic、RV64 五项加网络、龙芯五项还要经[仓库报告器](../../compat/tools/rv64-suite-report.py)和逐项断言检查。返回 0 表示归档自洽，保留两次龙芯网络和 C 初版 `setitimer01` 的宿主超时。
+
+**第二层，实物重验。** 将 `RUN` 指向包含 `kernel-la`、`serial.log`、`host-status.txt`、`input.sha256` 和 `output.sha256` 的目录，`FS_IMG_LA` 指向实际复合盘。若归档把内核放在上一级，先把这五个文件复制到独立目录。以下命令重算指定实物的摘要，核对 D 的龙芯五项串口，不会启动虚拟机。
+
+```bash
+python3 -B docs/contest/verify_evidence.py --la-ltp "${RUN:?}" --disk "${FS_IMG_LA:?}"
+```
+
+摘要文件中的路径仅作记录。缺少或替换任一实物、将 `la-ltp` 错标为 A，均应拒绝。`MATCH` 说明当前文件与记录对应。验证同一次启动的来源仍需保存原始运行目录。
+
+**第三层，现场实跑。** 按下文从干净的 D 构建并启动 QEMU，在新目录采集前后摘要、实际串口和宿主状态，再做第二层检查。报告中注明采集时间、架构、ABI、选集和独立启动次数。
 
 - [RV64 basic](evidence/rv-basic.txt) 与[龙芯 basic](evidence/la-basic.txt)各自要求两个目录按 [32 项清单](../../compat/tools/arch-baseline.tsv)执行，不能用重复完成的同名项凑数。
 - [RV64 定向与网络](evidence/rv-ltp-net.txt)和[龙芯定向](evidence/la-ltp.txt)各有两组 LTP。每组的五个 ELF 分别产生 2、5、4、18、7 条 TPASS。先核对启动架构和两次 runner 声明中的架构、ABI、选集与组次序。逐例检查启动、断言内容与数量、零失败摘要、原始退出及结构化结果，并核对同一 session 的两条清场记录。测试程序采用[随盘结束格式](../../compat/oscomp-runner/src/test_runner.rs#L229)，`FAIL LTP CASE … : 0` 中末尾的 0 是退出码。只搜索 FAIL 字样会误报，反过来只查 0 会漏掉子断言失败。
@@ -571,7 +632,7 @@ python3 -B docs/contest/test_verifier.py -v
 | 删除 `Summary:` | 5 | 34 | 拒绝 |
 | 在 `Summary:` 后插入空行 | 5 | 34 | 拒绝 |
 
-公开脚本需要开始标记来选定当前用例，进入摘要后遇空行便停止累计。为此，校验程序按例匹配同名起止、真实子断言、连续五行摘要、会话清场和结构化退出。[回归测试](test_verifier.py)在临时目录中检查原始输入和 42 个反例，覆盖 29 个串口变体、跨架构拼接、宿主超时、两处输入输出摘要错误和 9 个归档或表格错误。原始文件保持不变。上表的少计来自人为改变的输入副本，原始记录完整。正式平台采用的版本及得分仍需流水号确认。
+公开脚本需要开始标记来选定当前用例，进入摘要后遇空行便停止累计。为此，校验程序按例匹配同名起止、真实子断言、连续五行摘要、会话清场和结构化退出。[回归测试](test_verifier.py)在临时目录中检查原始输入和 56 个反例，包括 29 个串口变体、跨架构拼接、宿主超时、2 处摘要错误、17 个归档或文档错误、4 个实物缺失或替换情形及 2 个命令行参数缺失情形。原始文件保持不变。上表的少计来自人为改变的输入副本，原始记录完整。正式平台采用的版本及得分仍需流水号确认。
 
 #### 准备与记录环境
 
@@ -688,7 +749,7 @@ if [ "$rc" -ne 0 ]; then
     exit "$rc"
 fi
 cmp "$out/input.sha256" "$out/output.sha256"
-python3 -B "$verify" --la-ltp "$out"
+python3 -B "$verify" --la-ltp "$out" --disk "$FS_IMG_LA"
 ```
 
 只有宿主为 0、内核和盘与 D 的专项前后摘要均匹配、启动架构与两条 `LoongArch64` 声明一致、选集为 `ltp`、glibc 与 musl 各五例按序执行且符合冻结的子断言、组标记完整、逐例清场为零、终场只剩 init 时，这个命令才返回成功。记录目录在启动前打印。宿主超时保留 124，缺输入和缺组尾均会使检查失败。比较新构建或新选集时另行标注版本，不要修改历史清单去适应新结果。
@@ -735,4 +796,4 @@ python docs/contest/draw_figures.py
 - **内存输入。** 以首提交为起点，`9bf2827` 新增或修改了 14 个 Rust 文件。按相同路径比较 Git blob，集成快照 `e3040ac` 有 8 个与该分支一致。到 D 仍有 [zero.rs](../../arceos/modules/axmm/src/backend/zero.rs) 和 [lazy_reloc.rs](../../compat/oscomp-runner/src/elf_loader/lazy_reloc.rs) 两个文件一致。这个比较能跟踪仓内沿用关系，外部来源仍需原仓逐文件核对。
 - **文件系统适配。** [引入本地 fatfs](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/9d95cc012622f8e9d4853cd640e29c8f777795a8)后，[`6fdfc04`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/6fdfc049fe2cec74f1c9354a7ac8d2f3f3cf536d)修改了 `dir.rs` 与 `dir_entry.rs`。覆盖已有目标时可沿 [rename_replace](../../compat/vendor/fatfs/src/dir.rs#L418) 追踪目录项替换和属性更新。此处的工作是补充重命名语义，FAT 的基础实现来自原组件。
 
-**工具披露。** OpenAI Codex（基于 GPT-6）参与源码追踪、资料整理、绘图和既有日志的离线复核。成员的历史工具记录、参考文献、输入散列、适用赛规与待验事项见[附录与证据索引](appendix.md)。
+**工具披露。** DeepSeek Harness 参与华东赛文档只读审查，OpenAI Codex（基于 GPT-6）参与源码追踪、资料整理、绘图和既有日志的离线复核。成员的历史工具记录、参考文献、输入散列、适用赛规与待验事项见[附录与证据索引](appendix.md)。

@@ -1,5 +1,5 @@
 """Negative controls for the D LoongArch LTP verifier. No guest or network required."""
-import csv
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,26 +10,45 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent
 check_la_ltp = runpy.run_path(str(ROOT / "verify_evidence.py"))["check_la_ltp"]
-with (ROOT / "evidence/runs.tsv").open(encoding="utf-8") as manifest:
-    row = next(r for r in csv.DictReader(manifest, delimiter="\t") if r["id"] == "la-ltp")
-    EXPECTED = [row["kernel_in"], row["disk_in"]]
+# Small fixtures exercise the byte checks without requiring the original disk.
+INPUTS = {"kernel-la": b"kernel fixture", "image.raw": b"disk fixture"}
+EXPECTED = [hashlib.sha256(data).hexdigest() for data in INPUTS.values()]
 LA = (ROOT / "evidence/la-ltp.txt").read_text(encoding="utf-8")
 RV = (ROOT / "evidence/rv-ltp-net.txt").read_text(encoding="utf-8")
 
 
 class FrozenLtp(unittest.TestCase):
-    def replay(self, text, status=0, damage=None):
+    def replay(self, text, status=0, damage=None, file_change=None):
         with TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / "serial.log").write_bytes(text.encode())
             (path / "host-status.txt").write_text(str(status))
+            for name, data in INPUTS.items():
+                # The recorded paths always point to intact copies, even on failure.
+                (path / ("listed-" + name)).write_bytes(data)
+                if file_change != (name, "missing"):
+                    (path / name).write_bytes(b"other" if file_change == (name, "replaced") else data)
             for phase in ("input", "output"):
                 values = EXPECTED.copy()
                 if phase == damage:
                     values[int(phase == "output")] = "0" * 64
-                lines = [f"{digest}  {name}\n" for digest, name in zip(values, ("kernel-la", "disk"))]
-                (path / f"{phase}.sha256").write_text("".join(lines))
-            check_la_ltp(path, EXPECTED)
+                lines = [f"{digest}  {path / ('listed-' + name)}\n" for digest, name in zip(values, INPUTS)]
+                (path / f"{phase}.sha256").write_text("".join(lines), encoding="utf-8")
+            check_la_ltp(path, path / "image.raw", EXPECTED)
+
+    def test_bad_files_with_good_records(self):
+        for name in INPUTS:
+            for change in ("missing", "replaced"):
+                with self.subTest(name=name, change=change), self.assertRaisesRegex(ValueError, name):
+                    self.replay(LA, file_change=(name, change))
+
+    def test_options_required_together(self):
+        for option in ("--disk", "--la-ltp"):
+            with self.subTest(option=option):
+                cmd = [sys.executable, "-B", str(ROOT / "verify_evidence.py"), option, "."]
+                result = subprocess.run(cmd, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"--la-ltp and --disk", result.stderr)
 
     def test_wrong_identity(self):
         for phase in ("input", "output"):
@@ -104,7 +123,7 @@ class Archive(unittest.TestCase):
             for name in ("arch-baseline.tsv", "rv64-suite-report.py"):
                 shutil.copy2(ROOT.parents[1] / "compat/tools" / name, tools)
             shutil.copytree(ROOT / "evidence", doc / "evidence")
-            for name in ("verify_evidence.py", "design-report.md"):
+            for name in ("verify_evidence.py", "design-report.md", "appendix.md"):
                 shutil.copy2(ROOT / name, doc / name)
             cmd = [sys.executable, "-B", str(doc / "verify_evidence.py")]
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
@@ -118,6 +137,14 @@ class Archive(unittest.TestCase):
                 ("design-report.md", "| TFAIL | TPASS |", "| TPASS | TPASS |"),
                 ("evidence/runs.tsv", "la-first\tC\t124", "la-first\tC\t0"),
                 ("evidence/runs.tsv", "la-net\tD\t124", "la-net\tD\t0"),
+                ("evidence/runs.tsv", "la-ltp\tD\t0", "la-ltp\tA\t0"),
+                ("evidence/runs.tsv", "rv-period\tB\t0", "rv-period\tD\t0"),
+                ("evidence/runs.tsv", "io-baseline-1\te4dbb43", "io-baseline-1\t0efbdc4"),
+                ("appendix.md", "| D · 龙芯五项 |", "| A · 龙芯五项 |"),
+                ("appendix.md", "| LA | 龙芯竞赛复合盘 | `9b6ad", "| LA | 龙芯竞赛复合盘 | `ab6ad"),
+                ("appendix.md", "| LA | `bc3c5856", "| LA | `cc3c5856"),
+                ("appendix.md", "| 批次 | 优化前 e4dbb43 |", "| 批次 | 优化前 0efbdc4 |"),
+                ("appendix.md", "| iozone | `be23147", "| iozone | `ce23147"),
             ):
                 with self.subTest(file=name, change=old):
                     path = doc / name

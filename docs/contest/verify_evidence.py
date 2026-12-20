@@ -1,4 +1,4 @@
-"""Replay the report's evidence or check one fresh D LoongArch LTP run."""
+"""Replay the archive or verify D LoongArch LTP records and files. Never starts QEMU."""
 import argparse
 import csv
 import hashlib
@@ -171,7 +171,9 @@ def check_run(path, suites, status, *, la):
 
 
 def table(markdown, header, size=7):
-    lines = markdown.split("| " + header + " |", 1)[1].splitlines()[2:]
+    marker = "| " + header + " |"
+    require(markdown.count(marker) == 1, header + " missing or ambiguous table header")
+    lines = markdown.split(marker, 1)[1].splitlines()[2:]
     rows = []
     for line in lines:
         if not line.startswith("|"):
@@ -268,41 +270,90 @@ def check_excerpts():
     require(len(found) == 3, "missing excerpt")
 
 
-def digests(path):
-    return [line.split()[0] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+def check_manifest(rows):
+    """Bind the TSV to the run directories and input tables in appendix sections 9.1–9.3."""
+    doc = (ROOT / "appendix.md").read_text(encoding="utf-8")
+    disks = {tag: sha for tag, _, sha in table(doc, "盘 | 内容 | SHA-256", 4)}
+    runs = {path.strip("`"): (label, disk, kernel, host)
+            for label, disk, kernel, host, path in table(doc, "代码与用途", 25)}
+    # Directory IDs distinguish same-version runs, including both network timeouts.
+    batches = {
+        "rv-basic": ("D", "发布/runs/check-dual-riscv64.vDxu4ZO2"),
+        "la-basic": ("D", "发布/runs/check-dual-loongarch64.ogCag27s"),
+        "rv-ltp-net": ("D", "发布/rv-ltp-net/run"),
+        "la-ltp": ("D", "发布/la-ltp/run"),
+        "la-net": ("D", "发布/la-net/run"),
+        "la-net-musl": ("D", "发布/la-net-musl/run"),
+        "rv-period": ("B", "组合/rv64-clock-musl/run"),
+        "la-period": ("B", "组合/loongarch-clock-musl/run"),
+        "la-first": ("C", "组合/loongarch-deadline-musl/run"),
+        "la-rearm": ("C", "组合/loongarch-deadline-musl-rearm/run"),
+    }
+    expected = {}
+    for name, (version, directory) in batches.items():
+        label, disk, kernel, host = runs[directory]
+        require(label.split(" · ")[0] == version, name + " appendix version")
+        require(disk == ("LA" if name.startswith("la-") else "RV"), name + " appendix disk")
+        expected[name] = (version, host, kernel, disks[disk])
+
+    io = table(doc, "批次 | 优化前 e4dbb43 | 优化后 0efbdc4", 3)
+    before, after = {label: (a, b) for label, a, b in io}["iozone"]
+    for i in (1, 2):
+        expected[f"io-baseline-{i}"] = ("e4dbb43", "0", before, disks["RV"])
+        expected[f"io-candidate-{i}"] = ("0efbdc4", "0", after, disks["RV"])
+
+    require(rows.keys() == expected.keys(), "archive inventory")
+    for name, (version, host, kernel, disk) in expected.items():
+        row = rows[name]
+        require(row["version"] == version, name + " version")
+        status = "124" if name in ("la-net", "la-net-musl", "la-first") else "0"
+        require(row["host"] == host == status, name + " host vs appendix")
+        for key, digest in (("kernel", kernel), ("disk", disk)):
+            require(re.fullmatch(r"`[a-f0-9]{64}`", digest)
+                    and row[key + "_in"] == row[key + "_out"] == digest.strip("`"),
+                    f"{name} {key} vs appendix")
 
 
-def check_la_ltp(path, expected):
+def check_la_ltp(path, disk, expected):
+    """Use only caller-selected files. The paths in sha256sum logs are labels, not inputs."""
     for phase in ("input", "output"):
-        require(digests(path / f"{phase}.sha256") == expected, phase + " identity mismatch")
+        lines = (path / f"{phase}.sha256").read_text(encoding="utf-8").splitlines()
+        require([line.split()[0] for line in lines if line.strip()] == expected,
+                phase + " identity mismatch")
     check_run(path, ["ltp"], int((path / "host-status.txt").read_text()), la=True)
+    for source, reference in ((path / "kernel-la", expected[0]), (disk, expected[1])):
+        require(source.is_file(), f"missing file: {source}")
+        digest = hashlib.sha256()
+        with source.open("rb") as f:
+            while block := f.read(1 << 20):
+                digest.update(block)
+        require(digest.hexdigest() == reference, f"file identity mismatch: {source}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--la-ltp", type=Path, help="new kernel-la + LA disk run directory")
+    parser.add_argument("--la-ltp", type=Path, help="run directory containing kernel-la and records")
+    parser.add_argument("--disk", type=Path, help="actual LA composite image used with --la-ltp")
     args = parser.parse_args()
+    if bool(args.la_ltp) != bool(args.disk):
+        parser.error("--la-ltp and --disk must be supplied together")
     with (EVIDENCE / "runs.tsv").open(encoding="utf-8") as f:
         records = list(csv.DictReader(f, delimiter="\t"))
     rows = {r["id"]: r for r in records}
     require(len(rows) == len(records), "duplicate archive ID")
+    check_manifest(rows)
     if args.la_ltp:
-        check_la_ltp(args.la_ltp, [rows["la-ltp"][k] for k in ("kernel_in", "disk_in")])
-        print("PASS D la-ltp: 2 x 5 cases, 2 x 36 assertions")
+        check_la_ltp(args.la_ltp, args.disk, [rows["la-ltp"][k] for k in ("kernel_in", "disk_in")])
+        print("MATCH D la-ltp: kernel and disk bytes, recorded 2 x 5 cases, 2 x 36 assertions."
+              " No guest launched by verifier.")
         return
 
     good = {"rv-basic": ["basic"], "la-basic": ["basic"],
             "la-ltp": ["ltp"], "rv-ltp-net": ["ltp", "netperf"]}
-    required = set(good) | {"la-net", "la-net-musl", "la-first", "la-period", "la-rearm",
-                            "rv-period", "io-baseline-1", "io-baseline-2",
-                            "io-candidate-1", "io-candidate-2"}
-    require(set(rows) == required, "archive inventory")
     history = {}
     for name, row in rows.items():
         log = (EVIDENCE / f"{name}.txt").read_bytes().replace(b"\r\n", b"\n")
         require(hashlib.sha256(log).hexdigest() == row["text_sha256"], name + " serial")
-        for key in ("kernel", "disk"):
-            require(row[key + "_in"] == row[key + "_out"], name + " " + key)
         if name in good:
             with tempfile.TemporaryDirectory() as tmp:
                 (Path(tmp) / "serial.log").write_bytes(log)
@@ -310,12 +361,11 @@ def main():
             print("PASS", name)
         elif name in ("la-net", "la-net-musl"):
             abi = "musl" if name.endswith("musl") else "glibc"
-            require(row["host"] == "124" and f"START netperf-{abi}".encode() in log
+            require(f"START netperf-{abi}".encode() in log
                     and b"netperf UDP_STREAM begin" in log and b"netperf UDP_STREAM end" not in log
                     and b"final sweep" not in log, name + " timeout evidence")
             print("TIMEOUT (recorded failure)", name)
         else:
-            require(row["host"] == ("124" if name == "la-first" else "0"), name + " host")
             history[name] = log.decode("utf-8")
             if name != "la-first":
                 require("1 pcb(s) left in table (init included)" in history[name], name + " final sweep")
