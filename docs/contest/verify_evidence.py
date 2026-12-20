@@ -186,7 +186,7 @@ def table(markdown, header, size=7):
 def check_history(logs):
     """Recompute the data behind figures 9 and 14, including failed observations."""
     doc = (ROOT / "design-report.md").read_text(encoding="utf-8")
-    rows = table(doc, "请求 ms")
+    rows = table(doc, "请求 ms | 样本数 | B RV64 中位数 ms | B 龙芯中位数 ms | C 重装后龙芯中位数 ms | B 龙芯 | C 龙芯")
     for col, key in enumerate(("rv-period", "la-period", "la-rearm"), 2):
         observed = sleep_samples(logs[key], key)
         for i, (us, verdict) in enumerate(observed):
@@ -200,7 +200,7 @@ def check_history(logs):
             and "final sweep" not in first, "la-first timeout evidence")
     print("TIMEOUT (recorded failure) la-first setitimer01")
 
-    rows = table(doc, "测点")
+    rows = table(doc, "测点 | glibc 优化前 | glibc 优化后 | 变化 | musl 优化前 | musl 优化后 | 变化")
     labels = ["readers", "re-readers", "random readers", "reverse readers",
               "stride readers", "freaders", "pread readers"]
     names = ["顺序读", "重读", "随机读", "逆序读", "跨步读", "fread", "pread"]
@@ -232,7 +232,7 @@ def check_history(logs):
         print("ABBA", abi, "higher in both pairs (peak, total)", positives)
         if abi == "musl":
             metrics = [("重读最高", 1, 2), ("重读最低", 1, 3), ("重读合计", 1, 1), ("fread 合计", 5, 1)]
-            for row, (title, index, field) in zip(table(doc, "musl 指标", 4), metrics):
+            for row, (title, index, field) in zip(table(doc, "musl 指标 | 原 1 | 优 1 | 优 2 | 原 2 | 第一对 | 第二对 | 汇总", 4), metrics):
                 a, b, c, d = abba(index, field)
                 ratios = (b/a, c/d, median((b, c))/median((a, d)))
                 require(row[0] == title and list(map(Decimal, row[1:5])) == [a, b, c, d]
@@ -281,7 +281,7 @@ def check_reboots(rows, logs):
     for field in ("raw_serial_sha256", "text_sha256"):
         require(len({run[field] for run in captures}) == len(captures), "repeated " + field)
     report = (ROOT / "design-report.md").read_text(encoding="utf-8")
-    values = table(report, "D 的请求 ms")
+    values = table(report, "D 的请求 ms | glibc 1 | glibc 2 | glibc 3 | musl 1 | musl 2 | musl 3")
     for i, name in enumerate(REBUILDS):
         for j, abi in enumerate(("glibc", "musl")):
             group = logs[name].split(f"START ltp-{abi} ####")[1].split(f"END ltp-{abi} ####")[0]
@@ -293,7 +293,7 @@ def check_reboots(rows, logs):
 
 def check_network_table(log):
     """Compare the two measured streams (including both UDP sides) with the report."""
-    rows = table((ROOT / "design-report.md").read_text(encoding="utf-8"), "D 的回环测点", 5)
+    rows = table((ROOT / "design-report.md").read_text(encoding="utf-8"), "D 的回环测点 | glibc | musl | 单位", 5)
     for i, abi in enumerate(("glibc", "musl"), 1):
         group = log.split(f"START netperf-{abi} ####")[-1].split(f"END netperf-{abi} ####")[0]
         for name, row in zip(NET, rows):
@@ -346,6 +346,8 @@ def check_manifest(rows):
     for name, (version, host, kernel, disk) in expected.items():
         row = rows[name]
         require(row["version"] == version, name + " version")
+        for field in ("raw_serial_sha256", "text_sha256"):
+            require(re.fullmatch(r"[a-f0-9]{64}", row[field] or ""), f"{name} invalid {field}")
         status = "124" if name in ("la-net", "la-net-musl", "la-first") else "0"
         require(row["host"] == host == status, name + " host vs appendix")
         for key, digest in (("kernel", kernel), ("disk", disk)):

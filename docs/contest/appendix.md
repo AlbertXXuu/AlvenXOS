@@ -113,7 +113,7 @@ D 的默认构建 `CARGO_NET_OFFLINE=true make -j2 all` 退出 0。RV64 为 `75f
 
 ### 9.2 原始运行批次
 
-**完整串口与脱敏文本。** [17 批清单](evidence/runs.tsv)分别记录原始 `serial.log` 的字节散列 `raw_serial_sha256` 和随文发布的 `text_sha256`。原串口用 UTF-8 解码，无效字节用替换字符表示。去掉 ANSI SGR 颜色序列与全部回车符，按换行逐行去掉右侧空白，去掉全文首尾空白并在末尾保留一个 LF。把主机路径 `/home/用户名/work/第一级目录` 替换成 `<WORK>`，再以 UTF-8、LF 保存。按此过程从原件重算，17 份文本的摘要全部相符。
+**完整串口与脱敏文本。** [17 批清单](evidence/runs.tsv)分别记录原始 `serial.log` 的字节散列 `raw_serial_sha256` 和随文发布的 `text_sha256`。原串口用 UTF-8 解码，无效字节用替换字符表示。去掉 ANSI SGR 颜色序列与全部回车符，按换行逐行去掉右侧空白，去掉全文首尾空白并在末尾保留一个 LF。把主机路径 `/home/用户名/work/第一级目录` 替换成 `<WORK>`，再以 UTF-8、LF 保存。按此过程从原件重算，17 份文本的摘要全部相符。取得原始记录后，在对应目录执行 `sha256sum serial.log`，与清单同一行的 `raw_serial_sha256` 比对。只有随文文本时，可重算的是 `text_sha256`。
 
 **专项摘录。** [摘录清单](evidence/excerpts.tsv)单独登记三份文本及其来源数。[应用与转储](evidence/applications.txt)取自 5 份串口，依次对应下表 A 的 Git、UnixBench 原盘及开发盘、整盘和龙芯浮点探针。[内存与等待](evidence/vm-wait.txt)取自第 9.3 节的 2 份锁页、4 份等待和 2 份退出回收记录。[定时停点](evidence/timer-stop.txt)取自同一 C 初版内核的中断和寄存器两次短采样，时间轴各自从启动算起。各段注明相应的原始串口 SHA-256。摘录能定位断言，完整执行次序与未摘录行仍需原件核对。
 
