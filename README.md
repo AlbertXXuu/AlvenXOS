@@ -4,9 +4,9 @@
 
 AlvenXOS 是面向操作系统设计赛的内核。仓库内的 ArceOS 提供平台初始化、页表、调度与 VirtIO 支撑，`compat/oscomp-runner` 实现 Linux ABI 适配、用户 ELF、进程及 I/O。现有双架构启动和基础验收使用 QEMU `virt` 上的 RV64 和 LoongArch64，每种架构使用 1 hart、1 GiB。
 
-**评审入口**　第 1 章从转储状态和短睡眠两项演示开始。工程、构建环境与开发历史见[附录第 8.1 节](docs/contest/appendix.md)。本文档对应的内核为 `ec337ec`，该内核提交本身不含 `docs/contest/`。复核时请从包含本稿的版本打开文档和配套脚本。
+**评审入口**　第 1 章从转储状态和短睡眠两项演示开始。工程、构建环境与开发历史见[附录第 8.1 节](docs/contest/appendix.md)。本文档对应的内核为 `ec337ec`，该内核提交本身不含 `docs/contest/`。请从 `docs/alvenxos-national-design` 分支打开本页顶部的阅读版。PDF 内的链接固定到生成它的正文和程序，归档时以包含 PDF 的交付提交为准。
 
-**离线复核**　在本分支的完整仓库根目录执行 `python3 -B docs/contest/verify_evidence.py`。无需镜像或模拟器。预期核对到五批通过和三次已知超时，最后打印 `Archive consistent`。可按[运行清单](docs/contest/evidence/runs.tsv)中的批次名打开同目录串口。第 6.2 节另给出新机器重建后的验收命令。
+**离线复核**　在本分支的完整仓库根目录执行 `python3 -B docs/contest/verify_evidence.py`。无需镜像或模拟器。预期核对到七批通过和三次已知超时，最后打印 `Archive consistent`。可按[运行清单](docs/contest/evidence/runs.tsv)中的批次名打开同目录串口。第 6.2 节另给出新机器重建后的验收命令。
 
 ## 从启动到用户态
 
@@ -58,7 +58,7 @@ LoongArch64 的 QEMU 入口按 QEMU 10.0.2 virt 与 1 GiB 内存验证。`make k
 
 ## 候选证据
 
-根目录作为源码和构建入口。Cargo 中间产物、内核、测试镜像及原始日志按构建或运行批次保存。文档附带 [15 批串口与索引](docs/contest/evidence/)。队内 `contest/validation/` 目录另存完整记录，未随仓库分发。每次构建登记完整提交 SHA、分支、命令、退出值和各内核产物的 SHA-256。实际运行后再补镜像 SHA-256、QEMU 参数、串口、宿主退出值、来宾输出和用例判定。双架构启动、原盘 basic 检查与整盘复跑见 [运行验收](docs/ACCEPTANCE.md)。
+根目录作为源码和构建入口。Cargo 中间产物、内核、测试镜像及原始日志按构建或运行批次保存。文档附带 [17 批串口与索引](docs/contest/evidence/)。队内 `contest/validation/` 目录另存完整记录，未随仓库分发。每次构建登记完整提交 SHA、分支、命令、退出值和各内核产物的 SHA-256。实际运行后再补镜像 SHA-256、QEMU 参数、串口、宿主退出值、来宾输出和用例判定。双架构启动、原盘 basic 检查与整盘复跑见 [运行验收](docs/ACCEPTANCE.md)。
 
 ## 历史 syscall 测例说明
 

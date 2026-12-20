@@ -4,7 +4,7 @@
 
 AlvenXOS 在 ArceOS 上为 RV64 和 LoongArch64 实现 Linux 用户程序运行环境。我们把内核设计落在几个可以连续追问的问题上。进程替换执行映像时，哪些资源应该保留？写者已退出，读端为何还能读出刚修改的页面？程序从只读根盘载入，Git 又在哪里提交文件？一次短睡眠到期，如何避免多算一次调度周期？
 
-**实测截至 2026 年 12 月 20 日。** 已发布的 `ec337ec` 在单核 QEMU 10.0.2 上跑完两架构、两种 libc 的 basic 128/128 与定向 LTP 20/20。RV64 通过两组 netperf，龙芯两次均在 UDP_STREAM 超时。同版十二套连续执行、实板、长期压力与正式平台判分尚待取证。龙芯五项另经[独立目录复建](evidence/la-rebuilt.txt)复验，结果见第 6.2 节。
+**实测截至 2026 年 12 月 20 日。** 已发布的 `ec337ec` 在单核 QEMU 10.0.2 上跑完两架构、两种 libc 的 basic 128/128 与定向 LTP 20/20。RV64 通过两组 netperf，龙芯两次均在 UDP_STREAM 超时。同版十二套连续执行、实板、长期压力与正式平台判分尚待取证。龙芯五项另经[独立目录复建](evidence/la-rebuilt.txt)，三次冷启动均通过。分轮结果与方法见第 6 章。
 
 **阅读路径。** 第 2 章从系统调用进入进程和虚拟内存，第 3 章沿数据的读写与传递解释文件和网络，第 4 章讨论中断、竞争与回收。第 5 章把十个能力域与实测逐项对应，第 6 章提供复现命令，第 7 章列出来源与分工。可直接查看[原始串口脱敏文本](evidence/la-ltp.txt)、[离线复核程序](verify_evidence.py)和[附录与批次散列](appendix.md)。
 
@@ -12,7 +12,7 @@ AlvenXOS 在 ArceOS 上为 RV64 和 LoongArch64 实现 Linux 用户程序运行�
 
 | 记号 | 代码身份 | 本文采用的证据 |
 |---|---|---|
-| 起点 | [`32cff5e3f6eed5b400d9e148226b0a4e6baaca57`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/32cff5e3f6eed5b400d9e148226b0a4e6baaca57) | 本仓库可追溯的首个提交，已经包含 ArceOS 及多进程 runner。上游各组件引入点另见第 7 章 |
+| 起点 | [`32cff5e3f6eed5b400d9e148226b0a4e6baaca57`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/32cff5e3f6eed5b400d9e148226b0a4e6baaca57) | 本仓库可追溯的首个提交，已经包含 ArceOS 及多进程 runner。第 7 章区分已确认的仓内起点、复用关系与待核上游版本 |
 | A | [`7a031a63638fe072be8279698ebf1f875c5a91f3`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/7a031a63638fe072be8279698ebf1f875c5a91f3) | 三笔变更发布前的 GitLab `main`，树 `22e9ff1839cf913f6449bcae81ec18dd8d6ce757`。双架构基础、RV64 整盘、另编的诊断入口各自记账 |
 | B | A → [`4c485ffe540942233cd62c3abc8d68986c77a7c9`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/4c485ffe540942233cd62c3abc8d68986c77a7c9) → [`5be8c3c948d458de29b6909b8790e4f0b56e2e5e`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/5be8c3c948d458de29b6909b8790e4f0b56e2e5e) | 两笔已随 D 发布的提交分别修正 UnixBench 制盘权限、接入龙芯 core 与等待状态。组合后复核 basic、时钟与网络 |
 | C | B 加最近期限唤醒补丁，再加重装保护。两个阶段各有独立内核 | 龙芯 musl 三项 LTP。保留第一阶段超时和第二阶段成功的记录 |
@@ -610,7 +610,23 @@ D 的 [glibc](evidence/rv-ltp-net.txt#L335-393) 和 [musl](evidence/rv-ltp-net.t
 | 100 | 10 | 100.207 | 100.356 | 100.241 | TPASS | TPASS |
 | 1000 | 2 | 1000.288 | 1003.215 | 1000.228 | TPASS | TPASS |
 
-参看 [B 的 RV64](evidence/rv-period.txt)、[B 的龙芯](evidence/la-period.txt)及 [C 的龙芯](evidence/la-rearm.txt)串口。B 的 RV64 七档通过，龙芯两档通过。C 的龙芯七档通过。D 的五项选集增加 fork 与 waitid，龙芯 musl 的 1 ms 档在[原件](evidence/la-ltp.txt#L404)和[复建件](evidence/la-rebuilt.txt#L404)中分别为 1.166 和 1.188 ms，单列为两次回归。B 到 C 的 1 ms 档额外等待减少约 97.7%，分母为 8.999 ms。对 1000 ms 档，每次启动只有两个样本，无法估计尾延迟。上述结果只描述对应的单核 QEMU 运行。
+参看 [B 的 RV64](evidence/rv-period.txt)、[B 的龙芯](evidence/la-period.txt)及 [C 的龙芯](evidence/la-rearm.txt)串口。B 的 RV64 七档通过，龙芯两档通过。C 的龙芯七档通过。B 到 C 的 1 ms 档额外等待减少约 97.7%，分母为 8.999 ms。对 1000 ms 档，每次启动只有两个样本，无法估计尾延迟。上述结果只描述对应的单核 QEMU 运行。
+
+#### 同一龙芯内核重启后，短睡眠还能达标吗？
+
+D 比 B、C 的选集多了 fork 与 waitid。D 的[发布内核](evidence/la-ltp.txt#L404-406)在 musl 的 1 ms 档测得 1.166 ms。下面固定 D 的同一份复建内核，在同一台 WSL 宿主上依次启动三个独立 QEMU 进程。每轮从相同原盘的新快照启动，先 glibc 后 musl，各跑五项。每格是这一轮对应档位的中位数，单位 ms，样本数沿用上表。可直接核对[第 1 轮](evidence/la-rebuilt.txt#L233-254)、[第 2 轮](evidence/la-rebuilt-2.txt#L233-254)和[第 3 轮](evidence/la-rebuilt-3.txt#L233-254)的 glibc 数据，musl 对应各文件第 404–425 行。
+
+| D 的请求 ms | glibc 1 | glibc 2 | glibc 3 | musl 1 | musl 2 | musl 3 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1.179 | 1.180 | 1.200 | 1.188 | 1.170 | 1.168 |
+| 2 | 2.197 | 2.186 | 2.225 | 2.198 | 2.180 | 2.185 |
+| 5 | 5.210 | 5.203 | 5.235 | 5.221 | 5.200 | 5.197 |
+| 10 | 10.210 | 10.211 | 10.215 | 10.235 | 10.220 | 10.241 |
+| 25 | 25.224 | 25.230 | 25.236 | 25.255 | 25.244 | 25.230 |
+| 100 | 100.239 | 100.253 | 100.328 | 100.286 | 100.247 | 100.254 |
+| 1000 | 1000.207 | 1000.220 | 1000.231 | 1000.221 | 1000.261 | 1000.222 |
+
+两目录三次均达到七档判据。请求 1 ms 时，glibc 三轮中位数的极差是 21 µs，musl 是 20 µs。第一轮 musl 比 glibc 多等 9 µs，随后两轮分别少等 10 和 32 µs。先后顺序固定、宿主负载未锁定，三个观测值不足以给两种 libc 的延迟排序。
 
 **下一轮实验设计。** 固定宿主 CPU、QEMU、输入盘、内存、编译选项及脚本时限。在每种架构和 libc 下分别交替运行 B 与 D，至少三轮独立冷启动，保留每轮原值。计时记录各档中位数与超限次数，netperf 同时记录吞吐量、事务率及完成次数，超时单列。内存组固定可用 RAM，记录匿名页工作集 MiB、回收页数、恢复延迟 µs 和回读校验。仅对同一条件下完成的运行汇总，另报告未完成次数。
 
@@ -618,14 +634,14 @@ D 的 [glibc](evidence/rv-ltp-net.txt#L335-393) 和 [musl](evidence/rv-ltp-net.t
 
 #### 先核对已有回执
 
-在含本稿的仓库根目录运行下列命令，仅需 Python 3.10 及以上版本的标准库。从[文档目录](./)打开本版程序。使用同一提交的脚本、附录、串口及 `compat/tools` 下的报告器和选例表。单独下载 PDF 无法执行校验。
+在含本稿的仓库根目录运行下列命令，仅需 Python 3.10 及以上版本的标准库。可直接打开[批次复核程序](verify_evidence.py)与[回归测试](test_verifier.py)。PDF 所链的[源码目录](./)固定在排版前的提交，该目录中的 PDF 是前一版。请从含本稿的文档分支取得阅读版。使用同一提交的脚本、附录、串口及 `compat/tools` 下的报告器和选例表。单独下载 PDF 无法执行校验。
 
 ```bash
 python3 -B docs/contest/verify_evidence.py
 python3 -B docs/contest/test_verifier.py -v
 ```
 
-**第一层，记录自洽。** [复核程序](verify_evidence.py)将[15 批清单](evidence/runs.tsv)的标识、版本、内核、盘与[附录第 9 章](appendix.md)逐批对应，核对退出、前后摘要和随文串口。D 的两架构 basic、RV64 五项加网络、龙芯五项原件与复建件共五批还要经[仓库报告器](../../compat/tools/rv64-suite-report.py)和逐项断言检查。返回 0 表示归档自洽，保留两次龙芯网络和 C 初版 `setitimer01` 的宿主超时。
+**第一层，记录自洽。** [复核程序](verify_evidence.py)将[17 批清单](evidence/runs.tsv)的标识、版本、内核、盘与[附录第 9 章](appendix.md)逐批对应，核对退出、前后摘要和随文串口。D 的两架构 basic、RV64 五项加网络、龙芯五项原件与复建件三轮共七批还要经[仓库报告器](../../compat/tools/rv64-suite-report.py)和逐项断言检查。程序还核对三轮复建串口摘要各不相同、输入一致，并从串口逐格核对第 6.1 节的 42 个中位数。返回 0 表示归档自洽，保留两次龙芯网络和 C 初版 `setitimer01` 的宿主超时。
 
 **第二层，实物重验。** 将 `RUN` 指向包含 `kernel-la`、`serial.log`、`host-status.txt`、`input.sha256` 和 `output.sha256` 的目录，`FS_IMG_LA` 指向实际复合盘。若归档把内核放在上一级，先把这五个文件复制到独立目录。以下命令重算指定实物的摘要，核对 D 的龙芯五项串口，不会启动虚拟机。
 
@@ -653,15 +669,19 @@ python3 -B docs/contest/verify_evidence.py --la-ltp "${RUN:?}" --disk "${FS_IMG_
 | 删除 `Summary:` | 5 | 34 | 拒绝 |
 | 在 `Summary:` 后插入空行 | 5 | 34 | 拒绝 |
 
-公开脚本需要开始标记来选定当前用例，进入摘要后遇空行便停止累计。为此，校验程序按例匹配同名起止、真实子断言、连续五行摘要、会话清场和结构化退出。[回归测试](test_verifier.py)在临时目录中检查原始输入和 64 个反例，包括 29 个串口变体、跨架构拼接、宿主超时、2 处摘要错误、21 个归档或文档错误、4 个实物缺失或替换情形及 6 个命令行参数错误。原始文件保持不变。上表的少计来自人为改变的输入副本，原始记录完整。正式平台采用的版本及得分仍需流水号确认。
+公开脚本需要开始标记来选定当前用例，进入摘要后遇空行便停止累计。为此，校验程序按例匹配同名起止、真实子断言、连续五行摘要、会话清场和结构化退出。[回归测试](test_verifier.py)在临时目录中检查原始输入和 68 个反例，包括 29 个串口变体、跨架构拼接、宿主超时、2 处摘要错误、25 个归档或文档错误、4 个实物缺失或替换情形及 6 个命令行参数错误。原始文件保持不变。上表的少计来自人为改变的输入副本，原始记录完整。正式平台采用的版本及得分仍需流水号确认。
 
 #### 同一源码换目录，为什么要分别判定文件和行为
 
 2026 年 12 月 20 日从 GitLab [文档提交 3bc8973](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/3bc8973ddd2b5059d554612266efcba4288d5ef6)的干净克隆中，以 `git archive` 导出 D 到独立空目录，沿用 WSL 的工具链和已缓存依赖。只启用下文龙芯五项变量，离线 `make -j2 kernel-la`，未复用旧的构建目录。QEMU 10.0.2 及固件清单、1 GiB、单核和 LA 原盘快照均与第 9.1 节匹配。
 
-**二进制。** 原件 3,981,580 字节，复建件 3,981,676 字节。两者各含 113 处自己的源码目录绝对前缀。路径是可观察的差异来源，尚未逐字节归因。用原件摘要验证复建件得到 `input identity mismatch`，原记录仍有效。两个内核的完整摘要见第 9.2 节。
+**生成配置。** 首次复建后逐个对照 D 跟踪的 642 个文件，其中 641 个文件与提交逐字节相同，唯一变化是 `.axconfig-loongarch64.toml`。构建日志记录了 `axconfig-gen`，生成文件新增的 `pch-pic-paddr = 0x1000_0000` 与[龙芯平台配置](../../platconfig/loongarch64-qemu-virt.toml#L89)一致。用干净的 Git 检出复查时，首次构建后运行 `git diff -- .axconfig-loongarch64.toml`，再用 `git show HEAD:.axconfig-loongarch64.toml | cmp - .axconfig-loongarch64.old.toml` 核对自动备份与起点逐字节相同。
 
-**行为。** 新内核同次启动的 [glibc](evidence/la-rebuilt.txt#L94) 和 [musl](evidence/la-rebuilt.txt#L266) 各 5/5，每目录 36 条通过断言。十次清场零残留，[终场只剩 init](evidence/la-rebuilt.txt#L438)，宿主退出 0，内核与盘前后摘要相同。它重复验证了 D 的十个用例组合，不增加选集覆盖。复建沿用原宿主、缓存与模拟器，跨机器和空缓存构建仍待验证。
+**同样长的目录名能否复现原件？** 原件为 3,981,580 字节，复建件为 3,981,676 字节。另将 D 导出到两个独立空目录，各编译一次。源码绝对路径前缀均为 65 字节（含末尾斜线）的一对产物为 3,981,676 和 3,981,572 字节，61 字节的一对为 3,981,580 和 3,981,780 字节。四份构建目录中生成的龙芯配置文件逐字节相同，四个内核各包含自身前缀 113 次。仅控制路径长度仍不能复现文件大小，最初相差的 96 字节尚不能归因于路径或配置。另两次只构建，未启动来宾。
+
+用原件摘要验证复建件得到 `input identity mismatch`。第 9.2 节分别列出两份启动过的内核摘要。
+
+**行为。** 复建内核每轮启动的 [glibc](evidence/la-rebuilt.txt#L94) 和 [musl](evidence/la-rebuilt.txt#L266) 各 5/5，每目录 36 条通过断言。三轮共 216 条通过断言、30 次清场零残留，终场均只剩 init（[第 1 轮](evidence/la-rebuilt.txt#L438)、[第 2 轮](evidence/la-rebuilt-2.txt#L438)、[第 3 轮](evidence/la-rebuilt-3.txt#L438)）。每轮宿主退出 0，内核与盘前后摘要相同。重复执行仍只覆盖十个用例组合。复建沿用原宿主、缓存与模拟器，跨机器和空缓存构建仍待验证。
 
 #### 准备与记录环境
 
@@ -672,7 +692,9 @@ D 的构建记录为 Linux x86_64、Rust `nightly-2025-05-20`、`rustc 1.89.0-ni
 ```bash
 set -euo pipefail
 export RISCV64_CROSS_COMPILE=riscv64-linux-gnu-
-command -v "${RISCV64_CROSS_COMPILE}gcc" "${RISCV64_CROSS_COMPILE}objcopy" readelf
+for tool in "${RISCV64_CROSS_COMPILE}gcc" "${RISCV64_CROSS_COMPILE}objcopy" readelf; do
+    command -v "$tool" || { printf '缺少工具 %s\n' "$tool" >&2; exit 1; }
+done
 RV64_GLIBC_LIBGCC=$("${RISCV64_CROSS_COMPILE}gcc" -print-file-name=libgcc_s.so.1)
 test -f "$RV64_GLIBC_LIBGCC"
 export RV64_GLIBC_LIBGCC
@@ -702,7 +724,7 @@ pull "$registry/blobs/sha256:$layer" -o "$QEMU_LAYER"
 printf '%s  %s\n' "$layer" "$QEMU_LAYER" | sha256sum -c -
 ```
 
-使用已有归档时，将 `QEMU_LAYER` 指向压缩层的绝对路径。此前已在 WSL 空用户主目录中完成解包核对。12 月 20 日又从注册表重新取得该层，在新临时目录复查以下命令。两个程序均报告 10.0.2，两个二进制与固件清单摘要均匹配。此检查仍借用宿主的动态库。在另一台机器上也应保存动态库版本，并单独验证能否构建和启动内核。
+使用已有归档时，将 `QEMU_LAYER` 指向压缩层的绝对路径。此前已在 WSL 空用户主目录中完成解包核对。12 月 20 日又从注册表重新取得该层，在新临时目录复查以下命令。两个程序均报告 10.0.2，两个二进制与固件清单摘要均匹配。复建机为 Ubuntu 24.04.2 LTS，WSL2 内核 5.15.167.4，宿主 glibc 2.39、GNU Make 4.3、Python 3.12.3。两个模拟器经 `ldd` 解析到相同的 14 个库名，含 `libslirp.so.0` 和 `libpixman-1.so.0`。换机时先检查有无缺库，再单独验证构建与启动。
 
 ```bash
 set -euo pipefail
@@ -844,7 +866,7 @@ python docs/contest/draw_figures.py
 | [rsext4](https://github.com/Starry-OS/rsext4) 0.9.2、[fatfs](https://github.com/rafalh/rust-fatfs) 0.4.0 | 分别用于 [ext2 后端](../../compat/oscomp-runner/src/ext2.rs)和 [VFAT 后端](../../compat/oscomp-runner/src/vfat.rs)。与只读 EXT4 根盘区分 | 分别为 Apache-2.0、[MIT](../../compat/vendor/fatfs/LICENSE.txt)。[runner 清单](../../compat/oscomp-runner/Cargo.toml#L40-42)固定 rsext4 版本，fatfs 使用本地路径 |
 | [virtio-drivers](https://github.com/rcore-os/virtio-drivers) 0.13.0、[smoltcp](https://github.com/smoltcp-rs/smoltcp) 0.12.0 | 复用虚拟设备与网络协议栈。仓内 `compat/virtio-drivers` 0.7.5 在 runner 锁文件列为 `patch.unused`，构建归属按实际解析版本记录 | 分别为 MIT、0BSD。锁文件反映依赖解析，最终链接清单仍待导出 |
 | [musl 1.2.5](../../compat/vendor/musl/README.md)、[glibc locale](../../compat/vendor/glibc-locale/README.md)、[libgcc](../../compat/vendor/libgcc/README.md) | RV64 解释器及四个调度调用的 ABI 补丁、Ubuntu 2.35-0ubuntu3 的 C.UTF-8 数据、交叉工具链展开运行库 | musl 以归档内 COPYRIGHT 为准，主体 MIT。locale 保留 [COPYRIGHT](../../compat/vendor/glibc-locale/COPYRIGHT) 与 [LGPL](../../compat/vendor/glibc-locale/COPYING.LIB)。libgcc 保留 [GPLv3](../../compat/vendor/libgcc/COPYING3) 及[运行库例外](../../compat/vendor/libgcc/COPYING.RUNTIME)，核对实际工具链 |
-| 内存分支 `9bf2827` 提及 xin-os | 分支与集成快照的文件对照见下文。零页后端与延迟重定位仍保留同一份内容 | 内存负责人补仓库地址、提交、复制或借鉴范围、文件内标注与授权。现阶段不能将整段归为本队原创 |
+| 内存分支 `9bf2827` 提及 xin-os | 分支与集成快照的文件对照见下文。名称所指的工程和使用范围待确认 | 内存负责人确认起点与个人改动。若为自有早期工程，补版本记录。若复用外部代码，补原仓、版本、对应文件和许可 |
 
 ### 三人增量与复核责任
 
@@ -859,7 +881,7 @@ python docs/contest/draw_figures.py
 ### 从已有代码定位本队改动
 
 - **导入起点。** [首提交的地址空间](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/32cff5e3f6eed5b400d9e148226b0a4e6baaca57/arceos/modules/axmm/src/aspace.rs#L263)已有 `fork_cow_range` 和 `handle_cow_fault`。[同版运行器](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/32cff5e3f6eed5b400d9e148226b0a4e6baaca57/compat/oscomp-runner/src/syscall.rs#L635)已有创建任务、换装和等待路径。早期导入时的 ArceOS 上游提交尚待查证。D 的仓库根未见统一许可证，runner 清单未单列许可，组件声明的适用范围需要逐项核实。
-- **内存输入。** 以首提交为起点，`9bf2827` 新增或修改了 14 个 Rust 文件。按相同路径比较 Git blob，集成快照 `e3040ac` 有 8 个与该分支一致。到 D 仍有 [zero.rs](../../arceos/modules/axmm/src/backend/zero.rs) 和 [lazy_reloc.rs](../../compat/oscomp-runner/src/elf_loader/lazy_reloc.rs) 两个文件一致。这个比较能跟踪仓内沿用关系，外部来源仍需原仓逐文件核对。
+- **内存输入。** 以首提交为起点，`9bf2827` 新增或修改了 14 个 Rust 文件。按相同路径比较 Git blob，集成快照 `e3040ac` 有 8 个与该分支一致。到 D 仍有 [zero.rs](../../arceos/modules/axmm/src/backend/zero.rs) 和 [lazy_reloc.rs](../../compat/oscomp-runner/src/elf_loader/lazy_reloc.rs) 两个文件一致。两份文件相同只能说明仓内沿用了这一版本。[另一个分支的提交说明](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/1566b3479129b6f3f6baa2b70e5f474c11432ff3)也提到 xin-os。[加载器中的 XINOS](../../compat/oscomp-runner/src/elf_loader/lazy_reloc.rs#L100)是用于识别延迟重定位的 ELF note 名。两条线索都无法确定工程归属。
 - **根盘文件身份。** [141fddc](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/141fddc11bab31994f6fc14210633e8526327b24) 在随仓 `ext4_view` 中修改两处源码文件。读 [inode 号与链接数](../../compat/ext4_view/src/inode.rs#L199-200)后通过 [Metadata](../../compat/ext4_view/src/metadata.rs#L35-41) 暴露给 [VFS](../../compat/oscomp-runner/src/memfs.rs#L1591-1605)。同一文件的不同目录项可报告相同 inode。合成挂载点仍用路径散列，因此不可把该结论外推到所有节点。
 - **用户态调度接口。** 保留 musl 1.2.5 原压缩包，RV64 的四个调度包装单列为[补丁](../../compat/vendor/musl/scheduler-abi.patch)。[构建脚本](../../compat/vendor/musl/build-riscv64.sh#L13-25)先验证原包摘要，在临时目录应用补丁，再把 COPYRIGHT 嵌入解释器。可从 [e4dbb43](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/e4dbb43c21e598bed269fc7651a28162af489b21) 追到该适配。
 - **文件系统适配。** [引入本地 fatfs](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/9d95cc012622f8e9d4853cd640e29c8f777795a8)后，[`6fdfc04`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/6fdfc049fe2cec74f1c9354a7ac8d2f3f3cf536d)修改了 `dir.rs` 与 `dir_entry.rs`。覆盖已有目标时可沿 [rename_replace](../../compat/vendor/fatfs/src/dir.rs#L418) 追踪目录项替换和属性更新。此处的工作是补充重命名语义，FAT 的基础实现来自原组件。

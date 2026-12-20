@@ -270,6 +270,27 @@ def check_excerpts():
     require(len(found) == 3, "missing excerpt")
 
 
+REBUILDS = ("la-rebuilt", "la-rebuilt-2", "la-rebuilt-3")
+
+
+def check_reboots(rows, logs):
+    """Cross-check three distinct captures against one kernel and the 42 reported medians."""
+    captures = [rows[name] for name in REBUILDS]
+    for field in ("kernel_in", "disk_in"):
+        require(len({run[field] for run in captures}) == 1, "rebuild " + field)
+    for field in ("raw_serial_sha256", "text_sha256"):
+        require(len({run[field] for run in captures}) == len(captures), "repeated " + field)
+    report = (ROOT / "design-report.md").read_text(encoding="utf-8")
+    values = table(report, "D 的请求 ms")
+    for i, name in enumerate(REBUILDS):
+        for j, abi in enumerate(("glibc", "musl")):
+            group = logs[name].split(f"START ltp-{abi} ####")[1].split(f"END ltp-{abi} ####")[0]
+            for row, plan, (us, _) in zip(values, SLEEP_PLAN, sleep_samples(group, name)):
+                require(len(row) == 7 and int(row[0]) * 1000 == plan[0]
+                        and Decimal(row[1 + i + j * len(REBUILDS)]) * 1000 == us,
+                        f"{name} {abi} median at {plan[0]} us")
+
+
 def check_network_table(log):
     """Compare the two measured streams (including both UDP sides) with the report."""
     rows = table((ROOT / "design-report.md").read_text(encoding="utf-8"), "D 的回环测点", 5)
@@ -291,7 +312,7 @@ def check_manifest(rows):
     doc = (ROOT / "appendix.md").read_text(encoding="utf-8")
     disks = {tag: sha for tag, _, sha in table(doc, "盘 | 内容 | SHA-256", 4)}
     runs = {path.strip("`"): (label, disk, kernel, host)
-            for label, disk, kernel, host, path in table(doc, "代码与用途", 26)}
+            for label, disk, kernel, host, path in table(doc, "代码与用途", 28)}
     # Directory IDs distinguish same-version runs, including both network timeouts.
     batches = {
         "rv-basic": ("D", "发布/runs/check-dual-riscv64.vDxu4ZO2"),
@@ -299,6 +320,8 @@ def check_manifest(rows):
         "rv-ltp-net": ("D", "发布/rv-ltp-net/run"),
         "la-ltp": ("D", "发布/la-ltp/run"),
         "la-rebuilt": ("D", "复建/run"),
+        "la-rebuilt-2": ("D", "复建/run2"),
+        "la-rebuilt-3": ("D", "复建/run3"),
         "la-net": ("D", "发布/la-net/run"),
         "la-net-musl": ("D", "发布/la-net-musl/run"),
         "rv-period": ("B", "组合/rv64-clock-musl/run"),
@@ -374,8 +397,9 @@ def main():
         return
 
     good = {"rv-basic": ["basic"], "la-basic": ["basic"],
-            "la-ltp": ["ltp"], "la-rebuilt": ["ltp"], "rv-ltp-net": ["ltp", "netperf"]}
-    history = {}
+            "la-ltp": ["ltp"], "rv-ltp-net": ["ltp", "netperf"]}
+    good.update({name: ["ltp"] for name in REBUILDS})
+    history, boots = {}, {}
     for name, row in rows.items():
         log = (EVIDENCE / f"{name}.txt").read_bytes().replace(b"\r\n", b"\n")
         require(hashlib.sha256(log).hexdigest() == row["text_sha256"], name + " serial")
@@ -385,6 +409,8 @@ def main():
                 check_run(Path(tmp), good[name], int(row["host"]), la=name.startswith("la-"))
             if name == "rv-ltp-net":
                 check_network_table(log.decode("utf-8"))
+            if name in REBUILDS:
+                boots[name] = log.decode("utf-8")
             print("PASS", name)
         elif name in ("la-net", "la-net-musl"):
             abi = "musl" if name.endswith("musl") else "glibc"
@@ -396,6 +422,7 @@ def main():
             history[name] = log.decode("utf-8")
             if name != "la-first":
                 require("1 pcb(s) left in table (init included)" in history[name], name + " final sweep")
+    check_reboots(rows, boots)
     check_history(history)
     check_excerpts()
     print("Archive consistent. This does not certify a new kernel run.")
