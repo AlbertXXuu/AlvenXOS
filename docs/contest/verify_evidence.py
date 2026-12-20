@@ -270,18 +270,35 @@ def check_excerpts():
     require(len(found) == 3, "missing excerpt")
 
 
+def check_network_table(log):
+    """Compare the two measured streams (including both UDP sides) with the report."""
+    rows = table((ROOT / "design-report.md").read_text(encoding="utf-8"), "D 的回环测点", 5)
+    for i, abi in enumerate(("glibc", "musl"), 1):
+        group = log.split(f"START netperf-{abi} ####")[-1].split(f"END netperf-{abi} ####")[0]
+        for name, row in zip(NET, rows):
+            sample = group.split(f"====== netperf {name} begin ======")[1].split("======")[0]
+            rates = [l.split()[-1] for l in sample.splitlines()
+                     if l.lstrip().startswith("65536") and "1.00" in l.split()]
+            count = 2 if name == "UDP_STREAM" else 1
+            units = "Mbit/s" if name.endswith("STREAM") else "次/秒"
+            require(len(rates) == count and row[0].split()[0] == name
+                    and row[i] == " / ".join(rates) and row[3] == units,
+                    f"{abi} {name} throughput or unit")
+
+
 def check_manifest(rows):
     """Bind the TSV to the run directories and input tables in appendix sections 9.1–9.3."""
     doc = (ROOT / "appendix.md").read_text(encoding="utf-8")
     disks = {tag: sha for tag, _, sha in table(doc, "盘 | 内容 | SHA-256", 4)}
     runs = {path.strip("`"): (label, disk, kernel, host)
-            for label, disk, kernel, host, path in table(doc, "代码与用途", 25)}
+            for label, disk, kernel, host, path in table(doc, "代码与用途", 26)}
     # Directory IDs distinguish same-version runs, including both network timeouts.
     batches = {
         "rv-basic": ("D", "发布/runs/check-dual-riscv64.vDxu4ZO2"),
         "la-basic": ("D", "发布/runs/check-dual-loongarch64.ogCag27s"),
         "rv-ltp-net": ("D", "发布/rv-ltp-net/run"),
         "la-ltp": ("D", "发布/la-ltp/run"),
+        "la-rebuilt": ("D", "复建/run"),
         "la-net": ("D", "发布/la-net/run"),
         "la-net-musl": ("D", "发布/la-net-musl/run"),
         "rv-period": ("B", "组合/rv64-clock-musl/run"),
@@ -334,7 +351,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--la-ltp", type=Path, help="run directory containing kernel-la and records")
     parser.add_argument("--disk", type=Path, help="actual LA composite image used with --la-ltp")
+    parser.add_argument("--rebuilt-kernel", metavar="SHA256",
+                        help="verify a separate build against its pre-boot digest, not D's binary")
     args = parser.parse_args()
+    if args.rebuilt_kernel is not None and not args.la_ltp:
+        parser.error("--rebuilt-kernel requires --la-ltp and --disk")
     if bool(args.la_ltp) != bool(args.disk):
         parser.error("--la-ltp and --disk must be supplied together")
     with (EVIDENCE / "runs.tsv").open(encoding="utf-8") as f:
@@ -343,13 +364,17 @@ def main():
     require(len(rows) == len(records), "duplicate archive ID")
     check_manifest(rows)
     if args.la_ltp:
-        check_la_ltp(args.la_ltp, args.disk, [rows["la-ltp"][k] for k in ("kernel_in", "disk_in")])
-        print("MATCH D la-ltp: kernel and disk bytes, recorded 2 x 5 cases, 2 x 36 assertions."
+        kernel, label = rows["la-ltp"]["kernel_in"], "MATCH D la-ltp"
+        if args.rebuilt_kernel is not None:
+            require(re.fullmatch("[a-f0-9]{64}", args.rebuilt_kernel), "invalid pre-boot SHA-256")
+            kernel, label = args.rebuilt_kernel, "REBUILT la-ltp (caller-provided digest, source not verified)"
+        check_la_ltp(args.la_ltp, args.disk, [kernel, rows["la-ltp"]["disk_in"]])
+        print(f"{label}: kernel {kernel}, LA disk matched, recorded 2 x 5 cases, 2 x 36 assertions."
               " No guest launched by verifier.")
         return
 
     good = {"rv-basic": ["basic"], "la-basic": ["basic"],
-            "la-ltp": ["ltp"], "rv-ltp-net": ["ltp", "netperf"]}
+            "la-ltp": ["ltp"], "la-rebuilt": ["ltp"], "rv-ltp-net": ["ltp", "netperf"]}
     history = {}
     for name, row in rows.items():
         log = (EVIDENCE / f"{name}.txt").read_bytes().replace(b"\r\n", b"\n")
@@ -358,6 +383,8 @@ def main():
             with tempfile.TemporaryDirectory() as tmp:
                 (Path(tmp) / "serial.log").write_bytes(log)
                 check_run(Path(tmp), good[name], int(row["host"]), la=name.startswith("la-"))
+            if name == "rv-ltp-net":
+                check_network_table(log.decode("utf-8"))
             print("PASS", name)
         elif name in ("la-net", "la-net-musl"):
             abi = "musl" if name.endswith("musl") else "glibc"

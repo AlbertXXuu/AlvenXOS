@@ -50,6 +50,16 @@ class FrozenLtp(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(b"--la-ltp and --disk", result.stderr)
 
+    def test_rebuild_requires_explicit_digest(self):
+        cmd = [sys.executable, "-B", str(ROOT / "verify_evidence.py"), "--rebuilt-kernel"]
+        self.assertEqual(subprocess.run(cmd + [EXPECTED[0]], capture_output=True).returncode, 2)
+        for digest in ["", "bad digest", "f" * 63]:
+            with self.subTest(digest=digest):
+                result = subprocess.run(cmd + [digest, "--la-ltp", ".", "--disk", "."],
+                                        capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"invalid pre-boot", result.stderr)
+
     def test_wrong_identity(self):
         for phase in ("input", "output"):
             with self.subTest(phase=phase), self.assertRaises(ValueError):
@@ -131,12 +141,16 @@ class Archive(unittest.TestCase):
                 ("evidence/applications.txt", "Git", "Foo"),
                 ("evidence/vm-wait.txt", "baseline", "baseline!"),
                 ("evidence/timer-stop.txt", "a0d0", "a0d1"),
+                ("design-report.md", "44.11 / 31.95", "31.95 / 44.11"),
+                ("design-report.md", "470.99 | 次/秒", "470.99 | Mbit/s"),
                 ("design-report.md", "+7.55%", "+7.56%"),
                 ("design-report.md", "-1.36%", "+1.36%"),
                 ("design-report.md", "| 1.147 |", "| 1.247 |"),
                 ("design-report.md", "| TFAIL | TPASS |", "| TPASS | TPASS |"),
                 ("evidence/runs.tsv", "la-first\tC\t124", "la-first\tC\t0"),
                 ("evidence/runs.tsv", "la-net\tD\t124", "la-net\tD\t0"),
+                ("evidence/runs.tsv", "la-rebuilt\tD\t0", "la-rebuilt\tB\t0"),
+                ("evidence/la-rebuilt.txt", "RUN LTP CASE fork01", "RUN LTP CASE fork02"),
                 ("evidence/runs.tsv", "la-ltp\tD\t0", "la-ltp\tA\t0"),
                 ("evidence/runs.tsv", "rv-period\tB\t0", "rv-period\tD\t0"),
                 ("evidence/runs.tsv", "io-baseline-1\te4dbb43", "io-baseline-1\t0efbdc4"),

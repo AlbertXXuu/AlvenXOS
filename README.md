@@ -6,6 +6,8 @@ AlvenXOS 是面向操作系统设计赛的内核。仓库内的 ArceOS 提供平
 
 **评审入口**　第 1 章从转储状态和短睡眠两项演示开始。工程、构建环境与开发历史见[附录第 8.1 节](docs/contest/appendix.md)。本文档对应的内核为 `ec337ec`，该内核提交本身不含 `docs/contest/`。复核时请从包含本稿的版本打开文档和配套脚本。
 
+**离线复核**　在本分支的完整仓库根目录执行 `python3 -B docs/contest/verify_evidence.py`。无需镜像或模拟器。预期核对到五批通过和三次已知超时，最后打印 `Archive consistent`。可按[运行清单](docs/contest/evidence/runs.tsv)中的批次名打开同目录串口。第 6.2 节另给出新机器重建后的验收命令。
+
 ## 从启动到用户态
 
 RV64 通过 OpenSBI 进入内核。LoongArch64 使用 RAM 跳板进入内核。ArceOS 初始化内存、设备和调度后，runner 经 VirtIO 块设备读取 EXT4，并通过 ELF 装载器准备地址空间、用户栈与陷入上下文。RV64 的 `ecall` 和 LoongArch64 的 `syscall` 进入各自的陷入入口，再交给 Linux 系统调用分派。
@@ -18,7 +20,7 @@ RV64 通过 OpenSBI 进入内核。LoongArch64 使用 RAM 跳板进入内核。A
 | [设备模块](compat/oscomp-runner/src/drivers/)、[IRQ](compat/oscomp-runner/src/irq.rs)、[PLIC](compat/oscomp-runner/src/plic.rs) | 跟随平台注册块设备和网卡。串口接收中断进入字符设备队列，控制台输出经 HAL。 |
 | [网络 ABI](compat/oscomp-runner/src/net.rs)、[axnet](arceos/modules/axnet/) | `axnet` 与 smoltcp 提供协议栈，runner 提供 IPv4 TCP/UDP socket、绑定、连接、监听、收发与就绪通知的 Linux 接口。 |
 
-队内接口分工：AlbertXXuu｜VFS、设备驱动与网络。
+AlbertXXuu 负责 VFS、设备驱动与网络。进程、龙芯适配及内存分工与待核事项见[设计文档第 7 章](docs/contest/design-report.md)。
 
 ## 仓库入口与构建
 
@@ -28,7 +30,7 @@ RV64 通过 OpenSBI 进入内核。LoongArch64 使用 RAM 跳板进入内核。A
 | [ArceOS](arceos/)、[EXT4 读取](compat/ext4_view/)、[VirtIO 支撑](compat/virtio-drivers/)、[FAT 文件系统](compat/vendor/fatfs/) | 仓库内的平台、调度、内存和驱动代码，以及 Cargo 使用的本地依赖。外部 Rust 依赖的版本记录在 `arceos/Cargo.lock` 与 `compat/oscomp-runner/Cargo.lock`。 |
 | [runner](compat/oscomp-runner/)、[工具](compat/tools/)、[C 探针](compat/tools/probes/) | 用户态装载和测例入口、构建与 QEMU 包装、内存和进程专项探针。 |
 
-Linux 或 WSL 需要 GNU Make、Python 3、Rustup 和 Bash。根 Makefile 使用固定的 Rust `nightly-2025-05-20`，并关闭 Rustup 自动安装。第一次构建时，从仓库根目录联网准备工具链和锁定的依赖。
+Linux 或 WSL 需 Git、GNU Make、GNU tar、Python 3.10 及以上、Rustup、Bash 与 binutils。RV64 另需 Linux 交叉 GCC 和同前缀的 `objcopy`。请先按[正文 6.2 节](docs/contest/design-report.md)核对交叉工具及 glibc 的 `libgcc_s.so.1`。根 Makefile 使用固定的 Rust `nightly-2025-05-20`，并关闭 Rustup 自动安装。第一次构建时，从仓库根目录联网准备工具链和锁定的依赖。
 
 ```bash
 rustup toolchain install nightly-2025-05-20 --profile minimal
@@ -56,7 +58,7 @@ LoongArch64 的 QEMU 入口按 QEMU 10.0.2 virt 与 1 GiB 内存验证。`make k
 
 ## 候选证据
 
-根目录作为源码和构建入口。Cargo 中间产物、内核、测试镜像及原始日志按构建或运行批次保存。工作区的 `contest/validation/` 收纳各候选的证据索引和记录。每次构建登记完整提交 SHA、分支、命令、退出值和各内核产物的 SHA-256。实际运行后再补镜像 SHA-256、QEMU 参数、串口、宿主退出值、来宾输出和用例判定。双架构启动、原盘 basic 检查与整盘复跑见 [运行验收](docs/ACCEPTANCE.md)。
+根目录作为源码和构建入口。Cargo 中间产物、内核、测试镜像及原始日志按构建或运行批次保存。文档附带 [15 批串口与索引](docs/contest/evidence/)。队内 `contest/validation/` 目录另存完整记录，未随仓库分发。每次构建登记完整提交 SHA、分支、命令、退出值和各内核产物的 SHA-256。实际运行后再补镜像 SHA-256、QEMU 参数、串口、宿主退出值、来宾输出和用例判定。双架构启动、原盘 basic 检查与整盘复跑见 [运行验收](docs/ACCEPTANCE.md)。
 
 ## 历史 syscall 测例说明
 
