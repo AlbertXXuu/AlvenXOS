@@ -322,17 +322,21 @@ pub fn trap_handler() -> ! {
         let writeback_needed;
         match ecode {
             ECODE_SYS => {
-                let (cx, syscall_pc, sys_num, args) = {
+                let (syscall_pc, sys_num, args) = {
                     let cx = current_trap_cx();
                     let syscall_pc = cx.sepc;
                     cx.sepc += 4; // `syscall` is a 4-byte instruction
                     let sys_num = cx.x[17];
                     let args = [cx.x[10], cx.x[11], cx.x[12], cx.x[13], cx.x[14], cx.x[15]];
-                    (cx, syscall_pc, sys_num, args)
+                    (syscall_pc, sys_num, args)
                 };
                 // Save the incoming a0 before the syscall replaces r4 with its return value.
                 crate::task::record_core_trap(CoreTrap { orig_a0: args[0], badv: 0 });
+                // Let local deadlines wake tasks even when every runnable
+                // user task is inside a blocking syscall.
+                axhal::asm::enable_irqs();
                 let result = syscall_dispatch(sys_num, args);
+                axhal::asm::disable_irqs();
                 if matches!(sys_num, SYS_WAITPID | SYS_WAITID)
                     && result == -(axerrno::LinuxError::EINTR.code() as isize)
                 {
@@ -344,7 +348,7 @@ pub fn trap_handler() -> ! {
                     // before returning so it does not overwrite that frame.
                     current_trap_cx();
                 } else {
-                    cx.x[10] = result as usize;
+                    crate::task::cached_trap_cx_mut().x[10] = result as usize;
                 }
                 writeback_needed = sys_num != SYS_RT_SIGRETURN;
             }
