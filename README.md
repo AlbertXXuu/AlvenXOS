@@ -2,7 +2,7 @@
 
 [华东区域赛 · OS 原理 · 内核设计](docs/contest/design-report.md) · [PDF 阅读版](docs/contest/design-report.pdf) · [实测附录](docs/contest/appendix.md) · [运行验收](docs/ACCEPTANCE.md)
 
-**12 月 21 日集成复核。** 阅读版新增龙芯网络和 RV64 EXT4 的对照。增补对应候选 `8c7db19`，原版正文及源码目录仍对应已发布内核 `ec337ec`。 [候选补丁与复现](docs/contest/evidence/integration/README.md)
+报告末尾的[联调记录](docs/contest/design-report.md#12-月-21-日联调记录)说明了候选版 `8c7db19` 的两项改动。龙芯网络测试可以跑完，RV64 读取文件里的一小段时也省掉了重复读取。原报告正文使用主线 `ec337ec` 的实验记录。[候选补丁与复现](docs/contest/evidence/integration/README.md)
 
 AlvenXOS 是面向操作系统设计赛的内核。仓库内的 ArceOS 提供平台初始化、页表、调度与 VirtIO 支撑，`compat/oscomp-runner` 实现 Linux ABI 适配、用户 ELF、进程及 I/O。现有双架构启动和基础验收使用 QEMU `virt` 上的 RV64 和 LoongArch64，每种架构使用 1 hart、1 GiB。
 

@@ -419,7 +419,7 @@ def check_integration():
                     name + " EXT4 evidence")
 
     doc = (ROOT / "design-report.md").read_text(encoding="utf-8")
-    cells = table(doc, "冷启动批次 | N · 16 次读取耗时 ms | E · 16 次读取耗时 ms", 4)
+    cells = table(doc, "运行次数 | 改动前（ms） | 改动后（ms）", 4)
     values = [[Decimal(rows[name]["pread_ns"][0]) / 1_000_000 for name in batch]
               for batch in (before, after)]
     for idx, cell in enumerate(cells):
