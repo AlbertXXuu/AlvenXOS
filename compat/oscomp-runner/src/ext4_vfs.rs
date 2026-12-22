@@ -9,10 +9,13 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use axfs_vfs::{VfsDirEntry, VfsError, VfsNodeAttr, VfsNodeOps, VfsNodePerm, VfsNodeRef, VfsNodeType, VfsOps, VfsResult};
 use axstd::sync::Mutex;
-use ext4_view::{Ext4, Ext4Error, Ext4Read, FileType};
+use core::ops::RangeInclusive;
+use ext4_view::{Ext4, Ext4Error, Ext4Read, File, FileType};
 use lazyinit::LazyInit;
 
 const BLOCK_SIZE: u64 = 512;
+const MAX_READERS: usize = 8;
+const WHOLE_FILE_CACHE_SIZES: RangeInclusive<u64> = 32 * 1024..=4 * 1024 * 1024;
 
 struct Ext4Volume {
     fs: Ext4,
@@ -20,23 +23,53 @@ struct Ext4Volume {
     // Nodes are recreated on path lookup. Retain a few large immutable files
     // across opens so concurrent executables do not reread the same disk blocks.
     recent: VecDeque<(String, Arc<Vec<u8>>)>,
+    // File cursors retain extent traversal state across sequential reads.
+    // File data is shared through the ext4 block cache.
+    readers: VecDeque<(String, File)>,
 }
 
 impl Ext4Volume {
+    fn cached_contents(&mut self, path: &str) -> Option<Arc<Vec<u8>>> {
+        let index = self.recent.iter().position(|(name, _)| name == path)?;
+        let entry = self.recent.remove(index).unwrap();
+        let data = entry.1.clone();
+        self.recent.push_front(entry);
+        Some(data)
+    }
+
     fn contents(&mut self, path: &str) -> VfsResult<Arc<Vec<u8>>> {
-        if let Some(index) = self.recent.iter().position(|(name, _)| name == path) {
-            let entry = self.recent.remove(index).unwrap();
-            let data = entry.1.clone();
-            self.recent.push_front(entry);
+        if let Some(data) = self.cached_contents(path) {
             return Ok(data);
         }
         let data = Arc::new(self.fs.read(path).map_err(as_vfs_err)?);
         // At most 16 MiB retained per mounted read-only EXT4 volume.
-        if (32 * 1024..=4 * 1024 * 1024).contains(&data.len()) {
+        if WHOLE_FILE_CACHE_SIZES.contains(&(data.len() as u64)) {
             if self.recent.len() == 4 { self.recent.pop_back(); }
             self.recent.push_front((path.to_string(), data.clone()));
         }
         Ok(data)
+    }
+
+    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
+        let index = self.readers.iter().position(|(name, _)| name == path);
+        let (path, mut file) = match index {
+            Some(index) => self.readers.remove(index).unwrap(),
+            None => (path.to_string(), self.fs.open(path).map_err(as_vfs_err)?),
+        };
+        file.seek_to(offset).map_err(as_vfs_err)?;
+        let mut len = 0;
+        while len < buf.len() {
+            let count = file.read_bytes(&mut buf[len..]).map_err(as_vfs_err)?;
+            if count == 0 {
+                break;
+            }
+            len += count;
+        }
+        if self.readers.len() == MAX_READERS {
+            self.readers.pop_back();
+        }
+        self.readers.push_front((path, file));
+        Ok(len)
     }
 }
 
@@ -77,7 +110,7 @@ impl Ext4FileSystem {
         let mut volume = self.root_dir.volume.lock();
         match advice {
             // The volume caches whole immutable files in this size class.
-            3 if (32 * 1024..=4 * 1024 * 1024).contains(&size) => {
+            3 if WHOLE_FILE_CACHE_SIZES.contains(&size) => {
                 let _ = volume.contents(path);
             }
             4 if offset == 0 && (len == 0 || len >= size) => {
@@ -109,7 +142,12 @@ impl Ext4FileSystem {
     }
 
     pub fn new(reader: impl Ext4Read + Send + 'static) -> Result<Self, Ext4Error> {
-        let volume = Arc::new(Mutex::new(Ext4Volume { fs: Ext4::load(Box::new(reader))?, recent: VecDeque::new(), symlink_targets: BTreeMap::new() }));
+        let volume = Arc::new(Mutex::new(Ext4Volume {
+            fs: Ext4::load(Box::new(reader))?,
+            symlink_targets: BTreeMap::new(),
+            recent: VecDeque::new(),
+            readers: VecDeque::new(),
+        }));
         let root_dir = Arc::new(Ext4DirNode {
             path: String::from("/"),
             volume,
@@ -136,8 +174,6 @@ pub struct Ext4FileNode {
     perm: VfsNodePerm,
     size: u64,
     volume: Arc<Mutex<Ext4Volume>>,
-    /// Cached file content to avoid repeated slow ext4 reads.
-    cache: Mutex<Option<Arc<Vec<u8>>>>,
 }
 
 fn as_vfs_err(e: ext4_view::Ext4Error) -> VfsError {
@@ -234,7 +270,6 @@ impl VfsNodeOps for Ext4DirNode {
                         size: meta.len(),
                         perm: VfsNodePerm::from_bits_retain(meta.mode()),
                         volume: self.volume.clone(),
-                        cache: Mutex::new(None),
                     })
                 };
 
@@ -322,19 +357,27 @@ impl VfsNodeOps for Ext4FileNode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        let mut cache = self.cache.lock();
-        if cache.is_none() {
-            *cache = Some(self.volume.lock().contents(&self.path)?);
-        }
-
-        let data = cache.as_ref().unwrap();
-        let start = offset as usize;
-        if start >= data.len() {
+        if buf.is_empty() || offset >= self.size {
             return Ok(0);
         }
-        let end = (start + buf.len()).min(data.len());
-        let len = end - start;
-        buf[..len].copy_from_slice(&data[start..end]);
-        Ok(len)
+
+        let mut volume = self.volume.lock();
+        let data = if offset == 0
+            && buf.len() as u64 >= self.size
+            && WHOLE_FILE_CACHE_SIZES.contains(&self.size)
+        {
+            Some(volume.contents(&self.path)?)
+        } else {
+            volume.cached_contents(&self.path)
+        };
+        if let Some(data) = data {
+            drop(volume);
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            let bytes = data.get(start..).unwrap_or_default();
+            let len = bytes.len().min(buf.len());
+            buf[..len].copy_from_slice(&bytes[..len]);
+            return Ok(len);
+        }
+        volume.read_at(&self.path, offset, buf)
     }
 }

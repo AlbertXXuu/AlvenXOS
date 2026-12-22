@@ -7,6 +7,7 @@
 // except according to those terms.
 
 use crate::Ext4;
+use crate::block_index::FileBlockIndex;
 use crate::checksum::Checksum;
 use crate::error::{CorruptKind, Ext4Error};
 use crate::extent::Extent;
@@ -146,6 +147,24 @@ impl ToVisitItem {
         let end = start.checked_add(ENTRY_SIZE_IN_BYTES).unwrap();
         self.node.get(start..end)
     }
+
+    /// Position the iterator to visit the last entry starting at or before
+    /// this block. Before the first entry, start at the first entry instead.
+    fn seek_to_block(&mut self, block: FileBlockIndex) {
+        let mut first = 1;
+        let mut end = self.node.len() / ENTRY_SIZE_IN_BYTES;
+        while first < end {
+            let middle = first + (end - first) / 2;
+            let start = read_u32le(&self.node, middle * ENTRY_SIZE_IN_BYTES);
+            if start <= block {
+                first = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        // next_impl increments the entry index before reading it.
+        self.entry = u32::try_from(first.saturating_sub(2)).unwrap();
+    }
 }
 
 /// Iterator of an inode's extent tree.
@@ -169,6 +188,19 @@ impl Extents {
             checksum_base: inode.checksum_base.clone(),
             is_done: false,
         })
+    }
+
+    /// Descend directly to the candidate leaf, retaining the traversal stack
+    /// so that reads can continue into later leaves.
+    pub(crate) fn seek_to_block(&mut self, block: FileBlockIndex) -> Result<(), Ext4Error> {
+        while let Some(item) = self.to_visit.last_mut() {
+            item.seek_to_block(block);
+            if item.depth == 0 || item.node.len() == ENTRY_SIZE_IN_BYTES {
+                break;
+            }
+            let _ = self.next_impl()?;
+        }
+        Ok(())
     }
 
     // Step to the next entry.
@@ -207,19 +239,25 @@ impl Extents {
             return Ok(None);
         };
 
-        if item.depth == 0 {
+        let depth = item.depth;
+        if depth == 0 {
             let ee_block = read_u32le(entry, 0);
             let ee_len = read_u16le(entry, 4);
             let ee_start_hi = read_u16le(entry, 6);
             let ee_start_low = read_u32le(entry, 8);
 
-            let start_block =
-                u64_from_hilo(u32::from(ee_start_hi), ee_start_low);
+            // Extents longer than the initialized limit encode an unwritten
+            // run. Reads from these allocated blocks return zeroes.
+            let (start_block, num_blocks) = if ee_len > 0x8000 {
+                (0, ee_len - 0x8000)
+            } else {
+                (u64_from_hilo(u32::from(ee_start_hi), ee_start_low), ee_len)
+            };
 
             return Ok(Some(Extent {
                 block_within_file: ee_block,
                 start_block,
-                num_blocks: ee_len,
+                num_blocks,
             }));
         } else {
             let ei_leaf_lo = read_u32le(entry, 4);
@@ -233,6 +271,9 @@ impl Extents {
                 .read_from_block(child_block, 0, &mut child_header)?;
             let child_header =
                 NodeHeader::from_bytes(&child_header, self.inode)?;
+            if child_header.depth != depth - 1 {
+                return Err(CorruptKind::ExtentDepth(self.inode).into());
+            }
 
             // The checksum is written in the four bytes directly after
             // the node.

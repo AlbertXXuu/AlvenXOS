@@ -431,13 +431,23 @@ impl TcpSocket {
     }
 
     fn send(&self, buf: &[u8], force_nonblocking: bool) -> AxResult<usize> {
+        let nonblocking = force_nonblocking || self.is_nonblocking();
         let timeout = self.timeouts.lock().send;
-        wait_for_socket(force_nonblocking || self.is_nonblocking(), timeout, || {
+        let mut sent = 0;
+        let result = wait_for_socket(nonblocking, timeout, || {
             if self.full_shut.load(Ordering::Acquire) {
                 return Err(AxError::BrokenPipe);
             }
-            api::ax_tcp_try_send(&self.handle, buf).map_err(AxError::from)
-        })
+            sent += api::ax_tcp_try_send(&self.handle, &buf[sent..])?;
+            if nonblocking || sent == buf.len() {
+                Ok(sent)
+            } else {
+                // Keep the same deadline while waiting for buffer space.
+                Err(AxError::WouldBlock)
+            }
+        });
+        // Preserve progress if the socket times out, closes or is interrupted.
+        if sent != 0 { Ok(sent) } else { result }
     }
 
     fn recv(&self, buf: &mut [u8], force_nonblocking: bool) -> AxResult<usize> {

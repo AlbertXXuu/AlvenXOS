@@ -233,8 +233,8 @@ pub fn current_trap_cx() -> &'static mut TrapContext {
     }
 }
 
-/// Borrow the saved register image without reloading it from the trampoline.
-#[cfg(target_arch = "riscv64")]
+/// Borrow the saved register image without reloading its backing page.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 pub(crate) fn cached_trap_cx_mut() -> &'static mut TrapContext {
     let ext = current_task_ext_ptr();
     // Only the running task accesses its own cache.

@@ -9,7 +9,7 @@
 mod block_map;
 mod extents_blocks;
 
-use crate::block_index::FsBlockIndex;
+use crate::block_index::{FileBlockIndex, FsBlockIndex};
 use crate::inode::{Inode, InodeFlags};
 use crate::{Ext4, Ext4Error};
 use block_map::BlockMap;
@@ -38,6 +38,18 @@ impl FileBlocks {
             )?)))
         } else {
             Ok(Self(FileBlocksInner::BlockMap(BlockMap::new(fs, inode))))
+        }
+    }
+
+    pub(crate) fn seek_to_block(&mut self, block: FileBlockIndex) -> Result<(), Ext4Error> {
+        match &mut self.0 {
+            FileBlocksInner::ExtentsBlocks(iter) => iter.seek_to_block(block),
+            FileBlocksInner::BlockMap(iter) => {
+                for next in iter.take(usize::try_from(block).unwrap()) {
+                    next?;
+                }
+                Ok(())
+            }
         }
     }
 }
