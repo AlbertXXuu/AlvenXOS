@@ -1,12 +1,14 @@
 # AlvenXOS
 
-[华东区域赛 · OS 原理 · 内核设计](docs/contest/design-report.md) · [PDF 阅读版](docs/contest/design-report.pdf) · [实测附录](docs/contest/appendix.md) · [运行验收](docs/ACCEPTANCE.md)
+## [在线查看华东区域赛设计文档（PDF，50 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/main/docs/contest/design-report.pdf)
+
+[设计正文](docs/contest/design-report.md) · [实测附录](docs/contest/appendix.md) · [运行验收](docs/ACCEPTANCE.md) · [运行清单](docs/contest/evidence/runs.tsv)
 
 AlvenXOS 是面向操作系统设计赛的内核。仓库内的 ArceOS 提供平台初始化、页表、调度与 VirtIO 支撑，`compat/oscomp-runner` 实现 Linux ABI 适配、用户 ELF、进程及 I/O。现有双架构启动和基础验收使用 QEMU `virt` 上的 RV64 和 LoongArch64，每种架构使用 1 hart、1 GiB。
 
-**评审入口**　第 1 章从转储状态和短睡眠两项演示开始。工程、构建环境与开发历史见[附录第 8.1 节](docs/contest/appendix.md)。本文档对应的内核为 `ec337ec`，该内核提交本身不含 `docs/contest/`。请从 `docs/alvenxos-national-design` 分支打开本页顶部的阅读版。PDF 内的链接固定到生成它的正文和程序，归档时以包含 PDF 的交付提交为准。
+**阅读与复现**　第 1 章用转储状态和短睡眠演示内核行为，第 6 章给出复现步骤。工程、构建环境与开发历史见[附录第 8.1 节](docs/contest/appendix.md)。本提交已包含[完整文档](docs/contest/)。文中所称的“文档分支”是成稿时的来源，可直接在本页阅读和复核。复现实验请使用[内核基线 `ec337ec`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/ec337ec65654613f74b878e4ce6de443497b25e6)，PDF 内的链接指向生成该版的正文与程序。
 
-**离线复核**　在本分支的完整仓库根目录执行 `python3 -B docs/contest/verify_evidence.py`。无需镜像或模拟器。预期核对到七批通过和三次已知超时，最后打印 `Archive consistent`。可按[运行清单](docs/contest/evidence/runs.tsv)中的批次名打开同目录串口。第 6.2 节另给出新机器重建后的验收命令。
+**离线复核**　在完整仓库根目录执行 `python3 -B docs/contest/verify_evidence.py`，无需镜像或模拟器。预期看到七批通过和三次已知超时，最后打印 `Archive consistent`。这表示归档记录一致。各批次串口见[实测证据目录](docs/contest/evidence/)。
 
 ## 从启动到用户态
 
