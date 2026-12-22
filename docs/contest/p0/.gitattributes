@@ -1,2 +1,3 @@
 * text eol=lf
 */serial.log binary
+rebuild/*/serial.log binary

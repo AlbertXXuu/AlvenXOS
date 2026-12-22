@@ -5,7 +5,7 @@ import hashlib
 import re
 import runpy
 import shlex
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent
 V = runpy.run_path(str(ROOT.parent / "verify_evidence.py"))
@@ -67,11 +67,18 @@ def check(path, key, row, frozen):
     kernel, disk = [v for v, _ in fields]
     require(disk == row["disk_sha256"] and re.fullmatch("[a-f0-9]{64}", kernel), arch + " kernel/disk")
     command = shlex.split(read("qemu-effective-argv.txt"))
-    for opt, value in (("-kernel", ctx["kernel"]), ("-smp", "1"), ("-m", "1G"), ("-machine", "virt"),
+    is_rv = key == "rv"
+    devices = (["virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0", "virtio-net-device,netdev=net"]
+               if is_rv else ["virtio-blk-pci,drive=x0", "virtio-net-pci,netdev=net0"])
+    require([command[i+1] for i, arg in enumerate(command) if arg == "-device"] == devices,
+            arch + " virtio devices")
+    net = "net" if is_rv else "net0"
+    serial = PurePosixPath(ctx["kernel"]).with_name("serial.log")
+    for opt, value in (("-serial", "file:" + str(serial)),
+                       ("-netdev", f"user,id={net},restrict=on"), ("-kernel", ctx["kernel"]), ("-smp", "1"), ("-m", "1G"), ("-machine", "virt"),
                        ("-drive", "file=" + ctx["run_disk"] + ",if=none,format=raw,id=x0")):
         require(command.count(opt) == 1 and command[command.index(opt) + 1] == value, arch + " " + opt)
-    require(Path(command[0]).name == "qemu-system-" + arch and "-snapshot" in command
-            and any(arg.endswith(",restrict=on") for arg in command), arch + " boot options")
+    require(Path(command[0]).name == "qemu-system-" + arch and command.count("-snapshot") == 1, arch + " boot options")
     deps = read("compiled-env.txt").splitlines()
     for var, val in (("TEST_ABI", "both"), ("TEST_SUITES", ",".join(SUITES)), ("LTP_CASES", CASES)):
         require("# env-dep:ALVENX_" + var + "=" + val in deps, arch + " " + var)
@@ -83,7 +90,7 @@ def check(path, key, row, frozen):
                 and row["start_utc"] == ctx["started_utc"] and row["end_utc"] == ctx["finished_utc"]
                 and row["kernel_sha256"] == kernel and row["raw_serial_sha256"] == digest(raw)
                 and row["text_sha256"] == digest(cleaned)
-                and cleaned == (ROOT / (key + ".txt")).read_bytes(), arch + " archive")
+                and (path.parent != ROOT or cleaned == (ROOT / (key + ".txt")).read_bytes()), arch + " archive")
     V["check_run"](path, SUITES, 0, la=key == "la")
     for abi in ("glibc", "musl"):
         report = V["report"](abi, [path], multi_abi=True)
@@ -94,13 +101,29 @@ def check(path, key, row, frozen):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runs", type=Path, help="new run directory with rv/ and la/ records")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--runs", type=Path, help="new run directory with rv/ and la/ records")
+    mode.add_argument("--rebuild", action="store_true", help="verify the separate script rehearsal")
     args = parser.parse_args()
-    with (ROOT / "runs.tsv").open(encoding="utf-8") as f:
-        rows = list(csv.DictReader(f, delimiter="\t"))
-    require([row["arch"] for row in rows] == list(ARCHES.values()), "inventory")
+    archive = ROOT / "rebuild" if args.rebuild else ROOT
+
+    def inventory(folder):
+        with (folder / "runs.tsv").open(encoding="utf-8") as f:
+            rows = list(csv.DictReader(f, delimiter="\t"))
+        require([row["arch"] for row in rows] == list(ARCHES.values()), "inventory")
+        return rows
+
+    rows = inventory(archive)
+    if args.rebuild:
+        require([r["disk_sha256"] for r in rows] == [r["disk_sha256"] for r in inventory(ROOT)],
+                "rebuild media differ from the original run")
+    defaults = (archive / "defaults.sha256").read_text(encoding="utf-8").splitlines()
+    require(defaults == [row["default_kernel_sha256"] + "  kernel-" + key
+                         for key, row in zip(ARCHES, rows)], "default kernel digests")
     for key, row in zip(ARCHES, rows):
-        check((args.runs or ROOT) / key, key, row, args.runs is None)
+        for field in ("default_kernel", "kernel", "disk", "raw_serial", "text"):
+            require(re.fullmatch("[a-f0-9]{64}", row[field + "_sha256"] or ""), key + " invalid " + field)
+        check((args.runs or archive) / key, key, row, args.runs is None)
     print("P0 records passed. Both boots ended with only init. No kernel or disk file was read.")
 
 

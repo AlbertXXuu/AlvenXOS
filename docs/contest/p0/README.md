@@ -1,6 +1,6 @@
 # 双架构统一验收 · 2026 年 12 月 22 日
 
-[源码 8c7db19](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/8c7db1957dd056c141322cb84e442fb6de1c8753) 在两次冷启动中完成四组定向验收。每种架构启动一次，先 glibc 后 musl，运行 basic、五个 LTP 用例及原盘 netperf 脚本。两次宿主退出均为 0，各用时 45 秒，最终进程表均只余 init。完整版本、源码树、UTC 起止、默认与实测内核、复合盘及两类串口摘要见 [runs.tsv](runs.tsv)。
+[源码 8c7db19](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/8c7db1957dd056c141322cb84e442fb6de1c8753) 在两次冷启动中完成四组定向验收。下表采用首批实测，每种架构启动一次，先 glibc 后 musl，运行 basic、五个 LTP 用例及原盘 netperf 脚本。两次宿主退出均为 0，各用时 45 秒，最终进程表均只余 init。完整版本、源码树、UTC 起止、默认与实测内核、复合盘及两类串口摘要见 [runs.tsv](runs.tsv)。
 
 | 组合 | basic | LTP | netperf | 清场后残留 | 向后台任务发出 SIGKILL |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -29,6 +29,17 @@
 - [RV64 原始串口](rv/serial.log) 与 [LoongArch64 原始串口](la/serial.log) 保留串口字节。可读版移除 ANSI SGR、回车和每行末尾空白，统一 LF。检索时可直接使用 [rv.txt](rv.txt) 与 [la.txt](la.txt)。
 - [RV64 启动参数](rv/qemu-effective-argv.txt) 与 [LoongArch64 启动参数](la/qemu-effective-argv.txt) 保留实参顺序，以文件名和 `$QEMU_DATA` 替代机器路径。各目录的 `input.sha256`、`output.sha256` 对应实际启动前后，内核和底盘摘要均相同。
 - 初次报告调用使用 rv/la 简称且未按双 ABI 解析，报告器退出 2。随后在独立副本中按实际命令将 arch 写为 riscv64 或 loongarch64，取 `-kernel` 的值和 `-drive` 中的 file 字段，逐一匹配输入、输出清单后写入 context.txt 的 kernel 和 run_disk。仅按架构重放会缺失盘身份。每份报告均使用 `--multi-abi` 和对应的 `--libc`，四份 identity_incomplete 均为 false，源码、内核、盘三项完全对应。重放沿用原串口、时间及宿主状态。
+
+## 用随文脚本再次实跑
+
+[复跑清单](rebuild/runs.tsv)单独登记版本、默认与专项内核、镜像及串口 SHA-256。12 月 22 日 19:53 至 19:55（北京时间），在同一宿主清空继承变量，仅传入用户目录、临时目录、语言、工具路径和镜像环境，保留已有离线依赖。用 [688946f 的复现脚本](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/688946f87d2d0259f22eae5abd2e564e305a1b0d/docs/contest/p0/reproduce.sh)重新导出 `8c7db19`、编译并运行。脚本退出 0。两个专项内核与首批的二进制摘要不同，两份底盘各自与首批一致。
+
+| 架构 | 复跑专项内核 SHA-256 | 原始串口 |
+| --- | --- | --- |
+| RV64 | `16f84aa446eb12c65f8ee75b9d47791d7f4e0dd21db441b6494e1bc9d564aaef` | [45 秒，宿主 0](rebuild/rv/serial.log) |
+| LoongArch64 | `15cf195cddff14a0319afb563e0b4fa652f483c01444e0fd7db6605627547231` | [45 秒，宿主 0](rebuild/la/serial.log) |
+
+复跑四组各通过 basic 32 项、LTP 5 项及 netperf 5 项，152 次清场后均零残留，终场均仅 init。复跑仅 LoongArch64 glibc 的 netperf 需要补杀一个后台任务。运行 `python3 -B docs/contest/p0/verify.py --rebuild` 可独立复核本批，清单中的可读文本摘要由原串口按上节规则现场计算。上文网络样本与设计报告引用的均为首批结果。
 
 ## 在 Linux 上重新构建并实跑
 
