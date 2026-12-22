@@ -2,6 +2,8 @@
 ## [在线查看华东区域赛设计文档（PDF，50 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/main/docs/contest/design-report.pdf)
 [设计正文](docs/contest/design-report.md) · [实测附录](docs/contest/appendix.md) · [运行验收](docs/ACCEPTANCE.md) · [运行清单](docs/contest/evidence/runs.tsv)
 
+报告末尾的[联调记录](docs/contest/design-report.md#12-月-21-日联调记录)说明了候选版 `8c7db19` 的两项改动。龙芯网络测试可以跑完，RV64 读取文件里的一小段时也省掉了重复读取。原报告正文使用主线 `ec337ec` 的实验记录。[候选补丁与复现](docs/contest/evidence/integration/README.md)
+
 AlvenXOS 是面向操作系统设计赛的内核。仓库内的 ArceOS 提供平台初始化、页表、调度与 VirtIO 支撑，`compat/oscomp-runner` 实现 Linux ABI 适配、用户 ELF、进程及 I/O。现有双架构启动和基础验收使用 QEMU `virt` 上的 RV64 和 LoongArch64，每种架构使用 1 hart、1 GiB。
 
 **阅读与复现**　第 1 章用转储状态和短睡眠演示内核行为，第 6 章给出复现步骤。工程、构建环境与开发历史见[附录第 8.1 节](docs/contest/appendix.md)。本提交已包含[完整文档](docs/contest/)。文中所称的“文档分支”是成稿时的来源，可直接在本页阅读和复核。复现实验请使用[内核基线 `ec337ec`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/ec337ec65654613f74b878e4ce6de443497b25e6)，PDF 内的链接指向生成该版的正文与程序。

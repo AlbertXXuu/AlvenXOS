@@ -1,0 +1,83 @@
+diff --git a/compat/oscomp-runner/src/net.rs b/compat/oscomp-runner/src/net.rs
+index 951c151..59bc54a 100644
+--- a/compat/oscomp-runner/src/net.rs
++++ b/compat/oscomp-runner/src/net.rs
+@@ -431,13 +431,23 @@ impl TcpSocket {
+     }
+ 
+     fn send(&self, buf: &[u8], force_nonblocking: bool) -> AxResult<usize> {
++        let nonblocking = force_nonblocking || self.is_nonblocking();
+         let timeout = self.timeouts.lock().send;
+-        wait_for_socket(force_nonblocking || self.is_nonblocking(), timeout, || {
++        let mut sent = 0;
++        let result = wait_for_socket(nonblocking, timeout, || {
+             if self.full_shut.load(Ordering::Acquire) {
+                 return Err(AxError::BrokenPipe);
+             }
+-            api::ax_tcp_try_send(&self.handle, buf).map_err(AxError::from)
+-        })
++            sent += api::ax_tcp_try_send(&self.handle, &buf[sent..])?;
++            if nonblocking || sent == buf.len() {
++                Ok(sent)
++            } else {
++                // Keep the same deadline while waiting for buffer space.
++                Err(AxError::WouldBlock)
++            }
++        });
++        // Preserve progress if the socket times out, closes or is interrupted.
++        if sent != 0 { Ok(sent) } else { result }
+     }
+ 
+     fn recv(&self, buf: &mut [u8], force_nonblocking: bool) -> AxResult<usize> {
+diff --git a/compat/oscomp-runner/src/task.rs b/compat/oscomp-runner/src/task.rs
+index 78773b7..928eb00 100644
+--- a/compat/oscomp-runner/src/task.rs
++++ b/compat/oscomp-runner/src/task.rs
+@@ -233,8 +233,8 @@ pub fn current_trap_cx() -> &'static mut TrapContext {
+     }
+ }
+ 
+-/// Borrow the saved register image without reloading it from the trampoline.
+-#[cfg(target_arch = "riscv64")]
++/// Borrow the saved register image without reloading its backing page.
++#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+ pub(crate) fn cached_trap_cx_mut() -> &'static mut TrapContext {
+     let ext = current_task_ext_ptr();
+     // Only the running task accesses its own cache.
+diff --git a/compat/oscomp-runner/src/trap_la64/mod.rs b/compat/oscomp-runner/src/trap_la64/mod.rs
+index 3a7978b..27e08a6 100644
+--- a/compat/oscomp-runner/src/trap_la64/mod.rs
++++ b/compat/oscomp-runner/src/trap_la64/mod.rs
+@@ -322,17 +322,21 @@ pub fn trap_handler() -> ! {
+         let writeback_needed;
+         match ecode {
+             ECODE_SYS => {
+-                let (cx, syscall_pc, sys_num, args) = {
++                let (syscall_pc, sys_num, args) = {
+                     let cx = current_trap_cx();
+                     let syscall_pc = cx.sepc;
+                     cx.sepc += 4; // `syscall` is a 4-byte instruction
+                     let sys_num = cx.x[17];
+                     let args = [cx.x[10], cx.x[11], cx.x[12], cx.x[13], cx.x[14], cx.x[15]];
+-                    (cx, syscall_pc, sys_num, args)
++                    (syscall_pc, sys_num, args)
+                 };
+                 // Save the incoming a0 before the syscall replaces r4 with its return value.
+                 crate::task::record_core_trap(CoreTrap { orig_a0: args[0], badv: 0 });
++                // Let local deadlines wake tasks even when every runnable
++                // user task is inside a blocking syscall.
++                axhal::asm::enable_irqs();
+                 let result = syscall_dispatch(sys_num, args);
++                axhal::asm::disable_irqs();
+                 if matches!(sys_num, SYS_WAITPID | SYS_WAITID)
+                     && result == -(axerrno::LinuxError::EINTR.code() as isize)
+                 {
+@@ -344,7 +348,7 @@ pub fn trap_handler() -> ! {
+                     // before returning so it does not overwrite that frame.
+                     current_trap_cx();
+                 } else {
+-                    cx.x[10] = result as usize;
++                    crate::task::cached_trap_cx_mut().x[10] = result as usize;
+                 }
+                 writeback_needed = sys_num != SYS_RT_SIGRETURN;
+             }

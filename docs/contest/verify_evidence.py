@@ -2,6 +2,7 @@
 import argparse
 import csv
 import hashlib
+import json
 import re
 import runpy
 import tempfile
@@ -372,6 +373,61 @@ def check_la_ltp(path, disk, expected):
         require(digest.hexdigest() == reference, f"file identity mismatch: {source}")
 
 
+def check_integration():
+    directory = EVIDENCE / "integration"
+    records = json.loads((directory / "runs.json").read_text(encoding="utf-8"))
+    rows = {row["name"]: row for row in records}
+    network = ["baseline-1", "candidate-1", "candidate-2", "ext4-1", "ext4-2"]
+    before = [f"pread-before-{i}" for i in (1, 2, 3)]
+    after = [f"pread-after-{i}" for i in (1, 2, 3)]
+    probes = before + after + ["pread-unwritten"]
+    require(len(rows) == len(records) and set(rows) == set(network + probes), "integration run list")
+    require(len({rows[name]["disk_sha256"] for name in network}) == 1, "LoongArch input disk")
+    require(len({rows[name]["disk_sha256"] for name in before + after}) == 1, "EXT4 input disk")
+    require(rows["pread-unwritten"]["disk_sha256"] != rows[after[0]]["disk_sha256"], "unwritten input disk")
+
+    for name in network + probes:
+        row = rows[name]
+        log = (directory / f"{name}.txt").read_bytes().replace(b"\r\n", b"\n")
+        require(hashlib.sha256(log).hexdigest() == row["serial_sha256"], name + " serial digest")
+        text = log.decode("utf-8")
+        complete = "All test suites completed!" in text
+        require(complete == row["complete"], name + " completion record")
+        if name == "baseline-1":
+            require(row["exit"] == 124 and not complete and
+                    "establish_control could not establish the control connection" in text and
+                    "netperf UDP_STREAM end: fail" in text and
+                    "netperf TCP_STREAM begin" in text and "netperf TCP_STREAM end" not in text and
+                    "START basic-musl" not in text and
+                    len(re.findall(r"^\[SUITE-CASE\] \S+ status=pass exit=0$", text, re.M)) == 32,
+                    name + " recorded timeout")
+        elif name in network:
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "serial.log").write_bytes(log)
+                check_run(Path(tmp), ["basic", "netperf"], row["exit"], la=True)
+            require(row["basic"] == [32, 32] and row["netperf"] == [5, 5] and
+                    row["connection_refused"] == text.count("Connection refused") == 0,
+                    name + " network totals")
+            rate = re.findall(r"^\s+65536\s+65536\s+1000\s+\d+\.\d+\s+(\d+\.\d+)", text, re.M)
+            require(rate == row["stream_mbps"], name + " TCP_STREAM throughput")
+        else:
+            samples = re.findall(r"^PERF ext4_pread16_ns=(\d+)$", text, re.M)
+            require(row["exit"] == 0 and complete and row["probe_pass"] and
+                    "arch = riscv64" in text and
+                    "PERF_CHECKS_OK" in text and "[SUITE-CASE] perf_probe status=pass exit=0" in text and
+                    len(samples) == 1 and [int(v) for v in samples] == row["pread_ns"],
+                    name + " EXT4 evidence")
+
+    doc = (ROOT / "design-report.md").read_text(encoding="utf-8")
+    cells = table(doc, "运行次数 | 改动前（ms） | 改动后（ms）", 4)
+    values = [[Decimal(rows[name]["pread_ns"][0]) / 1_000_000 for name in batch]
+              for batch in (before, after)]
+    for idx, cell in enumerate(cells):
+        expected = [batch[idx] if idx < 3 else median(batch) for batch in values]
+        require([Decimal(cell[1]), Decimal(cell[2])] == expected, "EXT4 report table")
+    print("PASS integration archive: 4 dual-ABI LA runs, 1 recorded timeout, 7 RV64 probes")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--la-ltp", type=Path, help="run directory containing kernel-la and records")
@@ -427,6 +483,8 @@ def main():
     check_reboots(rows, boots)
     check_history(history)
     check_excerpts()
+    if (EVIDENCE / "integration" / "runs.json").is_file():
+        check_integration()
     print("Archive consistent. This does not certify a new kernel run.")
 
 

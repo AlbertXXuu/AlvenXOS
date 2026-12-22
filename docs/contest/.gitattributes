@@ -2,3 +2,5 @@ design-report.pdf binary
 evidence/*.txt text eol=lf
 evidence/*.tsv text eol=lf
 evidence/mm-retire/* text eol=lf
+evidence/integration/*.txt text eol=lf
+evidence/integration/*.json text eol=lf
