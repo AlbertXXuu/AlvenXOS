@@ -1,33 +1,52 @@
-# AlvenXOS 设计附录与证据索引
+# AlvenXOS 实测附录与历史证据索引
 
-[返回内核设计正文](design-report.md) · [查看批次清单](evidence/runs.tsv) · [离线复核程序](verify_evidence.py)
+[设计报告 PDF](design-report.pdf) · [可编辑正文](design-report.md) · [当前验收](p0/README.md) · [运行清单](p0/runs.tsv) · [当前复核程序](p0/verify.py)
+
+## 从哪一批数据查起
+
+| 要核对的内容 | 输入与判据 |
+|---|---|
+| **本次双架构统一验收** | 内核 E `8c7db1957dd056c141322cb84e442fb6de1c8753`。按[实测说明](p0/README.md)和[清单](p0/runs.tsv)逐组对应 RV64、LoongArch64 的 glibc 与 musl 目录，查看 basic 32 项、定向 LTP 5 项、netperf 5 项的原始输出、超时、退出及清场。以本批逐项结果为准。 |
+| **12 月 21 日联调** | [12 份记录](evidence/integration/README.md)分为 5 轮龙芯网络与 7 轮 RV64 EXT4 探针。前者比较 D、N、E，后者比较 N、E。该批 E 的龙芯测试只选了 basic 和 netperf。 |
+| **早期回归和应用专项** | [17 批清单](evidence/runs.tsv)与[三份摘录](evidence/excerpts.tsv)分别定位完整串口与选段。D 的 RV64 取自[同一轮 LTP 和网络](evidence/rv-ltp-net.txt)，龙芯的[五项 LTP](evidence/la-ltp.txt)与[网络](evidence/la-net.txt)使用不同内核。A 的 Git 专项见[应用与转储](evidence/applications.txt)。 |
+
+**阅读编号。** 当前正文第 1–9 章介绍模块，第 10 章给出实测与复现，第 11 章说明来源、分工与 AI 使用，第 12 章总结。为保留历史索引，以下沿用附录第 8、9 章编号。涉及旧版第 1–7 章的图、表和脚本均指 [4528038 历史正文](review-4528038.md)，[当时的 PDF](history/design-report-4528038.pdf)按原件归档。旧稿中的分支、截止时间及“已发布主线”描述限于当时。
+
+在完整仓库根目录使用 Python 3.10 或更高版本。第一条命令核对本次验收，后两条分别核对历史归档、运行历史校验程序的反例。均无需启动来宾。
+
+```bash
+python3 -B docs/contest/p0/verify.py
+python3 -B docs/contest/verify_evidence.py
+python3 -B docs/contest/test_verifier.py -v
+```
+
+[历史复核程序](verify_evidence.py)读取历史正文和本附录的输入表，核对 17 批及 12 份联调记录。它保留失败与超时，并用 4528038 的 `runs.json` 摘要固定联调身份。[回归测试](test_verifier.py)在原 73 个反例外，增加联调清单缺失、候选提交号被改写两种情况。核对原始日志、内核及磁盘字节仍需对应实物。
 
 ## 8. 华东区域赛交付与工程过程
 
 ### 8.1 内核实现方向的交付与查验
 
-[华东区域赛 OS 原理赛道公告](https://course.educg.net/pages/contest/contest.jsp?contestCID=0&contestID=PC8qM6iMTU0&my=false)第四节列明，**2026 年 12 月 24 日截止提交现阶段作品**。按《2026 全国大学生计算机系统能力大赛操作系统设计赛华东区域赛技术方案》（文件名后缀 1010，第 3–5 页），本队选择 OS 原理赛道的内核实现方向。通过指定托管平台的 GitLab 项目链接交件，代码与文档按赛方要求公开。下表给出项目内的查验顺序。
+本队参加华东区域赛 OS 原理赛道的内核实现方向。提交入口、截止时间与作品可见性由组长依[当届题页](https://course.educg.net/pages/contest/contest.jsp?contestCID=0&contestID=PC8qM6iMTU0&my=false)及有效通知复核。GitLab 发布、队内验收、平台收件和正式判分分别留证。
 
 | 交付内容 | 在收件版本中查什么 |
 |---|---|
-| 完整工程与环境 | 从[工程说明](../../README.md)进入带注释的 `arceos/` 和 `compat/` 源码、[构建目标](../../Makefile)、[编译脚本](../../compat/tools/build_runner.sh)与环境文件。第 6.2 节列出工具、原盘和构建步骤，现有容器与实测模拟器的版本差异见第 8.3 节。 |
-| 设计文档 | 打开 `docs/contest/design-report.md` 或同目录 PDF。第 1 章给出演示，第 2–4 章说明模块与取舍，第 5–6 章核对功能和性能，第 7 章对照基础版本及本队增量。 |
-| 过程性材料 | 按下方索引打开阶段记录、[代码历史](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commits/ec337ec65654613f74b878e4ce6de443497b25e6)、[批次清单](evidence/runs.tsv)及其对应的串口。核实失败如何影响后续修改。 |
+| 完整工程与环境 | 从[工程说明](../../README.md)进入 `arceos/` 和 `compat/` 源码、[构建目标](../../Makefile)、[编译脚本](../../compat/tools/build_runner.sh)及[本批环境与命令](p0/README.md)。 |
+| 设计与答辩 | 打开[设计报告](design-report.pdf)，用[可编辑正文](design-report.md)查阅源码和证据。对照[答辩稿](defense.pptx)中的版本、图表和复现步骤。 |
+| 过程与验收 | 从[代码历史](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commits/8c7db1957dd056c141322cb84e442fb6de1c8753)和[运行清单](p0/runs.tsv)核对提交、内核、镜像与各组结果，再按下表追溯关键变化。 |
 
-**从评委看到的入口核对。** 本稿所在分支为 `docs/alvenxos-national-design`。[现有项目](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499)的默认 `main` 在 D 没有 `docs/contest/`。[华东赛初稿 3bc8973](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/tree/3bc8973ddd2b5059d554612266efcba4288d5ef6/docs/contest)保留首次交叉评审时的材料。12 月 20 日，使用现有项目账号能克隆该分支，匿名读取 Git 引用时服务端要求身份验证。评委账号的实际可见性及平台收件情况待核。组长须核对本队在华东赛题页获配的仓库、提交入口和实际收件版本。以不带维护者权限、符合作品可见性要求的访问方式，从登记的项目链接进入，记录落到的分支与完整提交号。依次检查首页链接、源码与构建环境、PDF、复核脚本、串口和过程记录均可读，再对照平台回执。从该入口下载阅读版，与收件提交中的 PDF 分别计算 SHA-256 并比对。保留项目链接、收件提交号、下载摘要与核验时间。PDF 内的正文链接固定在排版前的提交，核验阅读版应使用收件提交。
+组长从登记的项目入口，以符合赛方要求的读者权限检查首页、源码、文档、复核程序及串口能否访问。记录实际收件提交、下载的 PDF 摘要、核验时间和平台回执。内核提交用于复现实验，含阅读版的交付提交用于核对 PDF。两者分别记录。
 
-**来源与许可。** 方案第 1 页要求首版包含并标明所依据的作品，在复制处标注代码和文档来源，设计文档及答辩 PPT 分章交代基础版本、使用目的、授权与增量。源码应遵循开源协议，作品文档要求 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。第 7 章记录已识别的组件及仓内位置。首版标注完整性、项目整体许可、文档授权和成员确认仍待核实。
-
-**参考权重。** 方案第 2–3 页列出代码 30%、文档 30%、教学 10%、工程规范 10%、现场演示与答辩 20%。工程规范涵盖文档撰写和代码注释。第 1.2 节可在课堂上离线回放，现场新运行另按第 6.2 节准备。
+**来源与许可。** 按历史稿采用的《2026 全国大学生计算机系统能力大赛操作系统设计赛华东区域赛技术方案》（文件名后缀 1010，第 1 页），首版应标注所依据的作品，在复制处说明来源，设计文档和答辩稿分章说明基础版本、使用目的、授权与增量。方案对作品文档提出 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 要求。三位成员须逐项核对已有许可证、本人增量、项目整体许可及文档授权，按当前正文第 11 章和实际授权记录确认。
 
 #### 从第一次运行到双架构复核
 
 | 阶段 | 能回查的变化与未决问题 |
 |---|---|
-| 11 月 25 日，起点 `32cff5e` | [当日进展](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/3f5003c3a89a2277bc477f742595110aa29673b8/docs/DAILY_PROGRESS.md#L5-14)记录 RV64 glibc 基础组两次各 32/32，也记下管道退出释放 30 秒超时和 cyclictest 宿主 124。[当时的分工](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/3f5003c3a89a2277bc477f742595110aa29673b8/docs/TEAM_ROLES.md#L7-18)只用于理解起步阶段。当前职责见第 7 章，空白模板不计为实测。 |
+| 11 月 25 日，起点 `32cff5e` | [当日进展](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/3f5003c3a89a2277bc477f742595110aa29673b8/docs/DAILY_PROGRESS.md#L5-14)记录 RV64 glibc 基础组两次各 32/32，也记下管道退出释放 30 秒超时和 cyclictest 宿主 124。[当时的分工](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/3f5003c3a89a2277bc477f742595110aa29673b8/docs/TEAM_ROLES.md#L7-18)只用于理解起步阶段。当前职责见新版正文第 11 章，空白模板不计为实测。 |
 | 合并内存与 I/O | [集成说明 e3040ac](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/e3040ac016e6d48212b91a4075ebac7e24c22c6b)列出两份输入快照和管道退出时先读到 EOF、随后回收一次的记录。该阶段 basic-glibc 为 31/32，不能沿用前次满项结果。 |
 | 等待与转储 | [等待事件 ee1184f](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/ee1184ff25bd127e8785c832f7b2233d45c35c78)让普通退出可见。[RV64 转储 f879a59](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/f879a59b705a8742f7f39e37cd5b333b6dee7e8d)和[龙芯适配 5be8c3c](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/5be8c3c948d458de29b6909b8790e4f0b56e2e5e)分别处理两种目标的转储。 |
 | 组合与回归 | [A 到 D](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/compare/7a031a63638fe072be8279698ebf1f875c5a91f3...ec337ec65654613f74b878e4ce6de443497b25e6)串联制盘、龙芯转储和定时修订。第 9.2 节把 C 的超时、重装后成功与 D 的定向回归分别列出。 |
+| 龙芯网络与范围读 | [D 到 E](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/compare/ec337ec65654613f74b878e4ce6de443497b25e6...8c7db1957dd056c141322cb84e442fb6de1c8753)中，N `0adefbc` 处理龙芯系统调用期间的中断与 TCP 短写，E `8c7db19` 进一步修改 EXT4 范围读。可分别核对[联调](evidence/integration/runs.json)和[双架构复验](p0/runs.tsv)。 |
 
 ### 8.2 AI 工具使用记录
 
@@ -35,9 +54,10 @@
 |---|---|---|
 | 工程与验证 | 前期 Codex 项目会话按团队指令参与合并候选准备、运行入口适配、QEMU 诊断、定时器试验和回执汇总。本文以 Git 差异、原串口和散列核对结果 | 各人补当时实际模型、日期、输入输出、采纳的文件与改动、人工检查和完整交互存档。历史模型未确认的条目暂留空 |
 | 前一版设计稿 | OpenAI Codex，基于 GPT-6。团队委托阅读往届国赛设计，围绕本项目两条运行链撰稿并仅提交文档分支。反馈要求优先采用 GitLab 原件，发布后对齐 `ec337ec`。据此完成架构图、源码追踪、实测对照表、复现步骤和来源清单 | 文档撰写沿用既有试验数据。组长及模块负责人待复核技术表述、署名及许可。此表为交互摘要，原会话需另行保留 |
-| 华东赛复核 | DeepSeek Harness 只读审阅交付要求、教学演示和证据链。Codex 交叉核对方案、源码和独立反例，修订文档及离线校验，重排 PDF | 补充版本错标和实物缺失检查。首稿以既有数据核对，后续在 D 上独立复建龙芯定向内核、用同一份内核冷启动三轮，见第 6.2 节。各成员实际采纳情况待确认 |
+| 华东赛复核 | DeepSeek Harness 只读审阅交付要求、教学演示和证据链。Codex 交叉核对方案、源码和独立反例，修订文档及离线校验，重排 PDF | 补充版本错标和实物缺失检查。首稿以既有数据核对，后续在 D 上独立复建龙芯定向内核、用同一份内核冷启动三轮，见历史正文第 6.2 节。各成员实际采纳情况待确认 |
+| 双架构统一验收与文稿整理 | OpenAI Codex（基于 GPT-6）按队长提供的设计文档与答辩稿整理模块结构，分列 D、N、E 的证据，更新复核入口与档案检查 | 原始数据按提交与输入摘要追溯。三位成员分别核对采纳内容与改动归属，补齐人工检查记录 |
 
-图示依据本队源码及第 3.6、6.1 节的实测表。团队要求从大赛侧栏的优秀作品中参考图文组织方法，并用代码生成图片。OpenAI Codex（基于 GPT-6）据此编写绘图程序、先生成四张 PNG。独审后按团队委托追查系统调用、内存、调度与 I/O 实现，新增十幅图，修订验收命令，整理脱敏串口并用历史正反例复核检查程序。按评审需要编排本地 PDF，核对图表、书签和长散列。按团队反馈，插图采用 AlvenX 图表色板，保留线型与标记形状以区分数据系列。[首批四图](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/8ad1bd3b1ad88fdade3f14ca907bcdafc691bd9f)和[扩展图组](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/5cb6a8632c52411f36dfe7f9558ed9daa0f4c892)可按第 6.3 节重新生成。
+历史稿的图示依据本队源码及历史正文第 3.6、6.1 节的实测表。团队要求从大赛侧栏的优秀作品中参考图文组织方法，并用代码生成图片。OpenAI Codex（基于 GPT-6）据此编写绘图程序、先生成四张 PNG。独审后按团队委托追查系统调用、内存、调度与 I/O 实现，新增十幅图，修订验收命令，整理脱敏串口并用历史正反例复核检查程序。按评审需要编排本地 PDF，核对图表、书签和长散列。按团队反馈，插图采用 AlvenX 图表色板，保留线型与标记形状以区分数据系列。[首批四图](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/8ad1bd3b1ad88fdade3f14ca907bcdafc691bd9f)和[扩展图组](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/5cb6a8632c52411f36dfe7f9558ed9daa0f4c892)可按历史正文第 6.3 节重新生成。
 
 首轮修订后的复审沿用相同的审查标准。Codex 复现了混入异架构串口和重复子断言的误收，随后修订验证程序与图 1，补充页表降权的失败路径及进程换装的待验条件。以原龙芯串口为正例，逐次改变架构、选集、退出、清场或子判据的 25 个反例均被拒绝。还从原输入重建两份复合盘，与留存盘逐字节比对，并复算两张性能表。以上为宿主侧复核，未增加来宾运行样本。
 
@@ -47,18 +67,18 @@
 
 ### 8.3 内部复验与交付分工
 
-下表前三项是团队技术复验计划。龙芯网络及双架构、双 libc 四种组合的整盘结果限制本文能报告的范围，赛方收件要求见第 8.1 节。
+以下为统一验收以外的复验与交付事项。当前进度以对应批次实物为准。
 
-| 优先级 | 负责人 | 可验收的交付 |
+| 范围 | 负责人 | 可验收的交付 |
 |---|---|---|
-| 优先复验 | 陈星宇、AlbertXXuu | 在同一龙芯网络负载对齐 UDP 收发、定时 IRQ、watchdog 唤醒和队列调度，分别取得双目录五项结果、组尾、清场与宿主退出。保留原时限及失败日志 |
-| 优先复验 | AlbertXXuu | D 的双架构、双 libc 四种组合整盘记录，单列 RV64 TCP_CRR、libctest、UnixBench 和 pipe。核对 [tools/Dockerfile](../../tools/Dockerfile) 的 QEMU 7.0.0 和 [arceos/Dockerfile](../../arceos/Dockerfile) 的 9.2.4 与实测 10.0.2 的差异，补可复建镜像摘要 |
-| 待验证 | 内存负责人、陈星宇 | 同限额回收压力及校验、多核定时迁移、真实板卡启动、外设和长稳记录。说明 CPU 数、时钟源、运行时间与失败条件 |
-| 提交前 | 三人，组长汇总 | 确认指定项目及收件 SHA，核验代码、文档和过程材料的访问，留存回执。补个人增量、来源与授权、AI 使用记录 |
+| 网络与定时 | 陈星宇、AlbertXXuu | 沿用相同龙芯输入，分别对照等待期间的中断、TCP 短写与两项同时启用，核对进度、退出和清场。12 月 21 日的联调只观察到合并改动后的结果。 |
+| 整盘 | AlbertXXuu | 对同一代码版本补齐双架构和双 libc 十二套连续运行，逐项复核 RV64 TCP_CRR、libctest、UnixBench 和 pipe。记录构建与复现环境。 |
+| 压力与实板 | 内存负责人、陈星宇 | 同限额回收压力及校验、多核定时迁移、真实板卡启动、外设和长稳记录。说明 CPU 数、时钟源、运行时间与失败条件。 |
+| 提交前 | 三人，组长汇总 | 确认指定项目及收件 SHA，核验代码、文档和过程材料的访问，留存回执。补个人增量、来源与授权、AI 使用记录。 |
 
 ### 8.4 国赛优秀作品的参考范围
 
-以下按 **PDF 文件从 1 开始的页序** 标注。2026 年的 Unicus、HITOS、拼好核来自[大赛官网](https://os.educg.net/#/index?TYPE=26OS_K)的“优秀作品开源”栏目。2025 年名次依据 [OS 赛道获奖目录](https://github.com/oscomp/os-competition-info/blob/main/os-kernel-winners.md)。以下正文用于设计表达和评审方法对照，图、文字、代码和成绩均未从样本移入本稿。早期研发是否另有借鉴，由各模块负责人逐项申报。
+以下按 **PDF 文件从 1 开始的页序** 标注。2026 年的 Unicus、HITOS、拼好核来自[大赛官网](https://os.educg.net/#/index?TYPE=26OS_K)的“优秀作品开源”栏目。2025 年名次依据 [OS 赛道获奖目录](https://github.com/oscomp/os-competition-info/blob/main/os-kernel-winners.md)。下表的图号和措辞对应历史正文。所列作品用于设计表达和评审方法对照，图、文字、代码和成绩均未从样本移入本稿。早期研发是否另有借鉴，由各模块负责人逐项申报。
 
 | 样本与实际阅读位置 | 本稿采用的组织方法与本队区别 |
 |---|---|
@@ -73,7 +93,7 @@
 
 [Starry Mix 赛时仓库](https://gitlab.eduxiji.net/educg-group-36002-2710490/starry-mix)和 [NoAxiom 赛时仓库](https://gitlab.eduxiji.net/educg-group-36002-2710490/T202510336995214-148)匿名访问进入登录页，表中这两份正文来自队伍公开 PDF，未核对其与赛时仓库版本逐字一致。
 
-## 9. 实测输入索引
+## 9. 历史实测输入索引
 
 以下为队内原始记录的定位信息。表中内核和盘散列均为 SHA-256。原盘、内核、开发入口差异与原始日志存放在队内证据目录，未随本 Markdown 上传。审阅时按批次目录和文件名索取，避免把本机绝对路径当作队友可访问的链接。默认构建产物用于核对构建，专项结果只对应下表指定的实跑内核。
 
@@ -88,7 +108,7 @@
 
 **复合盘。** [合盘程序](compose_media.py)按 512 字节扇区建立 MBR。第一个分区起点为 2048，长度 8388608 个扇区。第二个分区从 8390656 开始，长度 32768 个扇区，末尾另留 2048 个扇区。FAT16 由本队生成，含 `PROBE.TXT`。从 RV64 裸盘和龙芯 `.img.xz` 分别生成的两份镜像均为 4,313,841,664 字节，与原始验收复合盘逐字节相同。
 
-**模拟器。** 本批使用 `zhouzhouyi/os-contest:20260510` 中提取的 QEMU 10.0.2 目录。下表给出压缩层及实际文件的 SHA-256。固件清单以 `share/qemu` 为相对路径起点，按文件名在 C 区域设置下排序，含 115 条。可用第 6.2 节的命令复算。压缩层的摘要只标识该层，整套容器环境仍待重建。第 6.2 节给出了从注册表按固定摘要取得这一层的命令。
+**模拟器。** 本批使用 `zhouzhouyi/os-contest:20260510` 中提取的 QEMU 10.0.2 目录。下表给出压缩层及实际文件的 SHA-256。固件清单以 `share/qemu` 为相对路径起点，按文件名在 C 区域设置下排序，含 115 条。历史正文第 6.2 节给出按固定摘要取得这一层及复算的命令。此摘要只标识该层，整套容器环境仍待重建。
 
 | 环境或分区 | SHA-256 |
 |---|---|
@@ -200,7 +220,7 @@ llvm-objdump -d --start-address=0x120004afc --stop-address=0x120004b08 "$elf"
 | 严格探针盘 | `6497e3ba72689c8c17acea49cc694320b76b417f88f5c08fd674f207160901ee` |
 | 扩展采样盘 | `dc038d2365cd42fb9be128c8a886c4d19fbdee2bf2c054d66ebb46cdfd075777` |
 
-**重建两份来宾探针。** [扩展采样源码](evidence/mm-retire/probe.c)、[系统调用封装](evidence/mm-retire/raw.h)、[换装辅助程序](evidence/mm-retire/helper.c)和[还原严格判据的差异](evidence/mm-retire/strict.patch)来自本项目该批诊断目录。它们是 RV64 独立测试输入，使用直接 `ecall`，不计入原盘 LTP。以下命令从文档分支仓库根目录运行，在新目录中生成两份探针，保留原文件。
+**重建两份来宾探针。** [扩展采样源码](evidence/mm-retire/probe.c)、[系统调用封装](evidence/mm-retire/raw.h)、[换装辅助程序](evidence/mm-retire/helper.c)和[还原严格判据的差异](evidence/mm-retire/strict.patch)来自本项目该批诊断目录。它们是 RV64 独立测试输入，使用直接 `ecall`，不计入原盘 LTP。以下命令从仓库根目录运行，在新目录中生成两份探针，保留原文件。
 
 ```bash
 set -euo pipefail
@@ -246,6 +266,6 @@ cp "$src"/{raw.h,helper.c,probe.c} "$out/"
 | probe | `762aec1f176e24521a40e5ef30ae36458a46779128e088084ac266b9c6aedc1d` | `b015e3184032c98ca61d47cacd0e861610e5b07eb890eeea0225dcbb99ff28b4` |
 | candidate-read-ltp | 未在本批运行 | `cdd308efa4f6ed4e2389c5cb92401f2d925f1166c68f4d825bf7f1119dd6a7fb` |
 
-正文 6.2 节的 glibc LTP 判分器取自 [autotest 的固定提交](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/judge_ltp-glibc.py)。本地文件 SHA-256 为 `12d06822d399c0ccd5c460a09e07b8aec00a6990864bd3ea10e1ce8ff7904347`。输入截取第一组 `ltp-glibc` 的起止标记之间的文本，按返回数组长度统计用例，累加 `score` 字段。此回放没有调用线上评测。
+历史正文第 6.2 节的 glibc LTP 判分器取自 [autotest 的固定提交](https://github.com/oscomp/autotest-for-oskernel/blob/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge/judge_ltp-glibc.py)。本地文件 SHA-256 为 `12d06822d399c0ccd5c460a09e07b8aec00a6990864bd3ea10e1ce8ff7904347`。输入截取第一组 `ltp-glibc` 的起止标记之间的文本，按返回数组长度统计用例，累加 `score` 字段。此回放没有调用线上评测。
 
 两次 probe 单独使用读边界镜像 `3236cf9af3282bd9fbe9ddf21c543688756d7997e275774872f31d4de9443f0e`。iozone 判分脚本 SHA-256 为 `889a637f053b12a91bf4429b96442efb3d5dc25170ae1377f0443785f9f63807`。

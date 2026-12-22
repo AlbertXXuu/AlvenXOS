@@ -1,4 +1,4 @@
-"""Regenerate the design-report figures with Python 3.9+ and Pillow 10+."""
+"""Regenerate the archived 4528038 figures with Python 3.9+ and Pillow 10+."""
 import os
 from decimal import Decimal
 from functools import lru_cache
@@ -7,7 +7,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent
-REPORT = ROOT / "design-report.md"
+REPORT = ROOT / "review-4528038.md"
 OUT = ROOT / "figures"
 W, SCALE = 1080, 3
 # AlvenX source palette and evidence visualization, revision 2026-09-05.1.
@@ -181,7 +181,9 @@ def deadlines():
 
 def sleep_data():
     # A single source of truth for the figure and its accessible data table.
-    section = REPORT.read_text(encoding="utf-8").split("### 6.1 ", 1)[1].split("### 6.2 ", 1)[0]
+    # Section 6.1 also contains D's three-boot table. Only B/C feed figure 14.
+    header = "| 请求 ms | 样本数 | B RV64 中位数 ms | B 龙芯中位数 ms | C 重装后龙芯中位数 ms | B 龙芯 | C 龙芯 |"
+    section = REPORT.read_text(encoding="utf-8").split(header, 1)[1].split("\n\n", 1)[0]
     rows = []
     for line in section.splitlines():
         if not line.startswith("|"):

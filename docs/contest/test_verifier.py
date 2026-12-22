@@ -1,4 +1,4 @@
-"""Negative controls for the D LoongArch LTP verifier. No guest or network required."""
+"""Negative controls for the historical 4528038 archive and D LoongArch LTP. No guest or network required."""
 import hashlib
 from pathlib import Path
 import shutil
@@ -133,32 +133,42 @@ class Archive(unittest.TestCase):
             for name in ("arch-baseline.tsv", "rv64-suite-report.py"):
                 shutil.copy2(ROOT.parents[1] / "compat/tools" / name, tools)
             shutil.copytree(ROOT / "evidence", doc / "evidence")
-            for name in ("verify_evidence.py", "design-report.md", "appendix.md"):
+            for name in ("verify_evidence.py", "review-4528038.md", "appendix.md"):
                 shutil.copy2(ROOT / name, doc / name)
             cmd = [sys.executable, "-B", str(doc / "verify_evidence.py")]
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+            manifest = doc / "evidence/integration/runs.json"
+            original_manifest = manifest.read_bytes()
+            try:
+                manifest.unlink()
+                result = subprocess.run(cmd, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"runs.json", result.stderr)
+            finally:
+                manifest.write_bytes(original_manifest)
             for name, old, new in (
+                ("evidence/integration/runs.json", "8c7db195", "ec337ec6"),
                 ("evidence/applications.txt", "Git", "Foo"),
                 ("evidence/vm-wait.txt", "baseline", "baseline!"),
                 ("evidence/timer-stop.txt", "a0d0", "a0d1"),
-                ("design-report.md", "44.11 / 31.95", "31.95 / 44.11"),
-                ("design-report.md", "470.99 | 次/秒", "470.99 | Mbit/s"),
-                ("design-report.md", "+7.55%", "+7.56%"),
-                ("design-report.md", "-1.36%", "+1.36%"),
-                ("design-report.md", "| 1.147 |", "| 1.247 |"),
-                ("design-report.md", "| TFAIL | TPASS |", "| TPASS | TPASS |"),
+                ("review-4528038.md", "44.11 / 31.95", "31.95 / 44.11"),
+                ("review-4528038.md", "470.99 | 次/秒", "470.99 | Mbit/s"),
+                ("review-4528038.md", "+7.55%", "+7.56%"),
+                ("review-4528038.md", "-1.36%", "+1.36%"),
+                ("review-4528038.md", "| 1.147 |", "| 1.247 |"),
+                ("review-4528038.md", "| TFAIL | TPASS |", "| TPASS | TPASS |"),
                 ("evidence/runs.tsv", "la-first\tC\t124", "la-first\tC\t0"),
                 ("evidence/runs.tsv", "la-net\tD\t124", "la-net\tD\t0"),
                 ("evidence/runs.tsv", "la-rebuilt\tD\t0", "la-rebuilt\tB\t0"),
                 ("evidence/la-rebuilt.txt", "RUN LTP CASE fork01", "RUN LTP CASE fork02"),
                 ("evidence/runs.tsv", "la-rebuilt-2\tD\t0", "la-rebuilt-2\tB\t0"),
-                ("design-report.md", "1.179 | 1.180 | 1.200", "1.180 | 1.179 | 1.200"),
-                ("design-report.md", "1.188 | 1.170 | 1.168", "1.188 | 1.170 | 1.681"),
+                ("review-4528038.md", "1.179 | 1.180 | 1.200", "1.180 | 1.179 | 1.200"),
+                ("review-4528038.md", "1.188 | 1.170 | 1.168", "1.188 | 1.170 | 1.681"),
                 ("evidence/runs.tsv", "312e592d22ac81dd20f2439d621989e1fb2279d83995867494a90cad1bf2a4cc",
                  "61ec6bc0c271fd80449b2caa04b680f68b3c542417457bbc9a11cb0eb0cacab1"),
-                ("design-report.md", "glibc 1 | glibc 2", "glibc 2 | glibc 1"),
-                ("design-report.md", "glibc | musl | 单位", "musl | glibc | 单位"),
-                ("design-report.md", "B RV64 中位数 ms", "B 龙芯中位数 ms"),
+                ("review-4528038.md", "glibc 1 | glibc 2", "glibc 2 | glibc 1"),
+                ("review-4528038.md", "glibc | musl | 单位", "musl | glibc | 单位"),
+                ("review-4528038.md", "B RV64 中位数 ms", "B 龙芯中位数 ms"),
                 ("evidence/runs.tsv", "312e592d22ac81dd20f2439d621989e1fb2279d83995867494a90cad1bf2a4cc", ""),
                 ("evidence/runs.tsv", "66c54c6e9c21388c", "invalid-raw-hash"),
                 ("evidence/runs.tsv", "la-ltp\tD\t0", "la-ltp\tA\t0"),

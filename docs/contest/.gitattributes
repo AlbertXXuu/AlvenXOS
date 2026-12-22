@@ -1,6 +1,11 @@
 design-report.pdf binary
+history/*.pdf binary
+defense.pptx binary
+review-4528038.md text eol=lf
 evidence/*.txt text eol=lf
 evidence/*.tsv text eol=lf
 evidence/mm-retire/* text eol=lf
 evidence/integration/*.txt text eol=lf
 evidence/integration/*.json text eol=lf
+evidence/integration/*.patch text eol=lf
+evidence/integration/*.c text eol=lf

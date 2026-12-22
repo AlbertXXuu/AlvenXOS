@@ -1,4 +1,4 @@
-"""Replay the archive or verify D LoongArch LTP records and files. Never starts QEMU."""
+"""Replay the historical 4528038 archive or verify D LoongArch LTP records and files. Never starts QEMU."""
 import argparse
 import csv
 import hashlib
@@ -186,7 +186,7 @@ def table(markdown, header, size=7):
 
 def check_history(logs):
     """Recompute the data behind figures 9 and 14, including failed observations."""
-    doc = (ROOT / "design-report.md").read_text(encoding="utf-8")
+    doc = (ROOT / "review-4528038.md").read_text(encoding="utf-8")
     rows = table(doc, "请求 ms | 样本数 | B RV64 中位数 ms | B 龙芯中位数 ms | C 重装后龙芯中位数 ms | B 龙芯 | C 龙芯")
     for col, key in enumerate(("rv-period", "la-period", "la-rearm"), 2):
         observed = sleep_samples(logs[key], key)
@@ -281,7 +281,7 @@ def check_reboots(rows, logs):
         require(len({run[field] for run in captures}) == 1, "rebuild " + field)
     for field in ("raw_serial_sha256", "text_sha256"):
         require(len({run[field] for run in captures}) == len(captures), "repeated " + field)
-    report = (ROOT / "design-report.md").read_text(encoding="utf-8")
+    report = (ROOT / "review-4528038.md").read_text(encoding="utf-8")
     values = table(report, "D 的请求 ms | glibc 1 | glibc 2 | glibc 3 | musl 1 | musl 2 | musl 3")
     for i, name in enumerate(REBUILDS):
         for j, abi in enumerate(("glibc", "musl")):
@@ -294,7 +294,7 @@ def check_reboots(rows, logs):
 
 def check_network_table(log):
     """Compare the two measured streams (including both UDP sides) with the report."""
-    rows = table((ROOT / "design-report.md").read_text(encoding="utf-8"), "D 的回环测点 | glibc | musl | 单位", 5)
+    rows = table((ROOT / "review-4528038.md").read_text(encoding="utf-8"), "D 的回环测点 | glibc | musl | 单位", 5)
     for i, abi in enumerate(("glibc", "musl"), 1):
         group = log.split(f"START netperf-{abi} ####")[-1].split(f"END netperf-{abi} ####")[0]
         for name, row in zip(NET, rows):
@@ -375,7 +375,13 @@ def check_la_ltp(path, disk, expected):
 
 def check_integration():
     directory = EVIDENCE / "integration"
-    records = json.loads((directory / "runs.json").read_text(encoding="utf-8"))
+    # The historical branch is frozen. Bind source, kernel, disk and raw hashes
+    # to its original manifest, even when the serial text still matches.
+    manifest = (directory / "runs.json").read_bytes().replace(b"\r\n", b"\n")
+    require(hashlib.sha256(manifest).hexdigest() ==
+            "ed2b70971868ae41165b169020231cf098dff837ad10d2938b0ec6cb8a80bd91",
+            "integration runs.json differs from 4528038")
+    records = json.loads(manifest)
     rows = {row["name"]: row for row in records}
     network = ["baseline-1", "candidate-1", "candidate-2", "ext4-1", "ext4-2"]
     before = [f"pread-before-{i}" for i in (1, 2, 3)]
@@ -418,7 +424,7 @@ def check_integration():
                     len(samples) == 1 and [int(v) for v in samples] == row["pread_ns"],
                     name + " EXT4 evidence")
 
-    doc = (ROOT / "design-report.md").read_text(encoding="utf-8")
+    doc = (ROOT / "review-4528038.md").read_text(encoding="utf-8")
     cells = table(doc, "运行次数 | 改动前（ms） | 改动后（ms）", 4)
     values = [[Decimal(rows[name]["pread_ns"][0]) / 1_000_000 for name in batch]
               for batch in (before, after)]
@@ -483,9 +489,8 @@ def main():
     check_reboots(rows, boots)
     check_history(history)
     check_excerpts()
-    if (EVIDENCE / "integration" / "runs.json").is_file():
-        check_integration()
-    print("Archive consistent. This does not certify a new kernel run.")
+    check_integration()
+    print("Archive consistent. Historical 4528038 only. See p0/verify.py for the new runs.")
 
 
 if __name__ == "__main__":

@@ -1,14 +1,12 @@
 # AlvenXOS
-## [在线查看华东区域赛设计文档（PDF，50 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/main/docs/contest/design-report.pdf)
-[设计正文](docs/contest/design-report.md) · [实测附录](docs/contest/appendix.md) · [运行验收](docs/ACCEPTANCE.md) · [运行清单](docs/contest/evidence/runs.tsv)
+## [在线查看华东区域赛设计文档（PDF，28 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/main/docs/contest/design-report.pdf)
+[下载答辩稿（PPTX，30 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/defense.pptx?inline=false) · [设计正文](docs/contest/design-report.md) · [实测附录](docs/contest/appendix.md) · [双架构验收](docs/contest/p0/README.md) · [运行清单](docs/contest/p0/runs.tsv)
 
-报告末尾的[联调记录](docs/contest/design-report.md#12-月-21-日联调记录)说明了候选版 `8c7db19` 的两项改动。龙芯网络测试可以跑完，RV64 读取文件里的一小段时也省掉了重复读取。原报告正文使用主线 `ec337ec` 的实验记录。[候选补丁与复现](docs/contest/evidence/integration/README.md)
+AlvenXOS 面向操作系统设计赛的内核实现方向，支持 RV64 与 LoongArch64。ArceOS 提供平台初始化、页表、调度和 VirtIO 支撑，`compat/oscomp-runner` 负责装载用户 ELF、适配 Linux ABI，并实现进程管理和 I/O。
 
-AlvenXOS 是面向操作系统设计赛的内核。仓库内的 ArceOS 提供平台初始化、页表、调度与 VirtIO 支撑，`compat/oscomp-runner` 实现 Linux ABI 适配、用户 ELF、进程及 I/O。现有双架构启动和基础验收使用 QEMU `virt` 上的 RV64 和 LoongArch64，每种架构使用 1 hart、1 GiB。
+**双架构验收通过。** 首批使用[实测源码 `8c7db19`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/8c7db1957dd056c141322cb84e442fb6de1c8753) 在 QEMU 10.0.2 上按架构各冷启动一次，均为单核、1 GiB。两种架构的 glibc 和 musl 各完成 basic 32/32、定向 LTP 5/5、netperf 5/5。152 次清场均零残留，两个 netperf 会话各需终止一个后台任务。两次宿主退出均为 0，终场均只余 init。[脚本复跑](docs/contest/p0/rebuild/runs.tsv)重新构建后四组再次通过，仅龙芯 glibc 的 netperf 需要补杀一个后台任务。
 
-**阅读与复现**　第 1 章用转储状态和短睡眠演示内核行为，第 6 章给出复现步骤。工程、构建环境与开发历史见[附录第 8.1 节](docs/contest/appendix.md)。本提交已包含[完整文档](docs/contest/)。文中所称的“文档分支”是成稿时的来源，可直接在本页阅读和复核。复现实验请使用[内核基线 `ec337ec`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/ec337ec65654613f74b878e4ce6de443497b25e6)，PDF 内的链接指向生成该版的正文与程序。
-
-**离线复核**　在完整仓库根目录执行 `python3 -B docs/contest/verify_evidence.py`，无需镜像或模拟器。预期看到七批通过和三次已知超时，最后打印 `Archive consistent`。这表示归档记录一致。各批次串口见[实测证据目录](docs/contest/evidence/)。
+**离线复核。** 在完整仓库根目录执行 `python3 -B docs/contest/p0/verify.py`，检查首批原始串口和清单，加 `--rebuild` 可核对复跑结果，无需启动 QEMU。要重新构建并实跑，请先按[复现说明](docs/contest/p0/README.md)准备两份测试盘与工具链。
 
 ## 从启动到用户态
 
@@ -22,7 +20,7 @@ RV64 通过 OpenSBI 进入内核。LoongArch64 使用 RAM 跳板进入内核。A
 | [设备模块](compat/oscomp-runner/src/drivers/)、[IRQ](compat/oscomp-runner/src/irq.rs)、[PLIC](compat/oscomp-runner/src/plic.rs) | 跟随平台注册块设备和网卡。串口接收中断进入字符设备队列，控制台输出经 HAL。 |
 | [网络 ABI](compat/oscomp-runner/src/net.rs)、[axnet](arceos/modules/axnet/) | `axnet` 与 smoltcp 提供协议栈，runner 提供 IPv4 TCP/UDP socket、绑定、连接、监听、收发与就绪通知的 Linux 接口。 |
 
-AlbertXXuu 负责 VFS、设备驱动与网络。进程、龙芯适配及内存分工与待核事项见[设计文档第 7 章](docs/contest/design-report.md)。
+AlbertXXuu 负责 VFS、设备驱动与网络。进程、龙芯适配及内存分工与待核事项见[设计文档第 11 章](docs/contest/design-report.md)。
 
 ## 仓库入口与构建
 
@@ -32,7 +30,7 @@ AlbertXXuu 负责 VFS、设备驱动与网络。进程、龙芯适配及内存�
 | [ArceOS](arceos/)、[EXT4 读取](compat/ext4_view/)、[VirtIO 支撑](compat/virtio-drivers/)、[FAT 文件系统](compat/vendor/fatfs/) | 仓库内的平台、调度、内存和驱动代码，以及 Cargo 使用的本地依赖。外部 Rust 依赖的版本记录在 `arceos/Cargo.lock` 与 `compat/oscomp-runner/Cargo.lock`。 |
 | [runner](compat/oscomp-runner/)、[工具](compat/tools/)、[C 探针](compat/tools/probes/) | 用户态装载和测例入口、构建与 QEMU 包装、内存和进程专项探针。 |
 
-Linux 或 WSL 需 Git、GNU Make、GNU tar、Python 3.10 及以上、Rustup、Bash 与 binutils。RV64 另需 Linux 交叉 GCC 和同前缀的 `objcopy`。请先按[正文 6.2 节](docs/contest/design-report.md)核对交叉工具及 glibc 的 `libgcc_s.so.1`。根 Makefile 使用固定的 Rust `nightly-2025-05-20`，并关闭 Rustup 自动安装。第一次构建时，从仓库根目录联网准备工具链和锁定的依赖。
+Linux 或 WSL 需 Git、GNU Make、GNU tar、Python 3.10 及以上、Rustup、Bash 与 binutils。RV64 另需 Linux 交叉 GCC 和同前缀的 `objcopy`。请先按[历史实测记录第 6.2 节](docs/contest/review-4528038.md)核对交叉工具及 glibc 的 `libgcc_s.so.1`。根 Makefile 使用固定的 Rust `nightly-2025-05-20`，并关闭 Rustup 自动安装。第一次构建时，从仓库根目录联网准备工具链和锁定的依赖。
 
 ```bash
 rustup toolchain install nightly-2025-05-20 --profile minimal
@@ -58,9 +56,11 @@ LoongArch64 的 QEMU 入口按 QEMU 10.0.2 virt 与 1 GiB 内存验证。`make k
 
 整机验收使用上面的 `run-system` 入口，并读取串口中的来宾结果。`make suite` 和 `make suite-all` 通过宿主机的用户态 QEMU 运行外部测例。它们以及本地测例盘的构建需要另备根目录下的 `testsuits-for-oskernel/` 源码树。固定测试盘保存在仓库外，`FS_IMG` 指向本次运行副本。`make clean` 会清理仓库根目录中的默认镜像。
 
-## 候选证据
+## 验收范围与历史结果
 
-根目录作为源码和构建入口。Cargo 中间产物、内核、测试镜像及原始日志按构建或运行批次保存。文档附带 [17 批串口与索引](docs/contest/evidence/)。队内 `contest/validation/` 目录另存完整记录，未随仓库分发。每次构建登记完整提交 SHA、分支、命令、退出值和各内核产物的 SHA-256。实际运行后再补镜像 SHA-256、QEMU 参数、串口、宿主退出值、来宾输出和用例判定。双架构启动、原盘 basic 检查与整盘复跑见 [运行验收](docs/ACCEPTANCE.md)。
+[本轮原始串口及复核程序](docs/contest/p0/)随仓库保存。默认构建产物与启用三组测试的专项内核分别登记。同一版的四组合十二套整盘、多核长稳和实板运行仍待验证。更多测试入口见[运行验收](docs/ACCEPTANCE.md)。
+
+[12 月 21 日联调](docs/contest/evidence/integration/README.md)保留龙芯网络和 RV64 EXT4 的 12 份记录。[早期 17 批记录](docs/contest/evidence/runs.tsv)和[历史设计文档](docs/contest/history/design-report-4528038.pdf)沿用各自的源码与运行条件，含已知失败。执行 `python3 -B docs/contest/verify_evidence.py` 可复核历史归档一致性。
 
 ## 历史 syscall 测例说明
 
