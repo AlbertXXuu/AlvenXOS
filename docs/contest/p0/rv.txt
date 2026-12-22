@@ -1,0 +1,1256 @@
+
+OpenSBI v1.5.1
+   ____                    _____ ____ _____
+  / __ \                  / ____|  _ \_   _|
+ | |  | |_ __   ___ _ __ | (___ | |_) || |
+ | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
+ | |__| | |_) |  __/ | | |____) | |_) || |_
+  \____/| .__/ \___|_| |_|_____/|____/_____|
+        | |
+        |_|
+
+Platform Name             : riscv-virtio,qemu
+Platform Features         : medeleg
+Platform HART Count       : 1
+Platform IPI Device       : aclint-mswi
+Platform Timer Device     : aclint-mtimer @ 10000000Hz
+Platform Console Device   : uart8250
+Platform HSM Device       : ---
+Platform PMU Device       : ---
+Platform Reboot Device    : syscon-reboot
+Platform Shutdown Device  : syscon-poweroff
+Platform Suspend Device   : ---
+Platform CPPC Device      : ---
+Firmware Base             : 0x80000000
+Firmware Size             : 327 KB
+Firmware RW Offset        : 0x40000
+Firmware RW Size          : 71 KB
+Firmware Heap Offset      : 0x49000
+Firmware Heap Size        : 35 KB (total), 2 KB (reserved), 11 KB (used), 21 KB (free)
+Firmware Scratch Size     : 4096 B (total), 416 B (used), 3680 B (free)
+Runtime SBI Version       : 2.0
+
+Domain0 Name              : root
+Domain0 Boot HART         : 0
+Domain0 HARTs             : 0*
+Domain0 Region00          : 0x0000000000100000-0x0000000000100fff M: (I,R,W) S/U: (R,W)
+Domain0 Region01          : 0x0000000010000000-0x0000000010000fff M: (I,R,W) S/U: (R,W)
+Domain0 Region02          : 0x0000000002000000-0x000000000200ffff M: (I,R,W) S/U: ()
+Domain0 Region03          : 0x0000000080040000-0x000000008005ffff M: (R,W) S/U: ()
+Domain0 Region04          : 0x0000000080000000-0x000000008003ffff M: (R,X) S/U: ()
+Domain0 Region05          : 0x000000000c400000-0x000000000c5fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region06          : 0x000000000c000000-0x000000000c3fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region07          : 0x0000000000000000-0xffffffffffffffff M: () S/U: (R,W,X)
+Domain0 Next Address      : 0x0000000080800000
+Domain0 Next Arg1         : 0x00000000bfe00000
+Domain0 Next Mode         : S-mode
+Domain0 SysReset          : yes
+Domain0 SysSuspend        : yes
+
+Boot HART ID              : 0
+Boot HART Domain          : root
+Boot HART Priv Version    : v1.12
+Boot HART Base ISA        : rv64imafdch
+Boot HART ISA Extensions  : sstc,zicntr,zihpm,zicboz,zicbom,sdtrig,svadu
+Boot HART PMP Count       : 16
+Boot HART PMP Granularity : 2 bits
+Boot HART PMP Address Bits: 54
+Boot HART MHPM Info       : 16 (0x0007fff8)
+Boot HART Debug Triggers  : 2 triggers
+Boot HART MIDELEG         : 0x0000000000001666
+Boot HART MEDELEG         : 0x0000000000f0b509
+
+       d8888                            .d88888b.   .d8888b.
+      d88888                           d88P" "Y88b d88P  Y88b
+     d88P888                           888     888 Y88b.
+    d88P 888 888d888  .d8888b  .d88b.  888     888  "Y888b.
+   d88P  888 888P"   d88P"    d8P  Y8b 888     888     "Y88b.
+  d88P   888 888     888      88888888 888     888       "888
+ d8888888888 888     Y88b.    Y8b.     Y88b. .d88P Y88b  d88P
+d88P     888 888      "Y8888P  "Y8888   "Y88888P"   "Y8888P"
+
+arch = riscv64
+platform = riscv64-qemu-virt
+target = riscv64gc-unknown-none-elf
+build_mode = release
+log_level = warn
+
+smp = 1
+[myfs] mounting ext4 (read-only) via ext4_view...
+[disk] miss #1 start=1024 need=1024 cache=0..0
+[myfs] trying EXT4 root on /dev/vda1
+[disk] miss #1 start=1024 need=1024 cache=0..0
+[myfs] ext4 mounted successfully
+[disk] miss #2 start=2232320 need=32768 cache=1024..33792
+[disk] miss #3 start=35786752 need=32768 cache=2232320..2265088
+==== oscomp-runner start ====
+[TRACE] verbose tracing = true (switch it in compat/oscomp-runner/src/trace.rs)
+Initializing trap handling...
+Trap handling initialized.
+[dev] net eth0 (10.0.2.15)
+[dev] 22 device(s) registered
+[dev] block    7:0   /dev/loop0 [vda] 0 bytes, 512 B/block
+[dev] block    7:1   /dev/loop1 [vda] 0 bytes, 512 B/block
+[dev] block    7:2   /dev/loop2 [vda] 0 bytes, 512 B/block
+[dev] block    7:3   /dev/loop3 [vda] 0 bytes, 512 B/block
+[dev] block    7:4   /dev/loop4 [vda] 0 bytes, 512 B/block
+[dev] block    7:5   /dev/loop5 [vda] 0 bytes, 512 B/block
+[dev] block    7:6   /dev/loop6 [vda] 0 bytes, 512 B/block
+[dev] block    7:7   /dev/loop7 [vda] 0 bytes, 512 B/block
+[dev] block  254:0   /dev/vda [vda] 4313841664 bytes, 512 B/block
+[dev] block  254:1   /dev/vda1 [vda] 4294967296 bytes, 512 B/block
+[dev] block  254:2   /dev/vda2 [vda] 16777216 bytes, 512 B/block
+[dev] char     1:3   /dev/null [null] data sink / 1:3 (mem)
+[dev] char     1:5   /dev/zero [zero] infinite zeroes / 1:5 (mem)
+[dev] char     1:7   /dev/full [full] write returns ENOSPC / 1:7 (mem)
+[dev] char     1:8   /dev/random [random] xorshift64* DRBG (not cryptographically secure) / 1:8 (random)
+[dev] char     1:9   /dev/urandom [urandom] xorshift64* DRBG (not cryptographically secure) / 1:9 (random)
+[dev] char     5:0   /dev/tty [tty] 16550-compatible serial console (RX via IRQ) / 5:0 (tty)
+[dev] char     5:1   /dev/console [console] 16550-compatible serial console (RX via IRQ) / 5:1 (tty)
+[dev] char    10:125 /dev/cpu_dma_latency [cpu_dma_latency] character device / 10:125 (cpu_dma_latency)
+[dev] char    10:237 /dev/loop-control [loop-control] character device / 10:237 (loop-control)
+[dev] char   254:0   /dev/rtc0 [rtc0] goldfish real-time clock / 254:0 (rtc)
+[dev] net      0:0   eth0 [virtio_net] mac 52:54:00:12:34:56, ip 10.0.2.15
+[  0.166820 0:2 oscomp_runner::process:2925] Process Heap Initialization: pid=1, heap_base=0x40000000, initial_brk=0x40000000, stack_base=0x3ef00000, stack_size=1048576
+[TRACE] init: pid1 created (kernel-resident reaper, no task)
+[init] PID 1 ready: ppid=0, exe=/init, reaper of orphans
+==================================================
+Starting automatic test suite execution...
+==================================================
+Filesystem loaded successfully.
+Filesystem ready (ext4 read-only via ext4_view).
+[disk] miss #4 start=35823616 need=32768 cache=35786752..35819520
+[TRACE] switch: main -> gc
+[TRACE] switch: gc -> main
+[disk] miss #5 start=141877248 need=32768 cache=35823616..35856384
+[disk] miss #6 start=2147614720 need=32768 cache=141877248..141910016
+[disk] miss #7 start=2181169152 need=32768 cache=2147614720..2147647488
+[disk] miss #8 start=2288562176 need=32768 cache=2181169152..2181201920
+[disk] miss #9 start=2288594944 need=32768 cache=2288562176..2288594944
+[disk] miss #10 start=2288627712 need=32768 cache=2288594944..2288627712
+[disk] miss #11 start=2288660480 need=32768 cache=2288627712..2288660480
+[disk] miss #12 start=2288693248 need=32768 cache=2288660480..2288693248
+[disk] miss #13 start=2288726016 need=32768 cache=2288693248..2288726016
+[disk] miss #14 start=2288758784 need=32768 cache=2288726016..2288758784
+[disk] miss #15 start=2288791552 need=32768 cache=2288758784..2288791552
+[disk] miss #16 start=2288824320 need=32768 cache=2288791552..2288824320
+[disk] miss #17 start=2288857088 need=32768 cache=2288824320..2288857088
+[disk] miss #18 start=2288889856 need=32768 cache=2288857088..2288889856
+[disk] miss #19 start=2288922624 need=32768 cache=2288889856..2288922624
+[disk] miss #20 start=2288955392 need=32768 cache=2288922624..2288955392
+[disk] miss #21 start=2288988160 need=32768 cache=2288955392..2288988160
+[disk] miss #22 start=2289020928 need=32768 cache=2288988160..2289020928
+[disk] miss #23 start=2289053696 need=32768 cache=2289020928..2289053696
+[disk] miss #24 start=2289086464 need=32768 cache=2289053696..2289086464
+[disk] miss #25 start=2289119232 need=32768 cache=2289086464..2289119232
+[disk] miss #26 start=2289152000 need=32768 cache=2289119232..2289152000
+[disk] miss #27 start=2289184768 need=32768 cache=2289152000..2289184768
+[disk] miss #28 start=2289217536 need=32768 cache=2289184768..2289217536
+[disk] miss #29 start=2289250304 need=32768 cache=2289217536..2289250304
+[disk] miss #30 start=2289283072 need=32768 cache=2289250304..2289283072
+[disk] miss #31 start=2289315840 need=32768 cache=2289283072..2289315840
+[disk] miss #32 start=2289348608 need=32768 cache=2289315840..2289348608
+[disk] miss #33 start=2289381376 need=32768 cache=2289348608..2289381376
+[disk] miss #34 start=2289414144 need=32768 cache=2289381376..2289414144
+[disk] miss #35 start=2289446912 need=32768 cache=2289414144..2289446912
+[disk] miss #36 start=2289479680 need=32768 cache=2289446912..2289479680
+[disk] miss #37 start=2289512448 need=32768 cache=2289479680..2289512448
+[disk] miss #38 start=2289545216 need=32768 cache=2289512448..2289545216
+[disk] miss #39 start=2289577984 need=32768 cache=2289545216..2289577984
+[disk] miss #40 start=2289610752 need=32768 cache=2289577984..2289610752
+[test_runner] RV64 original disk suite ABI=glibc filter=Some("basic,ltp,netperf")
+#### OS COMP TEST GROUP START basic-glibc ####
+[SUITE-PLAN] brk
+[SUITE-PLAN] chdir
+[SUITE-PLAN] clone
+[SUITE-PLAN] close
+[SUITE-PLAN] dup2
+[SUITE-PLAN] dup
+[SUITE-PLAN] execve
+[SUITE-PLAN] exit
+[SUITE-PLAN] fork
+[SUITE-PLAN] fstat
+[SUITE-PLAN] getcwd
+[SUITE-PLAN] getdents
+[SUITE-PLAN] getpid
+[SUITE-PLAN] getppid
+[SUITE-PLAN] gettimeofday
+[SUITE-PLAN] mkdir_
+[SUITE-PLAN] mmap
+[SUITE-PLAN] mount
+[SUITE-PLAN] munmap
+[SUITE-PLAN] openat
+[SUITE-PLAN] open
+[SUITE-PLAN] pipe
+[SUITE-PLAN] read
+[SUITE-PLAN] sleep
+[SUITE-PLAN] times
+[SUITE-PLAN] umount
+[SUITE-PLAN] uname
+[SUITE-PLAN] unlink
+[SUITE-PLAN] wait
+[SUITE-PLAN] waitpid
+[SUITE-PLAN] write
+[SUITE-PLAN] yield
+[SUITE-CASE-START] brk
+========== START test_brk ==========
+Before alloc,heap pos: 77824
+After alloc,heap pos: 77888
+Alloc again,heap pos: 77952
+========== END test_brk ==========
+[test_runner] brk: session=2 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] brk session=2 remaining=0
+[SUITE-CASE] brk status=pass exit=0
+[SUITE-CASE-START] chdir
+========== START test_chdir ==========
+chdir ret: 0
+  current working dir : /glibc/basic/test_chdir
+========== END test_chdir ==========
+[test_runner] chdir: session=3 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] chdir session=3 remaining=0
+[SUITE-CASE] chdir status=pass exit=0
+[SUITE-CASE-START] clone
+========== START test_clone ==========
+  Child says successfully!
+clone process successfully.
+pid:5
+========== END test_clone ==========
+[test_runner] clone: session=4 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] clone session=4 remaining=0
+[SUITE-CASE] clone status=pass exit=0
+[SUITE-CASE-START] close
+========== START test_close ==========
+  close 3 success.
+========== END test_close ==========
+[test_runner] close: session=6 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] close session=6 remaining=0
+[SUITE-CASE] close status=pass exit=0
+[SUITE-CASE-START] dup2
+========== START test_dup2 ==========
+  from fd 100
+========== END test_dup2 ==========
+[test_runner] dup2: session=7 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] dup2 session=7 remaining=0
+[SUITE-CASE] dup2 status=pass exit=0
+[SUITE-CASE-START] dup
+========== START test_dup ==========
+  new fd is 3.
+========== END test_dup ==========
+[test_runner] dup: session=8 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] dup session=8 remaining=0
+[SUITE-CASE] dup status=pass exit=0
+[SUITE-CASE-START] execve
+========== START test_execve ==========
+  I am test_echo.
+execve success.
+========== END main ==========
+[test_runner] execve: session=9 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] execve session=9 remaining=0
+[SUITE-CASE] execve status=pass exit=0
+[SUITE-CASE-START] exit
+========== START test_exit ==========
+exit OK.
+========== END test_exit ==========
+[test_runner] exit: session=10 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] exit session=10 remaining=0
+[SUITE-CASE] exit status=pass exit=0
+[SUITE-CASE-START] fork
+========== START test_fork ==========
+  child process.
+  parent process. wstatus:0
+========== END test_fork ==========
+[test_runner] fork: session=12 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] fork session=12 remaining=0
+[SUITE-CASE] fork status=pass exit=0
+[SUITE-CASE-START] fstat
+========== START test_fstat ==========
+fstat ret: 0
+fstat: dev: 65025, inode: 131106, mode: 33188, nlink: 1, size: 52, atime: 0, mtime: 0, ctime: 0
+========== END test_fstat ==========
+[test_runner] fstat: session=14 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] fstat session=14 remaining=0
+[SUITE-CASE] fstat status=pass exit=0
+[SUITE-CASE-START] getcwd
+========== START test_getcwd ==========
+getcwd: /glibc/basic successfully!
+========== END test_getcwd ==========
+[test_runner] getcwd: session=15 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] getcwd session=15 remaining=0
+[SUITE-CASE] getcwd status=pass exit=0
+[SUITE-CASE-START] getdents
+========== START test_getdents ==========
+open fd:3
+getdents fd:488
+getdents success.
+.
+
+========== END test_getdents ==========
+[test_runner] getdents: session=16 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] getdents session=16 remaining=0
+[SUITE-CASE] getdents status=pass exit=0
+[SUITE-CASE-START] getpid
+========== START test_getpid ==========
+getpid success.
+pid = 17
+========== END test_getpid ==========
+[test_runner] getpid: session=17 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] getpid session=17 remaining=0
+[SUITE-CASE] getpid status=pass exit=0
+[SUITE-CASE-START] getppid
+========== START test_getppid ==========
+  getppid success. ppid : 1
+========== END test_getppid ==========
+[test_runner] getppid: session=18 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] getppid session=18 remaining=0
+[SUITE-CASE] getppid status=pass exit=0
+[SUITE-CASE-START] gettimeofday
+========== START test_gettimeofday ==========
+gettimeofday success.
+start:449, end:471
+interval: 22
+========== END test_gettimeofday ==========
+[test_runner] gettimeofday: session=19 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] gettimeofday session=19 remaining=0
+[SUITE-CASE] gettimeofday status=pass exit=0
+[SUITE-CASE-START] mkdir_
+========== START test_mkdir ==========
+mkdir ret: 0
+  mkdir success.
+========== END test_mkdir ==========
+[test_runner] mkdir_: session=20 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] mkdir_ session=20 remaining=0
+[SUITE-CASE] mkdir_ status=pass exit=0
+[SUITE-CASE-START] mmap
+========== START test_mmap ==========
+file len: 27
+mmap content:   Hello, mmap successfully!
+========== END test_mmap ==========
+[test_runner] mmap: session=21 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] mmap session=21 remaining=0
+[SUITE-CASE] mmap status=pass exit=0
+[SUITE-CASE-START] mount
+========== START test_mount ==========
+Mounting dev:/dev/vda2 to ./mnt
+mount return: 0
+mount successfully
+umount return: 0
+========== END test_mount ==========
+[test_runner] mount: session=22 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] mount session=22 remaining=0
+[SUITE-CASE] mount status=pass exit=0
+[SUITE-CASE-START] munmap
+========== START test_munmap ==========
+file len: 27
+munmap return: 0
+munmap successfully!
+========== END test_munmap ==========
+[test_runner] munmap: session=23 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] munmap session=23 remaining=0
+[SUITE-CASE] munmap status=pass exit=0
+[SUITE-CASE-START] openat
+========== START test_openat ==========
+open dir fd: 3
+openat fd: 4
+openat success.
+========== END test_openat ==========
+[test_runner] openat: session=24 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] openat session=24 remaining=0
+[SUITE-CASE] openat status=pass exit=0
+[SUITE-CASE-START] open
+========== START test_open ==========
+Hi, this is a text file.
+syscalls testing success!
+
+========== END test_open ==========
+[test_runner] open: session=25 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] open session=25 remaining=0
+[SUITE-CASE] open status=pass exit=0
+[SUITE-CASE-START] pipe
+========== START test_pipe ==========
+cpid: 0
+cpid: 27
+  Write to pipe successfully.
+
+========== END test_pipe ==========
+[test_runner] pipe: session=26 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] pipe session=26 remaining=0
+[SUITE-CASE] pipe status=pass exit=0
+[SUITE-CASE-START] read
+========== START test_read ==========
+Hi, this is a text file.
+syscalls testing success!
+
+========== END test_read ==========
+[test_runner] read: session=28 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] read session=28 remaining=0
+[SUITE-CASE] read status=pass exit=0
+[SUITE-CASE-START] sleep
+========== START test_sleep ==========
+sleep success.
+========== END test_sleep ==========
+[test_runner] sleep: session=29 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] sleep session=29 remaining=0
+[SUITE-CASE] sleep status=pass exit=0
+[SUITE-CASE-START] times
+========== START test_times ==========
+mytimes success
+{tms_utime:0, tms_stime:0, tms_cutime:0, tms_cstime:0}
+========== END test_times ==========
+[test_runner] times: session=30 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] times session=30 remaining=0
+[SUITE-CASE] times status=pass exit=0
+[SUITE-CASE-START] umount
+========== START test_umount ==========
+Mounting dev:/dev/vda2 to ./mnt
+mount return: 0
+umount success.
+return: 0
+========== END test_umount ==========
+[test_runner] umount: session=31 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] umount session=31 remaining=0
+[SUITE-CASE] umount status=pass exit=0
+[SUITE-CASE-START] uname
+========== START test_uname ==========
+Uname: Linux oscomp 5.0.0 ArceOS oscomp-runner riscv64
+========== END test_uname ==========
+[test_runner] uname: session=32 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] uname session=32 remaining=0
+[SUITE-CASE] uname status=pass exit=0
+[SUITE-CASE-START] unlink
+========== START test_unlink ==========
+  unlink success!
+========== END test_unlink ==========
+[test_runner] unlink: session=33 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] unlink session=33 remaining=0
+[SUITE-CASE] unlink status=pass exit=0
+[SUITE-CASE-START] wait
+========== START test_wait ==========
+This is child process
+wait child success.
+wstatus: 0
+========== END test_wait ==========
+[test_runner] wait: session=34 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] wait session=34 remaining=0
+[SUITE-CASE] wait status=pass exit=0
+[SUITE-CASE-START] waitpid
+========== START test_waitpid ==========
+This is child process
+waitpid successfully.
+wstatus: 3
+========== END test_waitpid ==========
+[test_runner] waitpid: session=36 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] waitpid session=36 remaining=0
+[SUITE-CASE] waitpid status=pass exit=0
+[SUITE-CASE-START] write
+========== START test_write ==========
+Hello operating system contest.
+========== END test_write ==========
+[test_runner] write: session=38 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] write session=38 remaining=0
+[SUITE-CASE] write status=pass exit=0
+[SUITE-CASE-START] yield
+========== START test_yield ==========
+  I am child process: 41. iteration 1.
+  I am child process: 40. iteration 0.
+  I am child process: 40. iteration 0.
+  I am child process: 41. iteration 1  I am child process: .
+40. iteration 0.
+  I am child process: 41. iteration 1.
+  I am child process: 40. iteration 0.
+  I am child process: 41. iteration 1.
+  I am child process: 40. iteration 0.
+  I am child process: 41. iteration 1.
+  I am child process: 42. iteration 2.
+  I am child process: 42. iteration 2.
+  I am child process: 42. iteration 2.
+  I am child process: 42. iteration 2.
+  I am child process: 42. iteration 2.
+========== END test_yield ==========
+[test_runner] yield: session=39 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] yield session=39 remaining=0
+[SUITE-CASE] yield status=pass exit=0
+#### OS COMP TEST GROUP END basic-glibc ####
+#### OS COMP TEST GROUP START ltp-glibc ####
+[SUITE-PLAN] fork01
+[SUITE-PLAN] waitid10
+[SUITE-PLAN] clock_nanosleep04
+[SUITE-PLAN] setitimer01
+[SUITE-PLAN] nanosleep01
+[SUITE-CASE-START] fork01
+RUN LTP CASE fork01
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+fork01.c:47: TPASS: correct child status returned 42
+fork01.c:50: TPASS: child_pid == pid (45)
+
+Summary:
+passed   2
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] fork01: session=43 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] fork01 session=43 remaining=0
+FAIL LTP CASE fork01 : 0
+[SUITE-CASE] fork01 status=pass exit=0
+[SUITE-CASE-START] waitid10
+RUN LTP CASE waitid10
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+[  1.870708 0:51 oscomp_runner::task:1117] [kernel] pid 48 terminated by signal 8 (exit_code=136)
+waitid10.c:36: TPASS: waitid(P_ALL, 0, infop, WEXITED) passed
+waitid10.c:37: TPASS: infop->si_pid == pidchild (48)
+waitid10.c:38: TPASS: infop->si_status == SIGFPE (8)
+waitid10.c:39: TPASS: infop->si_signo == SIGCHLD (17)
+waitid10.c:42: TPASS: infop->si_code == CLD_DUMPED (3)
+
+Summary:
+passed   5
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] waitid10: session=46 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] waitid10 session=46 remaining=0
+FAIL LTP CASE waitid10 : 0
+[SUITE-CASE] waitid10 status=pass exit=0
+[SUITE-CASE-START] clock_nanosleep04
+RUN LTP CASE clock_nanosleep04
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+clock_nanosleep04.c:33: TINFO: Testing variant: vDSO or syscall with libc spec
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_MONOTONIC
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_REALTIME
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+clock_nanosleep04.c:33: TINFO: Testing variant: syscall with old kernel spec
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_MONOTONIC
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_REALTIME
+
+Summary:
+passed   4
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] clock_nanosleep04: session=49 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] clock_nanosleep04 session=49 remaining=0
+FAIL LTP CASE clock_nanosleep04 : 0
+[SUITE-CASE] clock_nanosleep04 status=pass exit=0
+[SUITE-CASE-START] setitimer01
+RUN LTP CASE setitimer01
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+setitimer01.c:151: TINFO: clock low-resolution: 10000000ns, time step: 10000us
+setitimer01.c:62: TINFO: tc->which = ITIMER_REAL
+setitimer01.c:68: TINFO: Test begin time: 2.58740s
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=29492
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[  2.423561 0:57 oscomp_runner::task:1117] [kernel] pid 54 terminated by signal 14 (exit_code=142)
+setitimer01.c:124: TPASS: Child received signal: SIGALRM
+setitimer01.c:132: TINFO: Test end time: 2.424855s
+setitimer01.c:62: TINFO: tc->which = ITIMER_VIRTUAL
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=40000
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[  2.819768 0:58 oscomp_runner::task:1117] [kernel] pid 55 terminated by signal 26 (exit_code=154)
+setitimer01.c:124: TPASS: Child received signal: SIGVTALRM
+setitimer01.c:62: TINFO: tc->which = ITIMER_PROF
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=40000
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[  3.199776 0:59 oscomp_runner::task:1117] [kernel] pid 56 terminated by signal 27 (exit_code=155)
+setitimer01.c:124: TPASS: Child received signal: SIGPROF
+
+Summary:
+passed   18
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] setitimer01: session=52 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setitimer01 session=52 remaining=0
+FAIL LTP CASE setitimer01 : 0
+[SUITE-CASE] setitimer01 status=pass exit=0
+[SUITE-CASE-START] nanosleep01
+RUN LTP CASE nanosleep01
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+sh: systemd-detect-virt: not found
+tst_timer_test.c:357: TINFO: CLOCK_MONOTONIC resolution 1000ns
+tst_timer_test.c:369: TINFO: prctl(PR_GET_TIMERSLACK) = 50us
+tst_test.c:1625: TINFO: Updating max runtime to 0h 00m 09s
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 39s
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 1000us 500 iterations, threshold 452.01us
+tst_timer_test.c:305: TINFO: min 1112us, max 1830us, median 1167us, trunc mean 1179.22us (discarded 25)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 2000us 500 iterations, threshold 452.01us
+tst_timer_test.c:305: TINFO: min 2113us, max 2496us, median 2188us, trunc mean 2196.95us (discarded 25)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 5000us 300 iterations, threshold 452.04us
+tst_timer_test.c:305: TINFO: min 5103us, max 5544us, median 5188us, trunc mean 5197.94us (discarded 15)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 10000us 100 iterations, threshold 452.33us
+tst_timer_test.c:305: TINFO: min 10121us, max 10467us, median 10182us, trunc mean 10195.13us (discarded 5)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 25000us 50 iterations, threshold 453.29us
+tst_timer_test.c:305: TINFO: min 25128us, max 25481us, median 25218us, trunc mean 25236.62us (discarded 2)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 100000us 10 iterations, threshold 539.00us
+tst_timer_test.c:305: TINFO: min 100163us, max 100348us, median 100226us, trunc mean 100222.33us (discarded 1)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 1000000us 2 iterations, threshold 4402.00us
+tst_timer_test.c:305: TINFO: min 1000208us, max 1000220us, median 1000208us, trunc mean 1000208.00us (discarded 1)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+
+Summary:
+passed   7
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] nanosleep01: session=57 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] nanosleep01 session=57 remaining=0
+FAIL LTP CASE nanosleep01 : 0
+[SUITE-CASE] nanosleep01 status=pass exit=0
+#### OS COMP TEST GROUP END ltp-glibc ####
+#### OS COMP TEST GROUP START netperf-glibc ####
+[SUITE-PLAN] UDP_STREAM
+[SUITE-PLAN] TCP_STREAM
+[SUITE-PLAN] UDP_RR
+[SUITE-PLAN] TCP_RR
+[SUITE-PLAN] TCP_CRR
+#### OS COMP TEST GROUP START netperf-glibc ####
+====== netperf UDP_STREAM begin ======
+Starting netserver with host '127.0.0.1' port '12865' and family AF_UNSPEC
+MIGRATED UDP STREAM TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 () port 0 AF_INET
+netperf: create_data_socket: so_dontroute: errno 92
+enable_enobufs failed: getprotobyname
+Socket  Message  Elapsed      Messages
+Size    Size     Time         Okay Errors   Throughput
+bytes   bytes    secs            #      #   10^6bits/sec
+
+ 65536    1000   1.00         5596      0      44.62
+ 65536           1.00         3952             31.51
+
+====== netperf UDP_STREAM end: success ======
+====== netperf TCP_STREAM begin ======
+MIGRATED TCP STREAM TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 () port 0 AF_INET
+get_transport_info: getsockopt: errno 92
+Recv   Send    Send
+Socket Socket  Message  Elapsed
+Size   Size    Size     Time     Throughput
+bytes  bytes   bytes    secs.    10^6bits/sec
+
+ 65536  65536   1000    1.01       50.36
+====== netperf TCP_STREAM end: success ======
+====== netperf UDP_RR begin ======
+MIGRATED UDP REQUEST/RESPONSE TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 () port 0 AF_INET : first burst 0
+Local /Remote
+Socket Size   Request  Resp.   Elapsed  Trans.
+Send   Recv   Size     Size    Time     Rate
+bytes  Bytes  bytes    bytes   secs.    per sec
+
+65536  65536  64       64      1.00     2493.57
+65536  65536
+====== netperf UDP_RR end: success ======
+====== netperf TCP_RR begin ======
+MIGRATED TCP REQUEST/RESPONSE TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 () port 0 AF_INET : first burst 0
+get_transport_info: getsockopt: errno 92
+Local /Remote
+Socket Size   Request  Resp.   Elapsed  Trans.
+Send   Recv   Size     Size    Time     Rate
+bytes  Bytes  bytes    bytes   secs.    per sec
+
+65536  65536  64       64      1.00     2728.36
+65536  65536
+====== netperf TCP_RR end: success ======
+====== netperf TCP_CRR begin ======
+MIGRATED TCP Connect/Request/Response TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 () port 0 AF_INET
+get_transport_info: getsockopt: errno 92
+Local /Remote
+Socket Size   Request  Resp.   Elapsed  Trans.
+Send   Recv   Size     Size    Time     Rate
+bytes  Bytes  bytes    bytes   secs.    per sec
+
+65536  65536  64       64      1.00      458.40
+65536  65536
+====== netperf TCP_CRR end: success ======
+[ 21.448055 0:65 oscomp_runner::task:1117] [kernel] pid 62 terminated by signal 9 (exit_code=137)
+#### OS COMP TEST GROUP END netperf-glibc ####
+[test_runner] netperf-glibc: session=60 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] netperf-glibc session=60 remaining=0
+[test_runner] netperf-glibc: shell exit 0
+#### OS COMP TEST GROUP END netperf-glibc ####
+[test_runner] RV64 original disk suite ABI=musl filter=Some("basic,ltp,netperf")
+#### OS COMP TEST GROUP START basic-musl ####
+[SUITE-PLAN] brk
+[SUITE-PLAN] chdir
+[SUITE-PLAN] clone
+[SUITE-PLAN] close
+[SUITE-PLAN] dup2
+[SUITE-PLAN] dup
+[SUITE-PLAN] execve
+[SUITE-PLAN] exit
+[SUITE-PLAN] fork
+[SUITE-PLAN] fstat
+[SUITE-PLAN] getcwd
+[SUITE-PLAN] getdents
+[SUITE-PLAN] getpid
+[SUITE-PLAN] getppid
+[SUITE-PLAN] gettimeofday
+[SUITE-PLAN] mkdir_
+[SUITE-PLAN] mmap
+[SUITE-PLAN] mount
+[SUITE-PLAN] munmap
+[SUITE-PLAN] openat
+[SUITE-PLAN] open
+[SUITE-PLAN] pipe
+[SUITE-PLAN] read
+[SUITE-PLAN] sleep
+[SUITE-PLAN] times
+[SUITE-PLAN] umount
+[SUITE-PLAN] uname
+[SUITE-PLAN] unlink
+[SUITE-PLAN] wait
+[SUITE-PLAN] waitpid
+[SUITE-PLAN] write
+[SUITE-PLAN] yield
+[SUITE-CASE-START] brk
+========== START test_brk ==========
+Before alloc,heap pos: 77824
+After alloc,heap pos: 77888
+Alloc again,heap pos: 77952
+========== END test_brk ==========
+[test_runner] brk: session=74 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] brk session=74 remaining=0
+[SUITE-CASE] brk status=pass exit=0
+[SUITE-CASE-START] chdir
+========== START test_chdir ==========
+chdir ret: 0
+  current working dir : /musl/basic/test_chdir
+========== END test_chdir ==========
+[test_runner] chdir: session=75 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] chdir session=75 remaining=0
+[SUITE-CASE] chdir status=pass exit=0
+[SUITE-CASE-START] clone
+========== START test_clone ==========
+  Child says successfully!
+clone process successfully.
+pid:77
+========== END test_clone ==========
+[test_runner] clone: session=76 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] clone session=76 remaining=0
+[SUITE-CASE] clone status=pass exit=0
+[SUITE-CASE-START] close
+========== START test_close ==========
+  close 3 success.
+========== END test_close ==========
+[test_runner] close: session=78 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] close session=78 remaining=0
+[SUITE-CASE] close status=pass exit=0
+[SUITE-CASE-START] dup2
+========== START test_dup2 ==========
+  from fd 100
+========== END test_dup2 ==========
+[test_runner] dup2: session=79 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] dup2 session=79 remaining=0
+[SUITE-CASE] dup2 status=pass exit=0
+[SUITE-CASE-START] dup
+========== START test_dup ==========
+  new fd is 3.
+========== END test_dup ==========
+[test_runner] dup: session=80 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] dup session=80 remaining=0
+[SUITE-CASE] dup status=pass exit=0
+[SUITE-CASE-START] execve
+========== START test_execve ==========
+  I am test_echo.
+execve success.
+========== END main ==========
+[test_runner] execve: session=81 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] execve session=81 remaining=0
+[SUITE-CASE] execve status=pass exit=0
+[SUITE-CASE-START] exit
+========== START test_exit ==========
+exit OK.
+========== END test_exit ==========
+[test_runner] exit: session=82 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] exit session=82 remaining=0
+[SUITE-CASE] exit status=pass exit=0
+[SUITE-CASE-START] fork
+========== START test_fork ==========
+  child process.
+  parent process. wstatus:0
+========== END test_fork ==========
+[test_runner] fork: session=84 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] fork session=84 remaining=0
+[SUITE-CASE] fork status=pass exit=0
+[SUITE-CASE-START] fstat
+========== START test_fstat ==========
+fstat ret: 0
+fstat: dev: 65025, inode: 45, mode: 33188, nlink: 1, size: 52, atime: 0, mtime: 0, ctime: 0
+========== END test_fstat ==========
+[test_runner] fstat: session=86 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] fstat session=86 remaining=0
+[SUITE-CASE] fstat status=pass exit=0
+[SUITE-CASE-START] getcwd
+========== START test_getcwd ==========
+getcwd: /musl/basic successfully!
+========== END test_getcwd ==========
+[test_runner] getcwd: session=87 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] getcwd session=87 remaining=0
+[SUITE-CASE] getcwd status=pass exit=0
+[SUITE-CASE-START] getdents
+========== START test_getdents ==========
+open fd:3
+getdents fd:488
+getdents success.
+.
+
+========== END test_getdents ==========
+[test_runner] getdents: session=88 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] getdents session=88 remaining=0
+[SUITE-CASE] getdents status=pass exit=0
+[SUITE-CASE-START] getpid
+========== START test_getpid ==========
+getpid success.
+pid = 89
+========== END test_getpid ==========
+[test_runner] getpid: session=89 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] getpid session=89 remaining=0
+[SUITE-CASE] getpid status=pass exit=0
+[SUITE-CASE-START] getppid
+========== START test_getppid ==========
+  getppid success. ppid : 1
+========== END test_getppid ==========
+[test_runner] getppid: session=90 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] getppid session=90 remaining=0
+[SUITE-CASE] getppid status=pass exit=0
+[SUITE-CASE-START] gettimeofday
+========== START test_gettimeofday ==========
+gettimeofday success.
+start:21710, end:21731
+interval: 21
+========== END test_gettimeofday ==========
+[test_runner] gettimeofday: session=91 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] gettimeofday session=91 remaining=0
+[SUITE-CASE] gettimeofday status=pass exit=0
+[SUITE-CASE-START] mkdir_
+========== START test_mkdir ==========
+mkdir ret: 0
+  mkdir success.
+========== END test_mkdir ==========
+[test_runner] mkdir_: session=92 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] mkdir_ session=92 remaining=0
+[SUITE-CASE] mkdir_ status=pass exit=0
+[SUITE-CASE-START] mmap
+========== START test_mmap ==========
+file len: 27
+mmap content:   Hello, mmap successfully!
+========== END test_mmap ==========
+[test_runner] mmap: session=93 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] mmap session=93 remaining=0
+[SUITE-CASE] mmap status=pass exit=0
+[SUITE-CASE-START] mount
+========== START test_mount ==========
+Mounting dev:/dev/vda2 to ./mnt
+mount return: 0
+mount successfully
+umount return: 0
+========== END test_mount ==========
+[test_runner] mount: session=94 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] mount session=94 remaining=0
+[SUITE-CASE] mount status=pass exit=0
+[SUITE-CASE-START] munmap
+========== START test_munmap ==========
+file len: 27
+munmap return: 0
+munmap successfully!
+========== END test_munmap ==========
+[test_runner] munmap: session=95 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] munmap session=95 remaining=0
+[SUITE-CASE] munmap status=pass exit=0
+[SUITE-CASE-START] openat
+========== START test_openat ==========
+open dir fd: 3
+openat fd: 4
+openat success.
+========== END test_openat ==========
+[test_runner] openat: session=96 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] openat session=96 remaining=0
+[SUITE-CASE] openat status=pass exit=0
+[SUITE-CASE-START] open
+========== START test_open ==========
+Hi, this is a text file.
+syscalls testing success!
+
+========== END test_open ==========
+[test_runner] open: session=97 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] open session=97 remaining=0
+[SUITE-CASE] open status=pass exit=0
+[SUITE-CASE-START] pipe
+========== START test_pipe ==========
+cpid: cpid: 0
+99
+  Write to pipe successfully.
+
+========== END test_pipe ==========
+[test_runner] pipe: session=98 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] pipe session=98 remaining=0
+[SUITE-CASE] pipe status=pass exit=0
+[SUITE-CASE-START] read
+========== START test_read ==========
+Hi, this is a text file.
+syscalls testing success!
+
+========== END test_read ==========
+[test_runner] read: session=100 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] read session=100 remaining=0
+[SUITE-CASE] read status=pass exit=0
+[SUITE-CASE-START] sleep
+========== START test_sleep ==========
+sleep success.
+========== END test_sleep ==========
+[test_runner] sleep: session=101 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] sleep session=101 remaining=0
+[SUITE-CASE] sleep status=pass exit=0
+[SUITE-CASE-START] times
+========== START test_times ==========
+mytimes success
+{tms_utime:0, tms_stime:0, tms_cutime:0, tms_cstime:0}
+========== END test_times ==========
+[test_runner] times: session=102 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] times session=102 remaining=0
+[SUITE-CASE] times status=pass exit=0
+[SUITE-CASE-START] umount
+========== START test_umount ==========
+Mounting dev:/dev/vda2 to ./mnt
+mount return: 0
+umount success.
+return: 0
+========== END test_umount ==========
+[test_runner] umount: session=103 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] umount session=103 remaining=0
+[SUITE-CASE] umount status=pass exit=0
+[SUITE-CASE-START] uname
+========== START test_uname ==========
+Uname: Linux oscomp 5.0.0 ArceOS oscomp-runner riscv64
+========== END test_uname ==========
+[test_runner] uname: session=104 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] uname session=104 remaining=0
+[SUITE-CASE] uname status=pass exit=0
+[SUITE-CASE-START] unlink
+========== START test_unlink ==========
+  unlink success!
+========== END test_unlink ==========
+[test_runner] unlink: session=105 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] unlink session=105 remaining=0
+[SUITE-CASE] unlink status=pass exit=0
+[SUITE-CASE-START] wait
+========== START test_wait ==========
+This is child process
+wait child success.
+wstatus: 0
+========== END test_wait ==========
+[test_runner] wait: session=106 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] wait session=106 remaining=0
+[SUITE-CASE] wait status=pass exit=0
+[SUITE-CASE-START] waitpid
+========== START test_waitpid ==========
+This is child process
+waitpid successfully.
+wstatus: 3
+========== END test_waitpid ==========
+[test_runner] waitpid: session=108 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] waitpid session=108 remaining=0
+[SUITE-CASE] waitpid status=pass exit=0
+[SUITE-CASE-START] write
+========== START test_write ==========
+Hello operating system contest.
+========== END test_write ==========
+[test_runner] write: session=110 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] write session=110 remaining=0
+[SUITE-CASE] write status=pass exit=0
+[SUITE-CASE-START] yield
+========== START test_yield ==========
+  I am child process: 113. iteration 1.
+  I am child process: 112. iteration 0.
+  I am child process: 112  I am child process: 113. iteration 1.
+. iteration 0.
+  I am child process: 112. iteration 0.
+  I am child process: 113. iteration 1.
+  I am child process: 112. iteration 0.
+  I am child process: 114. iteration 2.
+  I am child process: 113. iteration 1.
+  I am child process:   I am child process: 114. iteration 2.
+  I am child process: 113. iteration 1.
+112. iteration 0.
+  I am child process: 114. iteration 2.
+  I am child process: 114. iteration 2.
+  I am child process: 114. iteration 2.
+========== END test_yield ==========
+[test_runner] yield: session=111 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] yield session=111 remaining=0
+[SUITE-CASE] yield status=pass exit=0
+#### OS COMP TEST GROUP END basic-musl ####
+#### OS COMP TEST GROUP START ltp-musl ####
+[SUITE-PLAN] fork01
+[SUITE-PLAN] waitid10
+[SUITE-PLAN] clock_nanosleep04
+[SUITE-PLAN] setitimer01
+[SUITE-PLAN] nanosleep01
+[SUITE-CASE-START] fork01
+RUN LTP CASE fork01
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+fork01.c:47: TPASS: correct child status returned 42
+fork01.c:50: TPASS: child_pid == pid (117)
+
+Summary:
+passed   2
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] fork01: session=115 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] fork01 session=115 remaining=0
+FAIL LTP CASE fork01 : 0
+[SUITE-CASE] fork01 status=pass exit=0
+[SUITE-CASE-START] waitid10
+RUN LTP CASE waitid10
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+[ 23.053960 0:123 oscomp_runner::task:1117] [kernel] pid 120 terminated by signal 8 (exit_code=136)
+waitid10.c:36: TPASS: waitid(P_ALL, 0, infop, WEXITED) passed
+waitid10.c:37: TPASS: infop->si_pid == pidchild (120)
+waitid10.c:38: TPASS: infop->si_status == SIGFPE (8)
+waitid10.c:39: TPASS: infop->si_signo == SIGCHLD (17)
+waitid10.c:42: TPASS: infop->si_code == CLD_DUMPED (3)
+
+Summary:
+passed   5
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] waitid10: session=118 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] waitid10 session=118 remaining=0
+FAIL LTP CASE waitid10 : 0
+[SUITE-CASE] waitid10 status=pass exit=0
+[SUITE-CASE-START] clock_nanosleep04
+RUN LTP CASE clock_nanosleep04
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+clock_nanosleep04.c:33: TINFO: Testing variant: vDSO or syscall with libc spec
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_MONOTONIC
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_REALTIME
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+clock_nanosleep04.c:33: TINFO: Testing variant: syscall with old kernel spec
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_MONOTONIC
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_REALTIME
+
+Summary:
+passed   4
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] clock_nanosleep04: session=121 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] clock_nanosleep04 session=121 remaining=0
+FAIL LTP CASE clock_nanosleep04 : 0
+[SUITE-CASE] clock_nanosleep04 status=pass exit=0
+[SUITE-CASE-START] setitimer01
+RUN LTP CASE setitimer01
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+setitimer01.c:151: TINFO: clock low-resolution: 10000000ns, time step: 10000us
+setitimer01.c:62: TINFO: tc->which = ITIMER_REAL
+setitimer01.c:68: TINFO: Test begin time: 23.186094s
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=29633
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[ 23.549539 0:129 oscomp_runner::task:1117] [kernel] pid 126 terminated by signal 14 (exit_code=142)
+setitimer01.c:124: TPASS: Child received signal: SIGALRM
+setitimer01.c:132: TINFO: Test end time: 23.550492s
+setitimer01.c:62: TINFO: tc->which = ITIMER_VIRTUAL
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=40000
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[ 23.919767 0:130 oscomp_runner::task:1117] [kernel] pid 127 terminated by signal 26 (exit_code=154)
+setitimer01.c:124: TPASS: Child received signal: SIGVTALRM
+setitimer01.c:62: TINFO: tc->which = ITIMER_PROF
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=40000
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[ 24.289741 0:131 oscomp_runner::task:1117] [kernel] pid 128 terminated by signal 27 (exit_code=155)
+setitimer01.c:124: TPASS: Child received signal: SIGPROF
+
+Summary:
+passed   18
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] setitimer01: session=124 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setitimer01 session=124 remaining=0
+FAIL LTP CASE setitimer01 : 0
+[SUITE-CASE] setitimer01 status=pass exit=0
+[SUITE-CASE-START] nanosleep01
+RUN LTP CASE nanosleep01
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+sh: systemd-detect-virt: not found
+tst_timer_test.c:357: TINFO: CLOCK_MONOTONIC resolution 1000ns
+tst_timer_test.c:369: TINFO: prctl(PR_GET_TIMERSLACK) = 50us
+tst_test.c:1625: TINFO: Updating max runtime to 0h 00m 09s
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 39s
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 1000us 500 iterations, threshold 452.01us
+tst_timer_test.c:305: TINFO: min 1104us, max 2197us, median 1143us, trunc mean 1154.14us (discarded 25)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 2000us 500 iterations, threshold 452.01us
+tst_timer_test.c:305: TINFO: min 2108us, max 2522us, median 2169us, trunc mean 2176.83us (discarded 25)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 5000us 300 iterations, threshold 452.04us
+tst_timer_test.c:305: TINFO: min 5116us, max 6486us, median 5175us, trunc mean 5183.77us (discarded 15)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 10000us 100 iterations, threshold 452.33us
+tst_timer_test.c:305: TINFO: min 10103us, max 10398us, median 10158us, trunc mean 10171.72us (discarded 5)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 25000us 50 iterations, threshold 453.29us
+tst_timer_test.c:305: TINFO: min 25116us, max 25700us, median 25181us, trunc mean 25210.35us (discarded 2)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 100000us 10 iterations, threshold 539.00us
+tst_timer_test.c:305: TINFO: min 100184us, max 100403us, median 100228us, trunc mean 100229.67us (discarded 1)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 1000000us 2 iterations, threshold 4402.00us
+tst_timer_test.c:305: TINFO: min 1000192us, max 1000209us, median 1000192us, trunc mean 1000192.00us (discarded 1)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+
+Summary:
+passed   7
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] nanosleep01: session=129 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] nanosleep01 session=129 remaining=0
+FAIL LTP CASE nanosleep01 : 0
+[SUITE-CASE] nanosleep01 status=pass exit=0
+#### OS COMP TEST GROUP END ltp-musl ####
+#### OS COMP TEST GROUP START netperf-musl ####
+[SUITE-PLAN] UDP_STREAM
+[SUITE-PLAN] TCP_STREAM
+[SUITE-PLAN] UDP_RR
+[SUITE-PLAN] TCP_RR
+[SUITE-PLAN] TCP_CRR
+#### OS COMP TEST GROUP START netperf-musl ####
+====== netperf UDP_STREAM begin ======
+Starting netserver with host '127.0.0.1' port '12865' and family AF_UNSPEC
+MIGRATED UDP STREAM TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 (127.0.0) port 0 AF_INET
+netperf: create_data_socket: so_dontroute: errno 92
+enable_enobufs failed: setsockopt (errno 92)
+Socket  Message  Elapsed      Messages
+Size    Size     Time         Okay Errors   Throughput
+bytes   bytes    secs            #      #   10^6bits/sec
+
+ 65536    1000   1.00         4685      0      37.44
+ 65536           1.00         3929             31.39
+
+====== netperf UDP_STREAM end: success ======
+====== netperf TCP_STREAM begin ======
+MIGRATED TCP STREAM TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 (127.0.0) port 0 AF_INET
+get_transport_info: getsockopt: errno 92
+Recv   Send    Send
+Socket Socket  Message  Elapsed
+Size   Size    Size     Time     Throughput
+bytes  bytes   bytes    secs.    10^6bits/sec
+
+ 65536  65536   1000    1.00       41.99
+====== netperf TCP_STREAM end: success ======
+====== netperf UDP_RR begin ======
+MIGRATED UDP REQUEST/RESPONSE TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 (127.0.0) port 0 AF_INET : first burst 0
+Local /Remote
+Socket Size   Request  Resp.   Elapsed  Trans.
+Send   Recv   Size     Size    Time     Rate
+bytes  Bytes  bytes    bytes   secs.    per sec
+
+65536  65536  64       64      1.00     2082.29
+65536  65536
+====== netperf UDP_RR end: success ======
+====== netperf TCP_RR begin ======
+MIGRATED TCP REQUEST/RESPONSE TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 (127.0.0) port 0 AF_INET : first burst 0
+get_transport_info: getsockopt: errno 92
+Local /Remote
+Socket Size   Request  Resp.   Elapsed  Trans.
+Send   Recv   Size     Size    Time     Rate
+bytes  Bytes  bytes    bytes   secs.    per sec
+
+65536  65536  64       64      1.00     2307.57
+65536  65536
+====== netperf TCP_RR end: success ======
+====== netperf TCP_CRR begin ======
+MIGRATED TCP Connect/Request/Response TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 (127.0.0) port 0 AF_INET
+get_transport_info: getsockopt: errno 92
+Local /Remote
+Socket Size   Request  Resp.   Elapsed  Trans.
+Send   Recv   Size     Size    Time     Rate
+bytes  Bytes  bytes    bytes   secs.    per sec
+
+65536  65536  64       64      1.00      491.28
+65536  65536
+====== netperf TCP_CRR end: success ======
+#### OS COMP TEST GROUP END netperf-musl ####
+[test_runner] netperf-musl: script left 1 live task(s) from suite 132: [134]
+[ 42.349966 0:137 oscomp_runner::task:1117] [kernel] pid 134 terminated by signal 9 (exit_code=137)
+[test_runner] netperf-musl: session=132 initial_live_tasks=1 sigkill_queued=1 remaining_pcbs=0
+[SUITE-CLEANUP] netperf-musl session=132 remaining=0
+[test_runner] netperf-musl: shell exit 0
+#### OS COMP TEST GROUP END netperf-musl ####
+[test_runner] all suites completed.
+[reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+==================================================
+All test suites completed!
+==================================================

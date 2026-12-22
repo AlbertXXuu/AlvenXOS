@@ -1,0 +1,7 @@
+# env-dep:ALVENX_LIBCTEST_AFTER
+# env-dep:ALVENX_LIBCTEST_PHASE
+# env-dep:ALVENX_LMBENCH_TIMEOUT
+# env-dep:ALVENX_LTP_CASES=fork01:60,waitid10:60,clock_nanosleep04:90,setitimer01:180,nanosleep01:180
+# env-dep:ALVENX_TEST_ABI=both
+# env-dep:ALVENX_TEST_SUITES=basic,ltp,netperf
+# env-dep:ALVENX_TEST_TRACE

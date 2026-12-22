@@ -1,0 +1,1 @@
+qemu-system-loongarch64 -L $QEMU_DATA -machine virt -kernel kernel-la -m 1G -display none -monitor none -serial file:serial.log -smp 1 -drive file=loongarch64-competition-composite-pristine.img\,if=none\,format=raw\,id=x0 -device virtio-blk-pci\,drive=x0 -no-reboot -device virtio-net-pci\,netdev=net0 -netdev user\,id=net0\,restrict=on -rtc base=utc -snapshot
