@@ -1,7 +1,5 @@
 # AlvenXOS
-
 ## [在线查看华东区域赛设计文档（PDF，50 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/main/docs/contest/design-report.pdf)
-
 [设计正文](docs/contest/design-report.md) · [实测附录](docs/contest/appendix.md) · [运行验收](docs/ACCEPTANCE.md) · [运行清单](docs/contest/evidence/runs.tsv)
 
 AlvenXOS 是面向操作系统设计赛的内核。仓库内的 ArceOS 提供平台初始化、页表、调度与 VirtIO 支撑，`compat/oscomp-runner` 实现 Linux ABI 适配、用户 ELF、进程及 I/O。现有双架构启动和基础验收使用 QEMU `virt` 上的 RV64 和 LoongArch64，每种架构使用 1 hart、1 GiB。
