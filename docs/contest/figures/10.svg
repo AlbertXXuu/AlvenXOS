@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="810" viewBox="0 0 1440 810">
+<title>两种架构怎样发现设备、应答串口中断？</title>
+<desc>上半图展示 QEMU virt 下两条总线探测路径和共同设备，下半图独立比较 UART0 接收中断的处理顺序。</desc>
+<rect x="0" y="0" width="1440" height="810" fill="#fff"/>
+<g id="heading">
+<text x="48" y="65" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="36" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">两种架构怎样发现设备、应答串口中断？</text>
+<text x="1392" y="60" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="700" fill="#435578" text-anchor="end" xml:space="preserve">AlvenXOS   /   10</text>
+<line x1="48" y1="94" x2="1392" y2="94" stroke="#dce3f3" stroke-width="2"/>
+</g>
+<g id="conclusion">
+<line x1="48" y1="740" x2="1392" y2="740" stroke="#dce3f3" stroke-width="2"/>
+<text x="48" y="784" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">两端共用 VirtIO 驱动接口和串口接收程序。RISC-V 先读后应答，龙芯先清除 ExtIOI 锁存位再读。</text>
+</g>
+<g id="bus-probing">
+<text x="54" y="150" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">启动时</text>
+<text x="213" y="150" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#435578" text-anchor="start" xml:space="preserve">QEMU virt 的默认总线探测</text>
+<text x="55" y="238" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#3156c9" text-anchor="start" xml:space="preserve">RISC-V 64</text>
+<rect x="296" y="190" width="326" height="76" rx="6" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="459" y="238" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#3156c9" text-anchor="middle" xml:space="preserve">MMIO 地址区间</text>
+<polygon points="725,228 713,221.4 713,234.6" fill="#3156c9"/>
+<polyline points="622,228 714.8,228" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<text x="55" y="351" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#6545b8" text-anchor="start" xml:space="preserve">LoongArch64</text>
+<rect x="296" y="303" width="326" height="76" rx="6" fill="#f4f1ff" stroke="#6545b8" stroke-width="2"/>
+<text x="459" y="351" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#6545b8" text-anchor="middle" xml:space="preserve">PCI 总线与设备</text>
+<polygon points="725,341 713,334.4 713,347.6" fill="#6545b8"/>
+<polyline points="622,341 714.8,341" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="728" y="190" width="362" height="189" rx="6" fill="#fff" stroke="#435578" stroke-width="2"/>
+<text x="909" y="237" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#3156c9" text-anchor="middle" xml:space="preserve">Driver::probe_mmio</text>
+<line x1="755" y1="284" x2="1064" y2="284" stroke="#dce3f3" stroke-width="2"/>
+<text x="909" y="349" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#6545b8" text-anchor="middle" xml:space="preserve">Driver::probe_pci</text>
+<polygon points="1176,242 1164,235.4 1164,248.6" fill="#3156c9"/>
+<polyline points="1090,242 1165.8,242" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<polygon points="1176,326 1164,319.4 1164,332.6" fill="#6545b8"/>
+<polyline points="1090,326 1165.8,326" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="1178" y="213" width="208" height="142" rx="6" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="1282" y="254" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">VirtIO</text>
+<text x="1282" y="292" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#3156c9" text-anchor="middle" xml:space="preserve">块设备</text>
+<text x="1282" y="328" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#3156c9" text-anchor="middle" xml:space="preserve">虚拟网卡</text>
+</g>
+<line x1="54" y1="411" x2="1386" y2="411" stroke="#dce3f3" stroke-width="2"/>
+<g id="uart-interrupt">
+<text x="54" y="457" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">运行时</text>
+<text x="213" y="457" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#435578" text-anchor="start" xml:space="preserve">UART0 接收中断，按箭头顺序执行</text>
+<text x="55" y="537" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#3156c9" text-anchor="start" xml:space="preserve">RISC-V 64</text>
+<rect x="288" y="487" width="323" height="82" rx="6" fill="#fff" stroke="#dce3f3" stroke-width="2"/>
+<text x="449" y="539" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#142343" text-anchor="middle" xml:space="preserve">向 PLIC 认领源 10</text>
+<polygon points="664,528 652,521.4 652,534.6" fill="#3156c9"/>
+<polyline points="612,528 653.8,528" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="666" y="487" width="323" height="82" rx="6" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="827" y="539" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#3156c9" text-anchor="middle" xml:space="preserve">读取串口 FIFO</text>
+<polygon points="1042,528 1030,521.4 1030,534.6" fill="#3156c9"/>
+<polyline points="990,528 1031.8,528" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="1044" y="487" width="323" height="82" rx="6" fill="#fff" stroke="#dce3f3" stroke-width="2"/>
+<text x="1205" y="539" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#142343" text-anchor="middle" xml:space="preserve">通知 PLIC 处理完成</text>
+<text x="55" y="656" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#6545b8" text-anchor="start" xml:space="preserve">LoongArch64</text>
+<rect x="288" y="606" width="323" height="82" rx="6" fill="#fff" stroke="#dce3f3" stroke-width="2"/>
+<text x="449" y="658" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#142343" text-anchor="middle" xml:space="preserve">PCH PIC 路由源 2</text>
+<polygon points="664,647 652,640.4 652,653.6" fill="#6545b8"/>
+<polyline points="612,647 653.8,647" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="666" y="606" width="323" height="82" rx="6" fill="#fff" stroke="#dce3f3" stroke-width="2"/>
+<text x="827" y="658" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#142343" text-anchor="middle" xml:space="preserve">清除 ExtIOI 锁存位</text>
+<polygon points="1042,647 1030,640.4 1030,653.6" fill="#6545b8"/>
+<polyline points="990,647 1031.8,647" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="1044" y="606" width="323" height="82" rx="6" fill="#f4f1ff" stroke="#6545b8" stroke-width="2"/>
+<text x="1205" y="658" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#6545b8" text-anchor="middle" xml:space="preserve">读取串口 FIFO</text>
+</g>
+</svg>

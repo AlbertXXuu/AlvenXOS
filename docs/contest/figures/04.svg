@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="810" viewBox="0 0 1440 810" role="img" aria-labelledby="title desc">
+<title id="title">短睡眠为什么不必等到下一次调度节拍？</title><desc id="desc">睡眠闹钟可以先到期，调度节拍仍以 10 ms 为周期。</desc>
+<rect x="0" y="0" width="1440" height="810" rx="0" ry="0" fill="#fff" stroke="none" stroke-width="0"/>
+<g id="heading">
+<text x="48" y="65" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="36" font-weight="700" fill="#142343" xml:space="preserve">短睡眠为什么不必等到下一次调度节拍？</text>
+<text x="1392" y="60" text-anchor="end" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="700" fill="#435578" xml:space="preserve">AlvenXOS   /   04</text>
+<line x1="48" y1="94" x2="1392" y2="94" stroke="#dce3f3" stroke-width="2"/>
+</g>
+<g id="conclusion">
+<line x1="48" y1="740" x2="1392" y2="740" stroke="#dce3f3" stroke-width="2"/>
+<text x="48" y="784" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#142343" xml:space="preserve">睡眠闹钟可以先到期，调度节拍仍以 10 ms 为周期。</text>
+</g>
+<g id="illustration">
+<text x="48" y="148" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#142343" xml:space="preserve">时序示例</text>
+<text x="231" y="147" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">本核选择睡眠期限和下次调度时刻中较早的一个，设置硬件定时器。</text>
+<text x="48" y="240" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#142343" xml:space="preserve">调度节拍</text>
+<text x="48" y="353" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#142343" xml:space="preserve">睡眠闹钟</text>
+<line x1="278" y1="230" x2="1360.0" y2="230.0" stroke="#435578" stroke-width="2"/>
+<polygon points="1372,230 1359.00,236.89 1359.00,223.11" fill="#435578"/>
+<line x1="278" y1="343" x2="1360.0" y2="343.0" stroke="#435578" stroke-width="2"/>
+<polygon points="1372,343 1359.00,349.89 1359.00,336.11" fill="#435578"/>
+<circle cx="300" cy="230" r="7" fill="#3156c9"/>
+<text x="300" y="207" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#3156c9" xml:space="preserve">0 ms</text>
+<circle cx="1280" cy="230" r="7" fill="#3156c9"/>
+<text x="1280" y="207" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#3156c9" xml:space="preserve">10 ms</text>
+<line x1="1280" y1="238" x2="1280" y2="370" stroke="#3156c9" stroke-width="2" stroke-dasharray="6 6"/>
+<circle cx="1280" cy="343" r="7" fill="#3156c9"/>
+<text x="1280" y="399" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#3156c9" xml:space="preserve">按原时刻记账</text>
+<line x1="594" y1="343" x2="692" y2="343" stroke="#6545b8" stroke-width="8"/>
+<circle cx="594" cy="343" r="9" fill="#6545b8"/>
+<circle cx="692" cy="343" r="9" fill="#6545b8"/>
+<text x="583" y="308" text-anchor="end" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#6545b8" xml:space="preserve">3 ms 开始睡眠</text>
+<line x1="594" y1="293" x2="594" y2="334" stroke="#6545b8" stroke-width="2"/>
+<text x="706" y="308" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#6545b8" xml:space="preserve">4 ms 到期唤醒</text>
+<line x1="692" y1="293" x2="692" y2="334" stroke="#6545b8" stroke-width="2"/>
+<text x="644" y="399" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#6545b8" xml:space="preserve">请求 1 ms</text>
+<line x1="707" y1="343" x2="1251.0" y2="343.0" stroke="#3156c9" stroke-width="3"/>
+<polygon points="1263,343 1250.00,349.89 1250.00,336.11" fill="#3156c9"/>
+<text x="1001" y="327" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#3156c9" xml:space="preserve">重装定时器</text>
+</g>
+<line x1="48" y1="433" x2="1392" y2="433" stroke="#dce3f3" stroke-width="2"/>
+<g id="historical-measurement">
+<text x="48" y="487" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#142343" xml:space="preserve">历史实测</text>
+<text x="231" y="486" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">龙芯 QEMU 单核  /  musl  /  nanosleep01  /  请求 1 ms</text>
+<text x="1392" y="486" text-anchor="end" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#142343" xml:space="preserve">睡眠时长中位数</text>
+<text x="48" y="554" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#142343" xml:space="preserve">B    周期检查</text>
+<rect x="375" y="530" width="819.92" height="30" rx="0" ry="0" fill="#435578" stroke="none" stroke-width="0"/>
+<text x="1213" y="555" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#435578" xml:space="preserve">9.999 ms</text>
+<text x="48" y="624" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#142343" xml:space="preserve">C    按期限唤醒并重装</text>
+<rect x="375" y="600" width="98.65" height="30" rx="0" ry="0" fill="#3156c9" stroke="none" stroke-width="0"/>
+<text x="492" y="625" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#3156c9" xml:space="preserve">1.203 ms</text>
+<line x1="375" y1="518" x2="375" y2="645" stroke="#435578" stroke-width="2"/>
+<text x="48" y="697" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" xml:space="preserve">B、C 各启动一次，每版采样 500 次。上方时间轴仅说明机制。</text>
+</g>
+</svg>

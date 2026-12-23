@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="810" viewBox="0 0 1440 810" role="img" aria-labelledby="title desc">
+<title id="title">管道、共享内存和信号分别传递什么？</title><desc id="desc">管道按顺序传送字节，共享内存让进程访问同一组页，信号通知接收方处理事件。</desc>
+<rect x="0" y="0" width="1440" height="810" rx="0" ry="0" fill="#fff" stroke="none" stroke-width="0"/>
+<g id="heading">
+<text x="48" y="65" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="36" font-weight="700" fill="#142343" xml:space="preserve">管道、共享内存和信号分别传递什么？</text>
+<text x="1392" y="60" text-anchor="end" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="700" fill="#435578" xml:space="preserve">AlvenXOS   /   08</text>
+<line x1="48" y1="94" x2="1392" y2="94" stroke="#dce3f3" stroke-width="2"/>
+</g>
+<g id="conclusion">
+<line x1="48" y1="740" x2="1392" y2="740" stroke="#dce3f3" stroke-width="2"/>
+<text x="48" y="784" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#142343" xml:space="preserve">管道按顺序传送字节，共享内存让进程访问同一组页，信号通知接收方处理事件。</text>
+</g>
+<g id="byte-stream">
+<text x="48" y="190" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="31" font-weight="700" fill="#3156c9" xml:space="preserve">管道</text>
+<text x="48" y="232" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">字节流</text>
+<text x="383" y="182" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#142343" xml:space="preserve">写端</text>
+<text x="383" y="225" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">write</text>
+<line x1="493" y1="201" x2="646.0" y2="201.0" stroke="#3156c9" stroke-width="3"/>
+<polygon points="658,201 645.00,207.89 645.00,194.11" fill="#3156c9"/>
+<text x="575" y="181" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#3156c9" xml:space="preserve">依次写入 ABC</text>
+<text x="831" y="157" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#3156c9" xml:space="preserve">管道缓冲区</text>
+<rect x="678" y="178" width="306" height="47" rx="4" ry="4" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<line x1="729" y1="178" x2="729" y2="225" stroke="#3156c9" stroke-width="1.6"/>
+<line x1="780" y1="178" x2="780" y2="225" stroke="#3156c9" stroke-width="1.6"/>
+<line x1="831" y1="178" x2="831" y2="225" stroke="#3156c9" stroke-width="1.6"/>
+<line x1="882" y1="178" x2="882" y2="225" stroke="#3156c9" stroke-width="1.6"/>
+<line x1="933" y1="178" x2="933" y2="225" stroke="#3156c9" stroke-width="1.6"/>
+<text x="958" y="210" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#3156c9" xml:space="preserve">A</text>
+<text x="907" y="210" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#3156c9" xml:space="preserve">B</text>
+<text x="856" y="210" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#3156c9" xml:space="preserve">C</text>
+<line x1="1004" y1="201" x2="1158.0" y2="201.0" stroke="#3156c9" stroke-width="3"/>
+<polygon points="1170,201 1157.00,207.89 1157.00,194.11" fill="#3156c9"/>
+<text x="1087" y="181" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#3156c9" xml:space="preserve">先读 A</text>
+<text x="1280" y="182" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#142343" xml:space="preserve">读端</text>
+<text x="1280" y="225" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">read</text>
+<text x="831" y="275" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" xml:space="preserve">缓冲区已空且所有写端都关闭时，读端读到 EOF。</text>
+</g>
+<line x1="48" y1="310" x2="1392" y2="310" stroke="#dce3f3" stroke-width="2"/>
+<g id="shared-mappings">
+<text x="48" y="388" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="31" font-weight="700" fill="#6545b8" xml:space="preserve">共享内存</text>
+<text x="48" y="430" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">System V</text>
+<text x="383" y="379" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#142343" xml:space="preserve">进程 A</text>
+<text x="383" y="422" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">虚拟地址 a</text>
+<text x="1280" y="379" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#142343" xml:space="preserve">进程 B</text>
+<text x="1280" y="422" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">虚拟地址 b</text>
+<text x="831" y="355" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#6545b8" xml:space="preserve">同一共享段</text>
+<rect x="678" y="376" width="96" height="49" rx="4" ry="4" fill="#f4f1ff" stroke="#6545b8" stroke-width="2"/>
+<text x="726" y="409" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#6545b8" xml:space="preserve">页 0</text>
+<rect x="783" y="376" width="96" height="49" rx="4" ry="4" fill="#f4f1ff" stroke="#6545b8" stroke-width="2"/>
+<text x="831" y="409" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#6545b8" xml:space="preserve">页 1</text>
+<rect x="888" y="376" width="96" height="49" rx="4" ry="4" fill="#f4f1ff" stroke="#6545b8" stroke-width="2"/>
+<text x="936" y="409" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#6545b8" xml:space="preserve">页 2</text>
+<line x1="493" y1="400" x2="649.0" y2="400.0" stroke="#6545b8" stroke-width="3"/>
+<polygon points="661,400 648.00,406.89 648.00,393.11" fill="#6545b8"/>
+<line x1="1170" y1="400" x2="1013.0" y2="400.0" stroke="#6545b8" stroke-width="3"/>
+<polygon points="1001,400 1014.00,393.11 1014.00,406.89" fill="#6545b8"/>
+<text x="577" y="381" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#6545b8" xml:space="preserve">shmat</text>
+<text x="1085" y="381" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#6545b8" xml:space="preserve">shmat</text>
+<text x="831" y="477" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" xml:space="preserve">两个进程可以用不同的虚拟地址访问同一组共享页。</text>
+</g>
+<line x1="48" y1="512" x2="1392" y2="512" stroke="#dce3f3" stroke-width="2"/>
+<g id="signal-notification">
+<text x="48" y="591" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="31" font-weight="700" fill="#233960" xml:space="preserve">信号</text>
+<text x="48" y="633" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">异步通知</text>
+<text x="383" y="581" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#142343" xml:space="preserve">发送进程</text>
+<text x="383" y="624" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">kill</text>
+<line x1="493" y1="600" x2="646.0" y2="600.0" stroke="#233960" stroke-width="3"/>
+<polygon points="658,600 645.00,606.89 645.00,593.11" fill="#233960"/>
+<rect x="678" y="559" width="306" height="82" rx="7" ry="7" fill="#f4f6fb" stroke="#233960" stroke-width="2"/>
+<text x="831" y="609" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#233960" xml:space="preserve">线程组待处理信号</text>
+<text x="1086" y="578" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#233960" xml:space="preserve">未屏蔽</text>
+<line x1="1004" y1="600" x2="1158.0" y2="600.0" stroke="#233960" stroke-width="3"/>
+<polygon points="1170,600 1157.00,606.89 1157.00,593.11" fill="#233960"/>
+<text x="1280" y="581" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#142343" xml:space="preserve">接收线程</text>
+<text x="1280" y="624" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">调用处理函数</text>
+<text x="831" y="688" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" xml:space="preserve">以进程定向的普通信号为例，接收方已安装处理函数。</text>
+</g>
+</svg>

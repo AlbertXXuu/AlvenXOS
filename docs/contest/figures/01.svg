@@ -1,0 +1,153 @@
+<svg width="1440" height="810" viewBox="0 0 1440 810" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="t01 d01">
+<title id="t01">AlvenXOS 内核整体架构</title><desc id="d01">两种架构共同支持 glibc、musl 用户程序。架构入口统一为 Linux 系统调用分派。七个子系统按职责并列，下接 ArceOS 和 QEMU virt。</desc>
+<rect x="0" y="0" width="1440" height="810" rx="0" fill="#ffffff" stroke="none" stroke-width="1.6"/>
+<g id="heading">
+<text xml:space="preserve" x="48" y="65" font-size="36" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="start">AlvenXOS 内核整体架构</text>
+<text xml:space="preserve" x="1392" y="60" font-size="22" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="end">AlvenXOS   /   01</text>
+<path d="M48 94L1392 94" fill="none" stroke="#dce3f3" stroke-linejoin="round" stroke-width="2"/>
+</g>
+<g id="user">
+<rect x="48" y="113" width="1166" height="49" rx="8" fill="#f6f8fc" stroke="#bac7e2" stroke-width="1.6"/>
+<text xml:space="preserve" x="631.0" y="146.95" font-size="27" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="middle">Linux ELF 程序与测试套件     ·     glibc  /  musl</text>
+<text xml:space="preserve" x="1244" y="146" font-size="24" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="start">用户空间</text>
+<path d="M48 178L1392 178" fill="none" stroke="#93a4c8" stroke-linejoin="round" stroke-width="1.7" stroke-dasharray="9 8"/>
+</g>
+<g id="abi">
+<rect x="48" y="194" width="1166" height="54" rx="8" fill="#eef4ff" stroke="#93acea" stroke-width="1.6"/>
+<text xml:space="preserve" x="631.0" y="230.45" font-size="27" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="middle">Linux ABI      /      syscall_dispatch      /      用户地址检查与错误码转换</text>
+<text xml:space="preserve" x="1244" y="230" font-size="24" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="start">兼容层</text>
+<path d="M127 265L1135 265" fill="none" stroke="#728bd0" stroke-linejoin="round" stroke-width="2"/>
+<path d="M631 248L631 265" fill="none" stroke="#728bd0" stroke-linejoin="round" stroke-width="2"/>
+</g>
+<g id="process">
+<path d="M127 265L127 282" fill="none" stroke="#728bd0" stroke-linejoin="round" stroke-width="2"/>
+<circle cx="127" cy="265" r="3.5" fill="#3156c9"/>
+<rect x="48" y="281" width="158" height="231" rx="9" fill="#eef4ff" stroke="#93acea" stroke-width="1.8"/>
+<text xml:space="preserve" x="127" y="317" font-size="26" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="middle">进程与线程</text>
+<rect x="57" y="331" width="140" height="37" rx="5" fill="#ffffff" stroke="#93acea" stroke-width="1"/>
+<text xml:space="preserve" x="127" y="358" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">fork / clone</text>
+<rect x="57" y="374" width="140" height="37" rx="5" fill="#ffffff" stroke="#93acea" stroke-width="1"/>
+<text xml:space="preserve" x="127" y="401" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">exec / wait</text>
+<rect x="57" y="417" width="140" height="37" rx="5" fill="#ffffff" stroke="#93acea" stroke-width="1"/>
+<text xml:space="preserve" x="127" y="444" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">线程组</text>
+<rect x="57" y="460" width="140" height="37" rx="5" fill="#ffffff" stroke="#93acea" stroke-width="1"/>
+<text xml:space="preserve" x="127" y="487" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">陷入现场</text>
+</g>
+<g id="scheduler">
+<path d="M295 265L295 282" fill="none" stroke="#728bd0" stroke-linejoin="round" stroke-width="2"/>
+<circle cx="295" cy="265" r="3.5" fill="#6545b8"/>
+<rect x="216" y="281" width="158" height="231" rx="9" fill="#f4f1ff" stroke="#ad9ce1" stroke-width="1.8"/>
+<text xml:space="preserve" x="295" y="317" font-size="26" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#6545b8" text-anchor="middle">任务调度</text>
+<rect x="225" y="331" width="140" height="37" rx="5" fill="#ffffff" stroke="#ad9ce1" stroke-width="1"/>
+<text xml:space="preserve" x="295" y="358" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">CFS</text>
+<rect x="225" y="374" width="140" height="37" rx="5" fill="#ffffff" stroke="#ad9ce1" stroke-width="1"/>
+<text xml:space="preserve" x="295" y="401" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">就绪队列</text>
+<rect x="225" y="417" width="140" height="37" rx="5" fill="#ffffff" stroke="#ad9ce1" stroke-width="1"/>
+<text xml:space="preserve" x="295" y="444" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">抢占</text>
+<rect x="225" y="460" width="140" height="37" rx="5" fill="#ffffff" stroke="#ad9ce1" stroke-width="1"/>
+<text xml:space="preserve" x="295" y="487" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">按期唤醒</text>
+</g>
+<g id="memory">
+<path d="M463 265L463 282" fill="none" stroke="#728bd0" stroke-linejoin="round" stroke-width="2"/>
+<circle cx="463" cy="265" r="3.5" fill="#3156c9"/>
+<rect x="384" y="281" width="158" height="231" rx="9" fill="#eef4ff" stroke="#93acea" stroke-width="1.8"/>
+<text xml:space="preserve" x="463" y="317" font-size="26" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="middle">虚拟内存</text>
+<rect x="393" y="331" width="140" height="37" rx="5" fill="#ffffff" stroke="#93acea" stroke-width="1"/>
+<text xml:space="preserve" x="463" y="358" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">地址空间</text>
+<rect x="393" y="374" width="140" height="37" rx="5" fill="#ffffff" stroke="#93acea" stroke-width="1"/>
+<text xml:space="preserve" x="463" y="401" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">页表映射</text>
+<rect x="393" y="417" width="140" height="37" rx="5" fill="#ffffff" stroke="#93acea" stroke-width="1"/>
+<text xml:space="preserve" x="463" y="444" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">缺页处理</text>
+<rect x="393" y="460" width="140" height="37" rx="5" fill="#ffffff" stroke="#93acea" stroke-width="1"/>
+<text xml:space="preserve" x="463" y="487" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">写时复制</text>
+</g>
+<g id="ipc">
+<path d="M631 265L631 282" fill="none" stroke="#728bd0" stroke-linejoin="round" stroke-width="2"/>
+<circle cx="631" cy="265" r="3.5" fill="#435578"/>
+<rect x="552" y="281" width="158" height="231" rx="9" fill="#f6f8fc" stroke="#bac7e2" stroke-width="1.8"/>
+<text xml:space="preserve" x="631" y="317" font-size="26" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="middle">进程间通信</text>
+<rect x="561" y="331" width="140" height="37" rx="5" fill="#ffffff" stroke="#bac7e2" stroke-width="1"/>
+<text xml:space="preserve" x="631" y="358" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">信号</text>
+<rect x="561" y="374" width="140" height="37" rx="5" fill="#ffffff" stroke="#bac7e2" stroke-width="1"/>
+<text xml:space="preserve" x="631" y="401" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">管道</text>
+<rect x="561" y="417" width="140" height="37" rx="5" fill="#ffffff" stroke="#bac7e2" stroke-width="1"/>
+<text xml:space="preserve" x="631" y="444" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">共享内存</text>
+<rect x="561" y="460" width="140" height="37" rx="5" fill="#ffffff" stroke="#bac7e2" stroke-width="1"/>
+<text xml:space="preserve" x="631" y="487" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">消息队列</text>
+</g>
+<g id="filesystem">
+<path d="M799 265L799 282" fill="none" stroke="#728bd0" stroke-linejoin="round" stroke-width="2"/>
+<circle cx="799" cy="265" r="3.5" fill="#6545b8"/>
+<rect x="720" y="281" width="158" height="231" rx="9" fill="#f4f1ff" stroke="#ad9ce1" stroke-width="1.8"/>
+<text xml:space="preserve" x="799" y="317" font-size="26" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#6545b8" text-anchor="middle">文件系统</text>
+<rect x="729" y="331" width="140" height="37" rx="5" fill="#ffffff" stroke="#ad9ce1" stroke-width="1"/>
+<text xml:space="preserve" x="799" y="358" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">描述符表</text>
+<rect x="729" y="374" width="140" height="37" rx="5" fill="#ffffff" stroke="#ad9ce1" stroke-width="1"/>
+<text xml:space="preserve" x="799" y="401" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">EXT4</text>
+<rect x="729" y="417" width="140" height="37" rx="5" fill="#ffffff" stroke="#ad9ce1" stroke-width="1"/>
+<text xml:space="preserve" x="799" y="444" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">内存文件</text>
+<rect x="729" y="460" width="140" height="37" rx="5" fill="#ffffff" stroke="#ad9ce1" stroke-width="1"/>
+<text xml:space="preserve" x="799" y="487" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">procfs</text>
+</g>
+<g id="device">
+<path d="M967 265L967 282" fill="none" stroke="#728bd0" stroke-linejoin="round" stroke-width="2"/>
+<circle cx="967" cy="265" r="3.5" fill="#3156c9"/>
+<rect x="888" y="281" width="158" height="231" rx="9" fill="#eef4ff" stroke="#93acea" stroke-width="1.8"/>
+<text xml:space="preserve" x="967" y="317" font-size="26" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="middle">设备驱动</text>
+<rect x="897" y="331" width="140" height="37" rx="5" fill="#ffffff" stroke="#93acea" stroke-width="1"/>
+<text xml:space="preserve" x="967" y="358" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">块设备</text>
+<rect x="897" y="374" width="140" height="37" rx="5" fill="#ffffff" stroke="#93acea" stroke-width="1"/>
+<text xml:space="preserve" x="967" y="401" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">网卡</text>
+<rect x="897" y="417" width="140" height="37" rx="5" fill="#ffffff" stroke="#93acea" stroke-width="1"/>
+<text xml:space="preserve" x="967" y="444" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">串口</text>
+<rect x="897" y="460" width="140" height="37" rx="5" fill="#ffffff" stroke="#93acea" stroke-width="1"/>
+<text xml:space="preserve" x="967" y="487" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">中断分发</text>
+</g>
+<g id="network">
+<path d="M1135 265L1135 282" fill="none" stroke="#728bd0" stroke-linejoin="round" stroke-width="2"/>
+<circle cx="1135" cy="265" r="3.5" fill="#6545b8"/>
+<rect x="1056" y="281" width="158" height="231" rx="9" fill="#f4f1ff" stroke="#ad9ce1" stroke-width="1.8"/>
+<text xml:space="preserve" x="1135" y="317" font-size="26" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#6545b8" text-anchor="middle">网络与事件</text>
+<rect x="1065" y="331" width="140" height="37" rx="5" fill="#ffffff" stroke="#ad9ce1" stroke-width="1"/>
+<text xml:space="preserve" x="1135" y="358" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">套接字</text>
+<rect x="1065" y="374" width="140" height="37" rx="5" fill="#ffffff" stroke="#ad9ce1" stroke-width="1"/>
+<text xml:space="preserve" x="1135" y="401" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">TCP / UDP</text>
+<rect x="1065" y="417" width="140" height="37" rx="5" fill="#ffffff" stroke="#ad9ce1" stroke-width="1"/>
+<text xml:space="preserve" x="1135" y="444" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">回环接口</text>
+<rect x="1065" y="460" width="140" height="37" rx="5" fill="#ffffff" stroke="#ad9ce1" stroke-width="1"/>
+<text xml:space="preserve" x="1135" y="487" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">epoll</text>
+</g>
+<text xml:space="preserve" x="1244" y="404" font-size="24" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="start">核心子系统</text>
+<g id="arceos">
+<rect x="48" y="532" width="1166" height="49" rx="8" fill="#f6f8fc" stroke="#bac7e2" stroke-width="1.6"/>
+<text xml:space="preserve" x="631.0" y="565.6" font-size="26" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="middle">axtask     /     axmm     /     axdriver     /     axnet  +  smoltcp     /     axhal</text>
+<text xml:space="preserve" x="1244" y="565" font-size="24" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="start">基础组件</text>
+</g>
+<g id="platform">
+<rect x="48" y="595" width="561" height="51" rx="8" fill="#eef4ff" stroke="#93acea" stroke-width="1.6"/>
+<text xml:space="preserve" x="328.5" y="628.9" font-size="24" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="middle">RISC-V 64     ·     ecall     ·     MMIO / PLIC</text>
+<rect x="623" y="595" width="591" height="51" rx="8" fill="#f4f1ff" stroke="#ad9ce1" stroke-width="1.6"/>
+<text xml:space="preserve" x="918.5" y="628.9" font-size="24" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#6545b8" text-anchor="middle">LoongArch64     ·     syscall     ·     PCI / ExtIOI</text>
+<text xml:space="preserve" x="1244" y="629" font-size="24" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="start">架构适配</text>
+<path d="M48 660L1392 660" fill="none" stroke="#93a4c8" stroke-linejoin="round" stroke-width="1.7" stroke-dasharray="9 8"/>
+</g>
+<g id="hardware">
+<rect x="48" y="675" width="186" height="43" rx="6" fill="#ffffff" stroke="#a8b7d6" stroke-width="1.5"/>
+<text xml:space="preserve" x="141" y="705" font-size="24" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">CPU</text>
+<rect x="244" y="675" width="186" height="43" rx="6" fill="#ffffff" stroke="#a8b7d6" stroke-width="1.5"/>
+<text xml:space="preserve" x="337" y="705" font-size="24" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">内存</text>
+<rect x="440" y="675" width="186" height="43" rx="6" fill="#ffffff" stroke="#a8b7d6" stroke-width="1.5"/>
+<text xml:space="preserve" x="533" y="705" font-size="24" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">时钟与中断</text>
+<rect x="636" y="675" width="186" height="43" rx="6" fill="#ffffff" stroke="#a8b7d6" stroke-width="1.5"/>
+<text xml:space="preserve" x="729" y="705" font-size="24" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">VirtIO 块盘</text>
+<rect x="832" y="675" width="186" height="43" rx="6" fill="#ffffff" stroke="#a8b7d6" stroke-width="1.5"/>
+<text xml:space="preserve" x="925" y="705" font-size="24" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">VirtIO 网卡</text>
+<rect x="1028" y="675" width="186" height="43" rx="6" fill="#ffffff" stroke="#a8b7d6" stroke-width="1.5"/>
+<text xml:space="preserve" x="1121" y="705" font-size="24" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="middle">串口</text>
+<text xml:space="preserve" x="1244" y="704" font-size="24" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="start">QEMU virt</text>
+</g>
+<g id="conclusion">
+<path d="M48 740L1392 740" fill="none" stroke="#dce3f3" stroke-linejoin="round" stroke-width="2"/>
+<text xml:space="preserve" x="48" y="784" font-size="24" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="start">两种架构各自处理陷入，共用 Linux 接口和资源管理逻辑。ArceOS 提供任务、内存、设备与平台支撑。</text>
+</g>
+</svg>

@@ -1,15 +1,16 @@
 # AlvenXOS
-## [在线阅读华东区域赛设计报告（PDF，167 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/main/docs/contest/design-report.pdf)
-[下载完整报告](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/design-report.pdf?inline=false) · [离线证据包（ZIP）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/AlvenXOS-evidence.zip?inline=false) · [预览答辩稿（43 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/main/docs/contest/defense.pdf) · [下载答辩 PPTX](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/defense.pptx?inline=false) · [配套讲解稿（PDF，28 页）](docs/contest/design-brief.pdf) · [双架构验收](docs/contest/p0/README.md)
+## [阅读华东区域赛设计报告（PDF，167 页）](docs/contest/design-report.pdf)
+[离线证据包（ZIP）](docs/contest/AlvenXOS-evidence.zip) · [预览答辩稿（43 页）](docs/contest/defense.pdf) · [可编辑答辩稿（PPTX）](docs/contest/defense.pptx) · [配套讲解稿（PDF，28 页）](docs/contest/design-brief.pdf) · [双架构验收](docs/contest/p0/README.md)
 
-<img src="docs/contest/assets/AlvenXOS-icon.png" alt="AlvenXOS" width="80" align="right"> AlvenXOS 面向操作系统设计赛的内核实现方向，支持 RV64 与 LoongArch64。ArceOS 提供平台初始化、页表、调度和 VirtIO 支撑，`compat/oscomp-runner` 负责装载用户 ELF、适配 Linux ABI，并实现进程管理和 I/O。 [报告导读、实验索引与图标](docs/contest/README.md)
+<img src="docs/contest/assets/AlvenXOS-icon.png" alt="AlvenXOS" width="80" align="right"> AlvenXOS 面向操作系统设计赛的内核实现方向，支持 RV64 与 LoongArch64。ArceOS 提供平台初始化、页表、调度和 VirtIO 支撑，`compat/oscomp-runner` 负责装载用户 ELF、适配 Linux ABI，并实现进程管理和 I/O。 [报告导读与实验索引](docs/contest/README.md) · [12 张技术图与答辩页码](docs/contest/figures/README.md)
+
+[![AlvenXOS 内核整体架构，七个子系统与 RISC-V 64、LoongArch64 两条平台路径](docs/contest/figures/01.svg)](docs/contest/figures/01.svg)
 
 **双架构验收通过。** 首批使用[实测源码 `8c7db19`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/8c7db1957dd056c141322cb84e442fb6de1c8753) 在 QEMU 10.0.2 上按架构各冷启动一次，均为单核、1 GiB。两种架构的 glibc 和 musl 各完成 basic 32/32、定向 LTP 5/5、netperf 5/5。152 次清场均零残留，两个 netperf 会话各需终止一个后台任务。两次宿主退出均为 0，终场均只余 init。[脚本复跑](docs/contest/p0/rebuild/runs.tsv)重新构建后四组再次通过，仅龙芯 glibc 的 netperf 需要补杀一个后台任务。
 
 **离线复核。** 解压证据包后，在 `AlvenXOS-evidence` 目录执行 `python3 -B verify.py`（Python 3.10 及以上）。如已检出完整仓库，按[实测附录](docs/contest/appendix.md)复核两批记录、历史实验及校验程序。实际启动所需的两份测试盘和工具链见[复现说明](docs/contest/p0/README.md)。
 
 ## 从启动到用户态
-
 RV64 通过 OpenSBI 进入内核。LoongArch64 使用 RAM 跳板进入内核。ArceOS 初始化内存、设备和调度后，runner 经 VirtIO 块设备读取 EXT4，并通过 ELF 装载器准备地址空间、用户栈与陷入上下文。RV64 的 `ecall` 和 LoongArch64 的 `syscall` 进入各自的陷入入口，再交给 Linux 系统调用分派。
 
 | 路径 | 实现边界 |
@@ -23,7 +24,6 @@ RV64 通过 OpenSBI 进入内核。LoongArch64 使用 RAM 跳板进入内核。A
 AlbertXXuu 负责 VFS、设备驱动与网络。进程、龙芯适配及内存分工与待核事项见[配套讲解稿第 11 章](docs/contest/design-report.md)。
 
 ## 仓库入口与构建
-
 | 路径 | 内容 |
 | --- | --- |
 | [Makefile](Makefile)、[平台配置](platconfig/)、[Rust 工具链](rust-toolchain.toml) | 根目录是构建入口。平台配置定义 RV64 和 LoongArch64 的内存、CPU 和设备布局。 |

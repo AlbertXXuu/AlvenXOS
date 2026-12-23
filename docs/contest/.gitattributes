@@ -15,3 +15,4 @@ assets/*.png binary
 assets/*.svg text eol=lf
 report/*.py text eol=lf
 report/*.json text eol=lf
+figures/*.svg -text

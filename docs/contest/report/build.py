@@ -13,6 +13,8 @@ from reportlab.lib.utils import ImageReader
 from functools import lru_cache
 from pypdf import PdfReader
 
+from vector_figures import draw_figure
+
 HERE = Path(__file__).resolve().parent
 root = HERE.parent
 repo = root.parents[1]
@@ -900,18 +902,20 @@ def codesplit(st, maxw, z):
     return lines
 
 
-def sample(n):
+def sample(n, caption=None, end=None):
     path, refs, pairs, top = CODE[n]
     special = top > 400
     dest = BASE + path + "#L" + refs.replace("–", "-")
-    caption = 482 if special else 383
+    if caption is None:
+        caption = 482 if special else 383
     a = put(L, caption, "源码", 10.3, "CB", B)
     put(L + a + 11, caption, "/", 10, "CN", S)
     outbound(
         L + a + 28, caption, path + "    L" + refs.replace("–", "-"), dest, 451, DG, 9.6, "Mono"
     )
-    y = 495 if special else 396
-    end = 624 if special else 598
+    y = caption + 13
+    if end is None:
+        end = 624 if special else 598
     ht = end - y
     box(L, y, 507, ht, "111F40", 4)
     rule(82, y + 10, 82, end - 10, "35466E", 0.5)
@@ -934,6 +938,7 @@ def sample(n):
             box(83, yy0 - 0.84 * dy, 467, dy, "223966")
             box(L, yy0 - 0.84 * dy, 2, dy, "95ABFF")
         if ix != "":
+            target = BASE + path + "#L" + str(ix)
             put(
                 74,
                 yy0,
@@ -942,8 +947,11 @@ def sample(n):
                 "Mono",
                 "B2BED9",
                 "r",
-                dest=BASE + path + "#L" + str(ix),
+                dest=None if n in FIGURES else target,
             )
+            if n in FIGURES:
+                # Bound each link by its own row, even on tightly spaced code.
+                link(L + 2, yy0 - 0.80 * dy, 80, yy0 + 0.18 * dy, target)
         synline(93, yy0, src, z, hot)
 
 
@@ -997,7 +1005,10 @@ def diagram(n):
     else:
         vector(n, 206, 370, dy=-3)
         labels = "关系与时序"
-    # The figure heading doubles as an orientation cue, beside related sections.
+    related_diagram(no, 197)
+
+
+def related_diagram(no, baseline):
     related = {
         0: (8, "总体架构"),
         1: (11, "阅读方法"),
@@ -1012,10 +1023,79 @@ def diagram(n):
         11: (155, "版本沿革"),
     }
     target, lab = related.get(int(no.split(".")[0]), (11, "阅读方法"))
-    put(R, 197, lab + "    /    " + str(target).zfill(3), 9.35, "CN", DG, "r", dest=target)
+    put(R, baseline, lab + "    /    " + str(target).zfill(3), 9.35, "CN", DG, "r", dest=target)
+
+
+# Match report pages to the SVG numbers shared with the slides and README.
+FIGURES = {
+    8: 1, 105: 2, 25: 3, 30: 4, 46: 5, 68: 6, 72: 7, 96: 8,
+    117: 9, 129: 10, 52: 11, 152: 12,
+}
+
+
+def place_figure(n, top=154):
+    source = root / "figures" / f"{FIGURES[n]:02}.svg"
+    draw_figure(c, source, L, top, R - L, H)
+
+
+def illustrated_code(n):
+    place_figure(n)
+    caption = 477
+    original_cap = 627
+    if n == 30:
+        # The diagram highlights 1 ms. Preserve the other three rows of the
+        # former excerpt as well. Page 31 carries the full seven-bin table.
+        put(L, 478, "B / C 中位数（ms）", 9.4, "CB", DG)
+        for x, value in (
+            (140, "5 ms × 300     9.994 / 5.234"),
+            (274, "10 ms × 100     20.020 / 10.229"),
+            (417, "100 ms × 10     100.356 / 100.241"),
+        ):
+            put(x, 478, value, 9.3, "CN", I, limit=134)
+        caption = 503
+        original_cap = 651
+    elif n == 152:
+        put(L, 478, "首批清场信号按排队的 SIGKILL 数量统计。网络项记录测点，退出和清场以脚本为单位。", 10.1, "CN", DG, limit=506)
+        caption = 503
+        original_cap = 651
+    else:
+        related_diagram(parts(n)[0], caption)
+    sample(n, caption=caption, end=634)
+    h3(body(n, original_cap - 1, original_cap + 1), 659)
+    text = body(n, original_cap + 4, 755)
+    # Retain details unique to the smaller diagrams which these SVGs replace.
+    lead = {
+        46: "alloc 持有物理帧，linear 直接映射，二者的释放责任不同。共享页与全局零页还需区分写入语义。",
+        52: "若从距页尾 16 字节处传输 48 字节，内核先固定本页并提交 16 字节，再固定下一页并提交 32 字节。",
+        72: "定位区段时还需识别空洞，预读窗口不能越过设备末尾。",
+        96: "已标记删除的共享段 S 在 A 分离后仍供 B 使用，直至 B 解除最后一次挂接。",
+        105: "可重启等待保存原 PC 和参数，按信号处置决定是否重启。普通错误以 −4095 至 −1 表示。",
+        117: "外部帧从设备进入，本机回环帧走内存队列。接收端用 prefer_loopback 交替考虑两种来源。",
+        129: "平台配置提供基址和长度，匹配的驱动将设备注册到设备集合，再交上层初始化。",
+    }
+    end = para(lead.get(n, "") + text, L, 684, 507, 60 if n != 68 else 43, 11.35, 18.3)
+    assert end < (732 if n == 68 else 751), (n, end)
+
+
+def overview():
+    place_figure(8, 174)
+    h3("从资源入口追踪内核对象", 521)
+    for index, (entry, objects, modules) in enumerate((
+        ("PCB 与线程组", "任务、寄存器现场与定时器", "axtask"),
+        ("地址空间", "页表与物理帧", "axmm"),
+        ("描述符表", "文件、管道与套接字", "axfs 与 axnet"),
+    )):
+        y = 553 + 30 * index
+        put(L, y, entry, 11.4, "CB", B)
+        put(191, y, objects, 11.4, "CN", I)
+        put(R, y, modules, 11.4, "CN", DG, "r")
+        rule(L, y + 10, R, y + 10, "DCE3F3", 0.7)
+    para(body(8, 660, 730), L, 660, 507, 78, 11.7)
 
 
 def programming(n):
+    if n in FIGURES:
+        return illustrated_code(n)
     top = CODE[n][-1]
     if top == 389:
         diagram(n)
@@ -1178,8 +1258,7 @@ def proof(n):
 
 def other(n):
     if n == 8:
-        vector(n, 170, 657)
-        para(body(n, 660, 730), L, 679, 507, 66, 11.7)
+        overview()
     elif n == 10:
         vector(n, 168, 511)
         h3(body(n, 519, 534), 527)
@@ -1227,7 +1306,7 @@ def page(n):
     if n == 166:
         t = "以下按锁文件、组件清单及随仓源码区分依赖版本和使用范围。许可栏列各组件的上游声明，实际分发还要核对本地改动和所用运行库。"
     if n == 152:
-        t = "首批由两种架构各启动一次 QEMU，每次先运行 glibc 再运行 musl。下表分别统计程序、定向用例和网络测点。两份串口最终都只余 init。同宿主复跑见第 147 页。"
+        t = "首批两种架构各启动一次 QEMU，先运行 glibc，再运行 musl。每组 5 个定向 LTP 用例共记录 36 条 TPASS。两份串口最终都只余 init。同宿主复跑见第 147 页。"
     if n == 153:
         t = "四个运行环境执行相同的五项定向 LTP。先检查每个程序的名称和退出值，再核对实际断言。表中按每个目录统计，每组共 36 条，四组合计 144 条。"
     if n == 11:
