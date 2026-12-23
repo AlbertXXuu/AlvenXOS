@@ -9,3 +9,9 @@ evidence/integration/*.txt text eol=lf
 evidence/integration/*.json text eol=lf
 evidence/integration/*.patch text eol=lf
 evidence/integration/*.c text eol=lf
+design-brief.pdf binary
+AlvenXOS-evidence.zip binary
+assets/*.png binary
+assets/*.svg text eol=lf
+report/*.py text eol=lf
+report/*.json text eol=lf

@@ -1,4 +1,4 @@
-"""Rebuild the paginated Chinese report from design-report.md.
+"""Rebuild the 28-page presentation companion design-brief.pdf from design-report.md.
 
 Python 3.10+, PyMuPDF 1.27.2.3. Run python build_report.py from this
 directory. Uses the local regular and bold Microsoft YaHei fonts on Windows.
@@ -318,7 +318,7 @@ def main():
     doc.set_metadata({'title':chunks[0].splitlines()[0][2:],
                       'author':'AlvenXOS','subject':'华东区域赛 · OS 原理赛道 · 内核实现方向'})
     doc.subset_fonts()
-    doc.save(str(HERE/'design-report.pdf'),garbage=4,deflate=True)
+    doc.save(str(HERE/'design-brief.pdf'),garbage=4,deflate=True)
     doc.close()
 
 

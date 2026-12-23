@@ -1,6 +1,6 @@
 # AlvenXOS 实测附录与历史证据索引
 
-[设计报告 PDF](design-report.pdf) · [可编辑正文](design-report.md) · [当前验收](p0/README.md) · [运行清单](p0/runs.tsv) · [当前复核程序](p0/verify.py)
+[完整设计报告（167 页）](design-report.pdf) · [离线证据包](AlvenXOS-evidence.zip) · [答辩讲解稿（28 页）](design-brief.pdf) · [讲解稿正文](design-report.md) · [当前验收](p0/README.md) · [运行清单](p0/runs.tsv) · [当前复核程序](p0/verify.py)
 
 ## 从哪一批数据查起
 
@@ -10,12 +10,12 @@
 | **12 月 21 日联调** | [12 份记录](evidence/integration/README.md)分为 5 轮龙芯网络与 7 轮 RV64 EXT4 探针。前者比较 D、N、E，后者比较 N、E。该批 E 的龙芯测试只选了 basic 和 netperf。 |
 | **早期回归和应用专项** | [17 批清单](evidence/runs.tsv)与[三份摘录](evidence/excerpts.tsv)分别定位完整串口与选段。D 的 RV64 取自[同一轮 LTP 和网络](evidence/rv-ltp-net.txt)，龙芯的[五项 LTP](evidence/la-ltp.txt)与[网络](evidence/la-net.txt)使用不同内核。A 的 Git 专项见[应用与转储](evidence/applications.txt)。 |
 
-**阅读编号。** 当前正文第 1–9 章介绍模块，第 10 章给出实测与复现，第 11 章说明来源、分工与 AI 使用，第 12 章总结。为保留历史索引，以下沿用附录第 8、9 章编号。涉及旧版第 1–7 章的图、表和脚本均指 [4528038 历史正文](review-4528038.md)，[当时的 PDF](history/design-report-4528038.pdf)按原件归档。旧稿中的分支、截止时间及“已发布主线”描述限于当时。
+**阅读编号。** 完整报告第 147 页给出复现入口，第 152–154 页汇总定向验收，第 166–167 页说明来源和许可。配套的 28 页讲解稿第 1–9 章介绍模块，第 10 章给出实测与复现，第 11 章说明来源、分工与 AI 使用，第 12 章总结。为保留历史索引，以下沿用附录第 8、9 章编号。涉及旧版第 1–7 章的图、表和脚本均指 [4528038 历史正文](review-4528038.md)，[当时的 PDF](history/design-report-4528038.pdf)按原件归档。旧稿中的分支、截止时间及“已发布主线”描述限于当时。
 
-在完整仓库根目录使用 Python 3.10 或更高版本。第一条命令核对本次验收，后两条分别核对历史归档、运行历史校验程序的反例。均无需启动来宾。
-
+在完整仓库根目录使用 Python 3.10 或更高版本。前两条命令分别核对首批和复跑记录，后两条核对历史归档并执行校验程序的回归测试。均无需启动来宾。
 ```bash
 python3 -B docs/contest/p0/verify.py
+python3 -B docs/contest/p0/verify.py --rebuild
 python3 -B docs/contest/verify_evidence.py
 python3 -B docs/contest/test_verifier.py -v
 ```
@@ -31,18 +31,18 @@ python3 -B docs/contest/test_verifier.py -v
 | 交付内容 | 在收件版本中查什么 |
 |---|---|
 | 完整工程与环境 | 从[工程说明](../../README.md)进入 `arceos/` 和 `compat/` 源码、[构建目标](../../Makefile)、[编译脚本](../../compat/tools/build_runner.sh)及[本批环境与命令](p0/README.md)。 |
-| 设计与答辩 | 打开[设计报告](design-report.pdf)，用[可编辑正文](design-report.md)查阅源码和证据。对照[答辩稿](defense.pptx)中的版本、图表和复现步骤。 |
+| 设计与答辩 | 打开[完整报告](design-report.pdf)查看代码和实验。按[讲解稿](design-brief.pdf)的章节编号查阅[答辩稿](defense.pptx)中的版本、图表和复现步骤。 |
 | 过程与验收 | 从[代码历史](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commits/8c7db1957dd056c141322cb84e442fb6de1c8753)和[运行清单](p0/runs.tsv)核对提交、内核、镜像与各组结果，再按下表追溯关键变化。 |
 
 组长从登记的项目入口，以符合赛方要求的读者权限检查首页、源码、文档、复核程序及串口能否访问。记录实际收件提交、下载的 PDF 摘要、核验时间和平台回执。内核提交用于复现实验，含阅读版的交付提交用于核对 PDF。两者分别记录。
 
-**来源与许可。** 按历史稿采用的《2026 全国大学生计算机系统能力大赛操作系统设计赛华东区域赛技术方案》（文件名后缀 1010，第 1 页），首版应标注所依据的作品，在复制处说明来源，设计文档和答辩稿分章说明基础版本、使用目的、授权与增量。方案对作品文档提出 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 要求。三位成员须逐项核对已有许可证、本人增量、项目整体许可及文档授权，按当前正文第 11 章和实际授权记录确认。
+**来源与许可。** 按历史稿采用的《2026 全国大学生计算机系统能力大赛操作系统设计赛华东区域赛技术方案》（文件名后缀 1010，第 1 页），首版应标注所依据的作品，在复制处说明来源，设计文档和答辩稿分章说明基础版本、使用目的、授权与增量。方案对作品文档提出 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 要求。三位成员须逐项核对已有许可证、本人增量、项目整体许可及文档授权，按完整报告第 12 章、讲解稿第 11 章和实际授权记录确认。
 
 #### 从第一次运行到双架构复核
 
 | 阶段 | 能回查的变化与未决问题 |
 |---|---|
-| 11 月 25 日，起点 `32cff5e` | [当日进展](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/3f5003c3a89a2277bc477f742595110aa29673b8/docs/DAILY_PROGRESS.md#L5-14)记录 RV64 glibc 基础组两次各 32/32，也记下管道退出释放 30 秒超时和 cyclictest 宿主 124。[当时的分工](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/3f5003c3a89a2277bc477f742595110aa29673b8/docs/TEAM_ROLES.md#L7-18)只用于理解起步阶段。当前职责见新版正文第 11 章，空白模板不计为实测。 |
+| 11 月 25 日，起点 `32cff5e` | [当日进展](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/3f5003c3a89a2277bc477f742595110aa29673b8/docs/DAILY_PROGRESS.md#L5-14)记录 RV64 glibc 基础组两次各 32/32，也记下管道退出释放 30 秒超时和 cyclictest 宿主 124。[当时的分工](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/3f5003c3a89a2277bc477f742595110aa29673b8/docs/TEAM_ROLES.md#L7-18)只用于理解起步阶段。当前职责见讲解稿第 11 章，空白模板不计为实测。 |
 | 合并内存与 I/O | [集成说明 e3040ac](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/e3040ac016e6d48212b91a4075ebac7e24c22c6b)列出两份输入快照和管道退出时先读到 EOF、随后回收一次的记录。该阶段 basic-glibc 为 31/32，不能沿用前次满项结果。 |
 | 等待与转储 | [等待事件 ee1184f](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/ee1184ff25bd127e8785c832f7b2233d45c35c78)让普通退出可见。[RV64 转储 f879a59](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/f879a59b705a8742f7f39e37cd5b333b6dee7e8d)和[龙芯适配 5be8c3c](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/5be8c3c948d458de29b6909b8790e4f0b56e2e5e)分别处理两种目标的转储。 |
 | 组合与回归 | [A 到 D](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/compare/7a031a63638fe072be8279698ebf1f875c5a91f3...ec337ec65654613f74b878e4ce6de443497b25e6)串联制盘、龙芯转储和定时修订。第 9.2 节把 C 的超时、重装后成功与 D 的定向回归分别列出。 |
