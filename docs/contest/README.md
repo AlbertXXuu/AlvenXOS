@@ -1,6 +1,6 @@
 # AlvenXOS 设计报告与实验材料
 
-**[在线阅读完整报告（167 页）](design-report.pdf)** · [下载 PDF](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/design-report.pdf?inline=false) · [下载离线证据包](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/AlvenXOS-evidence.zip?inline=false) · [下载答辩稿（30 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/defense.pptx?inline=false)
+**[在线阅读完整报告（167 页）](design-report.pdf)** · [下载 PDF](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/design-report.pdf?inline=false) · [下载离线证据包](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/AlvenXOS-evidence.zip?inline=false) · [预览答辩稿（43 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/main/docs/contest/defense.pdf) · [下载可编辑 PPTX](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/defense.pptx?inline=false)
 
 [![设计报告封面与第 25 页的线程共享条件](assets/AlvenXOS-Design-preview.png)](design-report.pdf)
 
@@ -27,7 +27,8 @@
 
 ## 答辩与维护
 
-- [30 页答辩稿](defense.pptx)与[28 页讲解稿](design-brief.pdf)按相同顺序组织。答辩稿第 24 页所指的第 11 章见[讲解稿正文](design-report.md)，完整报告的组件与许可说明见第 166–167 页。完整报告第 10 章另列 AI 工具使用情况。
+- [答辩演示（43 页）](defense.pdf)与[可编辑 PPTX](defense.pptx)同版。第 7 页概括四项设计，第 8–9 页列源码目录，第 19、22、27 页分别讲解计时、管道与 EXT4 实验，第 39–41 页核对断言、进程清理与复跑。PPTX 每页含讲者备注，页脚对应 [167 页报告](design-report.pdf)的页码。
+- [28 页讲解稿](design-brief.pdf)沿用原有章节顺序，可查阅[讲解稿正文](design-report.md)。完整报告第 10 章说明 AI 工具使用情况，第 166–167 页列出组件与许可。
 - [完整报告排版源码](report/README.md)包含正文、插图、实验表和源码引用。28 页讲解稿由 [build_report.py](build_report.py) 单独生成。[上阶段 52 页原稿](history/design-report-4528038.pdf)及[历史正文](review-4528038.md)保留当时的版本说明。
 - 正式标志为 N2，采用 P6 晚霞渐变。[SVG 矢量母版](assets/AlvenXOS-icon.svg)适用于排版和缩放，[透明 PNG](assets/AlvenXOS-icon.png)为 1024 × 1024 像素，供报告封面和仓库首页使用。
 - [交付文件摘要](SHA256SUMS)覆盖报告、讲解稿、答辩稿、证据包、预览和图标。可在本目录执行 `sha256sum -c SHA256SUMS` 核对完整性。

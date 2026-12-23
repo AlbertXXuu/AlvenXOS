@@ -1,6 +1,6 @@
 # AlvenXOS
 ## [在线阅读华东区域赛设计报告（PDF，167 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/main/docs/contest/design-report.pdf)
-[下载完整报告](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/design-report.pdf?inline=false) · [离线证据包（ZIP）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/AlvenXOS-evidence.zip?inline=false) · [答辩稿（PPTX，30 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/defense.pptx?inline=false) · [配套讲解稿（PDF，28 页）](docs/contest/design-brief.pdf) · [双架构验收](docs/contest/p0/README.md)
+[下载完整报告](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/design-report.pdf?inline=false) · [离线证据包（ZIP）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/AlvenXOS-evidence.zip?inline=false) · [预览答辩稿（43 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/main/docs/contest/defense.pdf) · [下载答辩 PPTX](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/raw/main/docs/contest/defense.pptx?inline=false) · [配套讲解稿（PDF，28 页）](docs/contest/design-brief.pdf) · [双架构验收](docs/contest/p0/README.md)
 
 <img src="docs/contest/assets/AlvenXOS-icon.png" alt="AlvenXOS" width="80" align="right"> AlvenXOS 面向操作系统设计赛的内核实现方向，支持 RV64 与 LoongArch64。ArceOS 提供平台初始化、页表、调度和 VirtIO 支撑，`compat/oscomp-runner` 负责装载用户 ELF、适配 Linux ABI，并实现进程管理和 I/O。 [报告导读、实验索引与图标](docs/contest/README.md)
 

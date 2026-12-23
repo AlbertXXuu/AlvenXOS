@@ -31,7 +31,7 @@ python3 -B docs/contest/test_verifier.py -v
 | 交付内容 | 在收件版本中查什么 |
 |---|---|
 | 完整工程与环境 | 从[工程说明](../../README.md)进入 `arceos/` 和 `compat/` 源码、[构建目标](../../Makefile)、[编译脚本](../../compat/tools/build_runner.sh)及[本批环境与命令](p0/README.md)。 |
-| 设计与答辩 | 打开[完整报告](design-report.pdf)查看代码和实验。按[讲解稿](design-brief.pdf)的章节编号查阅[答辩稿](defense.pptx)中的版本、图表和复现步骤。 |
+| 设计与答辩 | [答辩预览](defense.pdf)与[可编辑答辩稿](defense.pptx)按页脚对应[完整报告](design-report.pdf)。第 8–9 页列源码目录，第 39–41 页列验收与复核步骤。[讲解稿](design-brief.pdf)单独按章节组织。 |
 | 过程与验收 | 从[代码历史](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commits/8c7db1957dd056c141322cb84e442fb6de1c8753)和[运行清单](p0/runs.tsv)核对提交、内核、镜像与各组结果，再按下表追溯关键变化。 |
 
 组长从登记的项目入口，以符合赛方要求的读者权限检查首页、源码、文档、复核程序及串口能否访问。记录实际收件提交、下载的 PDF 摘要、核验时间和平台回执。内核提交用于复现实验，含阅读版的交付提交用于核对 PDF。两者分别记录。
