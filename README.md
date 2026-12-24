@@ -27,7 +27,7 @@ AlvenXOS 是杭州电子科技大学团队基于 Rust 和 ArceOS 开发的双架
 
 ## 运行方式概览
 
-[验收结果](#验收结果) · [模块性能](#内核设计与性能分析) · [开发历程](#开发历程) · [项目人员](#项目人员) · [目录结构](#目录结构)
+[验收结果](#验收结果) · [模块性能](#内核设计与性能分析) · [开发历程](#开发历程) · [项目人员](#项目人员) · [目录结构](#目录结构) · [参考项目](#参考项目) · [许可证](#许可证)
 
 要启动内核，请在 Linux 或 WSL2 中克隆本仓库，在仓库根目录完成构建，再为目标架构准备测试盘副本。
 
@@ -218,8 +218,6 @@ python3 -B docs/contest/p0/verify.py --rebuild
 | 方凯新 | 地址空间、物理页管理与内存回收 |
 | 徐栋锋 | 文件系统、设备驱动、网络与集成验收 |
 
-项目基于 [ArceOS](arceos/)，使用 axplat、smoltcp、[ext4-view](compat/ext4_view/)、[virtio-drivers](compat/virtio-drivers/) 和 [fatfs](compat/vendor/fatfs/) 等组件。依赖版本见 [ArceOS 锁文件](arceos/Cargo.lock)和 [runner 锁文件](compat/oscomp-runner/Cargo.lock)，各组件遵循其原有许可。
-
 ## 目录结构
 
 ```text
@@ -249,3 +247,35 @@ AlvenXOS/                         # 双架构内核项目
 ├── docs/contest/                 # 设计报告、答辩稿与实验记录
 └── tools/                        # 构建环境与文档工具
 ```
+
+## 参考项目
+
+### 内核框架与组件
+
+| 项目 | 在 AlvenXOS 中的用途 |
+| --- | --- |
+| [ArceOS](https://github.com/arceos-org/arceos) 与 [axplat](https://github.com/arceos-org/axplat_crates) | 提供平台启动、硬件抽象、任务调度和地址空间管理框架。团队在此基础上扩展了每核定时唤醒与页面管理。 |
+| [ext4-view](https://github.com/nicholasbishop/ext4-view-rs) | 读取只读 EXT4 根盘。仓内版本扩展了元数据访问与文件区段定位。 |
+| [rsext4](https://github.com/Starry-OS/rsext4) 与 [rust-fatfs](https://github.com/rafalh/rust-fatfs) | 分别用于 EXT2 和 VFAT 文件系统后端。 |
+| [virtio-drivers](https://github.com/rcore-os/virtio-drivers) 与 [smoltcp](https://github.com/smoltcp-rs/smoltcp) | 提供 VirtIO 设备驱动及 TCP/IP 协议栈。 |
+
+### 设计报告参考
+
+团队撰写设计报告时参考了以下项目的公开文档。具体章节和页码见[实测附录第 8.4 节](docs/contest/appendix.md#L81)。
+
+- **架构与执行路径**　[Kairix](https://gitlab.eduxiji.net/educg-group-48535-3229427/T2026181239910993-776/-/blob/fbe3ce550e622265babd347996f92b8abc9dc2fa/Unicus%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)、[HITOS](https://gitlab.eduxiji.net/educg-group-48535-3229427/T2026102139911088-2581/-/blob/284aab00884a779a5d693817c24b62a0d76f8e7b/HITOS%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)、[RocketOS](https://gitlab.eduxiji.net/T202510213995926/oskernel2025-rocketos/-/blob/f8b51fbbf7ea1242391a3bfecc22e7bc47121a9d/docs/RocketOS%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)
+- **文件系统与组件分工**　[KernelX](https://gitlab.eduxiji.net/educg-group-48535-3229427/T2026103369910030-2889/-/blob/12ac84b6401cbddf75ca937ad485f8437cb3dc1d/%E8%AE%BE%E8%AE%A1%E6%96%87%E6%A1%A3.pdf)、[Starry Mix](https://github.com/chyyuu/starry-mix/blob/main/%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)
+- **应用验证、等待行为与时钟实验**　[NoAxiom](https://github.com/NoAxiom/NoAxiom-OS/blob/main/docs/final.pdf)、[NighthawkOS](https://gitlab.eduxiji.net/T202518123995755/oskernel2025-nighthawkos/-/blob/main/NighthawkOS%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)、[OSOSOS](https://gitlab.eduxiji.net/T2026104869910278/oskernel2026-ososos/-/blob/main/docs/%E5%86%B3%E8%B5%9B%E6%96%87%E6%A1%A3.pdf)
+
+## 许可证
+
+AlvenXOS 尚未声明覆盖整个仓库的统一许可证。下表列出主要上游组件各自声明的许可，适用范围见[设计报告第 63 页](docs/contest/design-report.pdf#page=63)和[组件来源清单](docs/contest/review-4528038.md#L868)。
+
+| 组件 | 许可证 |
+| --- | --- |
+| ArceOS、axplat | [GPL-3.0-or-later](arceos/LICENSE.GPLv3) 或 [Apache-2.0](arceos/LICENSE.Apache2) 或 [MulanPSL-2.0](arceos/LICENSE.MulanPSL2) |
+| ext4-view 0.9.3 | [MIT](compat/ext4_view/LICENSE-MIT) 或 [Apache-2.0](compat/ext4_view/LICENSE-APACHE) |
+| rsext4 0.9.2、rust-fatfs 0.4.0 | 分别为 Apache-2.0 和 [MIT](compat/vendor/fatfs/LICENSE.txt) |
+| virtio-drivers 0.13.0、smoltcp 0.12.0 | 分别为 MIT 和 0BSD |
+
+运行库与区域数据的版权及许可说明见 [musl](compat/vendor/musl/README.md)、[glibc locale](compat/vendor/glibc-locale/COPYRIGHT) 和 [libgcc 运行库例外](compat/vendor/libgcc/COPYING.RUNTIME)。报告、答辩稿和演示视频的授权范围由团队另行确认。
