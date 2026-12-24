@@ -23,7 +23,7 @@ AlvenXOS 是杭州电子科技大学团队基于 Rust 和 ArceOS 开发的双架
 
 ## 运行方式概览
 
-[验收结果](#验收结果) · [模块性能](#内核设计与性能分析) · [开发历程](#开发历程) · [项目人员](#项目人员) · [完整目录](#目录结构)
+[验收结果](#验收结果) · [模块性能](#内核设计与性能分析) · [开发历程](#开发历程) · [项目人员](#项目人员) · [目录结构](#目录结构)
 
 要启动内核，请在 Linux 或 WSL2 中克隆本仓库，在仓库根目录完成构建，再为目标架构准备测试盘副本。
 
@@ -62,33 +62,13 @@ FS_IMG=/path/to/sdcard-la.img MEM=1G SMP=1 make run-system arch=loongarch64
 
 [启动脚本](compat/tools/run-system-qemu.sh)将串口输出显示在当前终端。未设置 `FS_IMG` 时，脚本从仓库根目录读取同名测试盘。RV64 经 OpenSBI 启动，LoongArch64 经 RAM 跳板进入内核。两条路径都从 VirtIO 块设备读取用户程序。
 
-默认内核与专项验收内核启用的测例不同。复现下表请按[整机复现说明](docs/contest/p0/README.md)准备镜像并运行专项脚本。`make suite` 使用宿主机的用户态 QEMU，无法验证本内核的启动过程。
+默认内核与专项验收内核启用的测例不同。复现 Basic、定向 LTP 和 Netperf 请按[整机复现说明](docs/contest/p0/README.md)准备镜像并运行专项脚本。`make suite` 使用宿主机的用户态 QEMU，无法验证本内核的启动过程。
 
 ## 验收结果
 
-### 双架构同版验收
-
-[实测版本 8c7db19](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/8c7db1957dd056c141322cb84e442fb6de1c8753) 按架构各冷启动一次，依次运行 glibc 和 musl 程序。点击组合名称可查看原始串口记录。
-
-| 架构与 C 库 | Basic 程序 | 定向 LTP 用例 | Netperf 有效测项 | 清理后残留任务 |
-| --- | ---: | ---: | ---: | ---: |
-| [RV64 · glibc](docs/contest/p0/rv.txt#L161) | 32/32 | 5/5 | 5/5 | 0 |
-| [RV64 · musl](docs/contest/p0/rv.txt#L706) | 32/32 | 5/5 | 5/5 | 0 |
-| [LoongArch64 · glibc](docs/contest/p0/la.txt#L95) | 32/32 | 5/5 | 5/5 | 0 |
-| [LoongArch64 · musl](docs/contest/p0/la.txt#L648) | 32/32 | 5/5 | 5/5 | 0 |
-
-每组 LTP 覆盖 `fork01`、`waitid10`、`clock_nanosleep04`、`setitimer01` 和 `nanosleep01`，共 36 条通过断言，四组合计 144 条。首批共清理 152 次会话，其中两次网络测试由运行器额外终止并回收后台任务。两次启动结束均只剩 `init`。本批仅覆盖所列测例，完整 LTP、多核长稳和实板运行仍待验证。
-
-在完整仓库中执行以下命令即可离线复核。第二条检查重新构建后归档的记录，两条命令都不会启动 QEMU。
-
-```bash
-python3 -B docs/contest/p0/verify.py
-python3 -B docs/contest/p0/verify.py --rebuild
-```
-
 ### RV64 历史整盘验收
 
-[历史版本 7a031a6](docs/contest/review-4528038.md#L554) 在同一次启动中依次执行 glibc 和 musl 各 12 套测试。24 组均到达外层组尾，23 组起止标记完整。下表保留当时的判定，不与上面的双架构结果合并。
+[历史版本 7a031a6](docs/contest/review-4528038.md#L554) 在同一次启动中依次执行 glibc 和 musl 各 12 套测试。24 组均到达外层组尾，23 组起止标记完整。下表保留当时的判定。
 
 | 测试套件 | glibc | musl |
 | --- | --- | --- |
@@ -107,6 +87,19 @@ python3 -B docs/contest/p0/verify.py --rebuild
 
 glibc 的 Netperf 单独复测完成 5 项。UnixBench 在修复测试盘脚本执行权限并补齐排序输入后，两种 C 库的 6 个 SHELL 测项均产生有效样本。原盘结果保留在[串口摘录](docs/contest/evidence/applications.txt)中。
 
+### LoongArch64（龙芯）历史验收
+
+龙芯的移植记录和后续实测采用不同的用例范围。仓库尚无按 RV64 十二套格式拆分的龙芯整盘清单，以下按批次列出可核对的结果。
+
+| 阶段 | 测试范围 | 结果 |
+| --- | --- | --- |
+| [早期移植记录](compat/oscomp-runner/docs/dual-arch.md#L289) | 文档所列全量运行，未按 C 库和套件拆分 | 80 项通过、34 项失败，失败原因未逐项分类 |
+| [基础程序](docs/contest/evidence/la-basic.txt) | `ec337ec`，glibc 与 musl | 各 32/32 |
+| [定向 LTP](docs/contest/evidence/la-ltp.txt) | fork01、waitid10、clock_nanosleep04、setitimer01、nanosleep01 | 两种 C 库各 5/5，独立复建后[三次冷启动](docs/contest/review-4528038.md#L11)均通过 |
+| [网络初测](docs/contest/design-report.md#L409) | `ec337ec`，UDP_STREAM | glibc 和 musl 分别在 260 秒、150 秒后超时 |
+| [网络修复联调](docs/contest/evidence/integration/README.md#L18) | `0adefbc` 与 `8c7db19` 各运行两轮 | 每轮两种 C 库合计 Basic 64/64、Netperf 10/10，终场仅剩 init |
+| [专项验收](docs/contest/p0/la.txt)与[重新构建后复跑](docs/contest/p0/rebuild/la/serial.log) | `8c7db19`，QEMU 10.0.2，单核、1 GiB | 两轮中 glibc、musl 各完成 Basic 32/32、定向 LTP 5/5、Netperf 5/5 |
+
 ### 独立专项验收
 
 | 模块 | 测试内容 | 归档结果 |
@@ -116,13 +109,19 @@ glibc 的 Netperf 单独复测完成 5 项。UnixBench 在修复测试盘脚本�
 | [事件通知](docs/ACCEPTANCE.md#L46) | IPv4 UDP 边沿触发、读空后再次就绪、单次触发重新启用 | 3/3 |
 | [信号与转储](docs/contest/evidence/applications.txt#L186) | LoongArch64 浮点异常后核对 waitid、waitpid 和 ELF 转储 | 信号 8，等待状态 0x88，转储文件 40,960 字节 |
 
-在仓库根目录运行 `python3 -B docs/contest/verify_evidence.py` 可核对历史归档。归档一致性检查保留原实验中的失败与超时。
+在仓库根目录运行以下命令可离线核对归档。脚本检查记录一致性，保留原实验中的失败与超时。
+
+```bash
+python3 -B docs/contest/verify_evidence.py
+python3 -B docs/contest/p0/verify.py
+python3 -B docs/contest/p0/verify.py --rebuild
+```
 
 ## 内核设计与性能分析
 
 ### 调度与定时器 · 睡眠延迟
 
-[每核定时器](arceos/modules/axtask/src/timers.rs)比较下一个调度节拍和最早唤醒期限，按较早者设置中断。下表从首批 [RV64](docs/contest/p0/rv.txt) 和 [LoongArch64](docs/contest/p0/la.txt) 串口提取 `nanosleep01` 的实际睡眠中位数，单位为 ms。
+[每核定时器](arceos/modules/axtask/src/timers.rs)比较下一个调度节拍和最早唤醒期限，按较早者设置中断。下表从 `8c7db19` 首批 [RV64](docs/contest/p0/rv.txt) 和 [LoongArch64](docs/contest/p0/la.txt) 串口提取 `nanosleep01` 的实际睡眠中位数，单位为 ms。
 
 | 请求时间 | 每组样本数 | RV64 glibc | RV64 musl | LoongArch64 glibc | LoongArch64 musl |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -186,12 +185,26 @@ glibc 的 Netperf 单独复测完成 5 项。UnixBench 在修复测试盘脚本�
 
 ## 开发历程
 
-| 时间 | 里程碑 | 关键提交 |
+[![AlvenXOS 从多进程运行时到双架构复测的开发时间线](docs/contest/assets/timeline.svg)](docs/contest/assets/timeline.svg)
+
+<details>
+<summary>查看各阶段的 Git 提交（按提交日期排列）</summary>
+
+| 2026 年 | 阶段 | 关键提交 |
 | --- | --- | --- |
-| 2026 年 11 月 29 日 | 集成稀疏地址空间复制、匿名共享、零页与压缩页回读 | `9bf2827` |
-| 12 月 4 日 | 完成龙芯移植，加入任务子树调度、唤醒补偿分摊与锁定映射迁移 | `099b027` · `a6f24cd` · `e2a7650` |
-| 12 月 14 日 | EXT4 支持按请求区间读取和按 extent 定位，形成双架构验收基线 | `8c7db19` |
-| 12 月 22 日 | 归档四组串口记录，并从新目录重新构建、复跑和核验 | `688946f` · `e7cdcb8` |
+| 11.24 | 多进程运行时 | `32cff5e` |
+| 11.29 | 设备与内存 | `397a903` · `9bf2827` |
+| 11.30 | RV64 集成 | `9d95cc0` |
+| 12.02 | 进程间通信 | `5998f0a` · `f11fbaa` |
+| 12.03 | 进程与文件描述符 | `4415ab1` · `18f6fb2` |
+| 12.04 | 双架构移植 | `099b027` · `a6f24cd` · `e2a7650` |
+| 12.10 | RV64 每核计时 | `6b7fa0e` |
+| 12.16 | 龙芯定时与转储 | `5be8c3c` · `ec337ec` |
+| 12.21 | 网络与磁盘读取 | `cea6115` · `0adefbc` · `8c7db19` |
+| 12.22 | 构建与复测 | `688946f` · `e7cdcb8` |
+| 12.23 | 设计资料发布 | `f8c46a5` · `3ff170b` |
+
+</details>
 
 ## 项目人员
 
@@ -205,958 +218,30 @@ glibc 的 Netperf 单独复测完成 5 项。UnixBench 在修复测试盘脚本�
 
 ## 目录结构
 
-以下按路径展开仓库内全部 781 个 Git 跟踪文件，包含隐藏配置、第三方依赖、测试记录和文档资源。
-
 ```text
-AlvenXOS/
-├── arceos/   # 内核框架
-│   ├── .github/
-│   │   └── workflows/
-│   │       ├── build.yml
-│   │       ├── docs.yml
-│   │       └── test.yml
-│   ├── api/
-│   │   ├── arceos_api/
-│   │   │   ├── src/
-│   │   │   │   ├── imp/
-│   │   │   │   │   ├── display.rs
-│   │   │   │   │   ├── fs.rs
-│   │   │   │   │   ├── mem.rs
-│   │   │   │   │   ├── mod.rs
-│   │   │   │   │   ├── net.rs
-│   │   │   │   │   └── task.rs
-│   │   │   │   ├── lib.rs
-│   │   │   │   └── macros.rs
-│   │   │   └── Cargo.toml
-│   │   ├── arceos_posix_api/
-│   │   │   ├── src/
-│   │   │   │   ├── imp/
-│   │   │   │   │   ├── io_mpx/
-│   │   │   │   │   │   ├── epoll.rs
-│   │   │   │   │   │   ├── mod.rs
-│   │   │   │   │   │   └── select.rs
-│   │   │   │   │   ├── pthread/
-│   │   │   │   │   │   ├── mod.rs
-│   │   │   │   │   │   └── mutex.rs
-│   │   │   │   │   ├── fd_ops.rs
-│   │   │   │   │   ├── fs.rs
-│   │   │   │   │   ├── io.rs
-│   │   │   │   │   ├── mod.rs
-│   │   │   │   │   ├── net.rs
-│   │   │   │   │   ├── pipe.rs
-│   │   │   │   │   ├── resources.rs
-│   │   │   │   │   ├── signal.rs
-│   │   │   │   │   ├── stdio.rs
-│   │   │   │   │   ├── sys.rs
-│   │   │   │   │   ├── task.rs
-│   │   │   │   │   └── time.rs
-│   │   │   │   ├── lib.rs
-│   │   │   │   └── utils.rs
-│   │   │   ├── .gitignore
-│   │   │   ├── Cargo.toml
-│   │   │   ├── build.rs
-│   │   │   └── ctypes.h
-│   │   └── axfeat/
-│   │       ├── src/
-│   │       │   └── lib.rs
-│   │       └── Cargo.toml
-│   ├── configs/
-│   │   ├── custom/
-│   │   │   └── x86_64-pc-oslab.toml
-│   │   ├── defconfig.toml
-│   │   └── dummy.toml
-│   ├── doc/
-│   │   ├── figures/
-│   │   │   ├── ArceOS.svg
-│   │   │   ├── draw_jtag_connected.jpg
-│   │   │   ├── image_jtag_connected.jpg
-│   │   │   ├── phytium_ok.png
-│   │   │   ├── phytium_select_dtb.png
-│   │   │   └── phytium_uart.png
-│   │   ├── README.md
-│   │   ├── build.md
-│   │   ├── grub_boot.md
-│   │   ├── ixgbe.md
-│   │   ├── jtag_debug_in_raspi4.md
-│   │   ├── platform_phytium_pi.md
-│   │   └── platform_raspi4.md
-│   ├── examples/
-│   │   ├── helloworld/
-│   │   │   ├── src/
-│   │   │   │   └── main.rs
-│   │   │   └── Cargo.toml
-│   │   ├── helloworld-c/
-│   │   │   └── main.c
-│   │   ├── helloworld-myplat/
-│   │   │   ├── src/
-│   │   │   │   └── main.rs
-│   │   │   └── Cargo.toml
-│   │   ├── httpclient/
-│   │   │   ├── src/
-│   │   │   │   └── main.rs
-│   │   │   └── Cargo.toml
-│   │   ├── httpclient-c/
-│   │   │   ├── axbuild.mk
-│   │   │   ├── features.txt
-│   │   │   └── httpclient.c
-│   │   ├── httpserver/
-│   │   │   ├── src/
-│   │   │   │   └── main.rs
-│   │   │   └── Cargo.toml
-│   │   ├── httpserver-c/
-│   │   │   ├── axbuild.mk
-│   │   │   ├── features.txt
-│   │   │   └── httpserver.c
-│   │   └── shell/
-│   │       ├── src/
-│   │       │   ├── cmd.rs
-│   │       │   ├── main.rs
-│   │       │   └── ramfs.rs
-│   │       └── Cargo.toml
-│   ├── modules/   # 内核子系统
-│   │   ├── axalloc/
-│   │   │   ├── src/
-│   │   │   │   ├── lib.rs
-│   │   │   │   └── page.rs
-│   │   │   └── Cargo.toml
-│   │   ├── axconfig/
-│   │   │   ├── src/
-│   │   │   │   └── lib.rs
-│   │   │   ├── Cargo.toml
-│   │   │   └── build.rs
-│   │   ├── axdisplay/
-│   │   │   ├── src/
-│   │   │   │   └── lib.rs
-│   │   │   └── Cargo.toml
-│   │   ├── axdma/
-│   │   │   ├── src/
-│   │   │   │   ├── dma.rs
-│   │   │   │   └── lib.rs
-│   │   │   └── Cargo.toml
-│   │   ├── axdriver/
-│   │   │   ├── src/
-│   │   │   │   ├── bus/
-│   │   │   │   │   ├── mmio.rs
-│   │   │   │   │   ├── mod.rs
-│   │   │   │   │   └── pci.rs
-│   │   │   │   ├── structs/
-│   │   │   │   │   ├── dyn.rs
-│   │   │   │   │   ├── mod.rs
-│   │   │   │   │   └── static.rs
-│   │   │   │   ├── drivers.rs
-│   │   │   │   ├── dummy.rs
-│   │   │   │   ├── ixgbe.rs
-│   │   │   │   ├── lib.rs
-│   │   │   │   ├── macros.rs
-│   │   │   │   ├── prelude.rs
-│   │   │   │   └── virtio.rs
-│   │   │   ├── Cargo.toml
-│   │   │   └── build.rs
-│   │   ├── axfs/
-│   │   │   ├── resources/
-│   │   │   │   └── create_test_img.sh
-│   │   │   ├── src/
-│   │   │   │   ├── api/
-│   │   │   │   │   ├── dir.rs
-│   │   │   │   │   ├── file.rs
-│   │   │   │   │   └── mod.rs
-│   │   │   │   ├── fs/
-│   │   │   │   │   ├── fatfs.rs
-│   │   │   │   │   ├── mod.rs
-│   │   │   │   │   └── myfs.rs
-│   │   │   │   ├── dev.rs
-│   │   │   │   ├── fops.rs
-│   │   │   │   ├── lib.rs
-│   │   │   │   ├── mounts.rs
-│   │   │   │   └── root.rs
-│   │   │   ├── tests/
-│   │   │   │   ├── test_common/
-│   │   │   │   │   └── mod.rs
-│   │   │   │   ├── test_fatfs.rs
-│   │   │   │   └── test_ramfs.rs
-│   │   │   └── Cargo.toml
-│   │   ├── axhal/
-│   │   │   ├── src/
-│   │   │   │   ├── dummy.rs
-│   │   │   │   ├── irq.rs
-│   │   │   │   ├── lib.rs
-│   │   │   │   ├── mem.rs
-│   │   │   │   ├── paging.rs
-│   │   │   │   ├── percpu.rs
-│   │   │   │   ├── time.rs
-│   │   │   │   └── tls.rs
-│   │   │   ├── .gitignore
-│   │   │   ├── Cargo.toml
-│   │   │   ├── build.rs
-│   │   │   └── linker.lds.S
-│   │   ├── axipi/
-│   │   │   ├── src/
-│   │   │   │   ├── event.rs
-│   │   │   │   ├── lib.rs
-│   │   │   │   └── queue.rs
-│   │   │   └── Cargo.toml
-│   │   ├── axlog/
-│   │   │   ├── src/
-│   │   │   │   ├── kmsg.rs
-│   │   │   │   └── lib.rs
-│   │   │   └── Cargo.toml
-│   │   ├── axmm/
-│   │   │   ├── src/
-│   │   │   │   ├── backend/
-│   │   │   │   │   ├── alloc.rs
-│   │   │   │   │   ├── compressed.rs
-│   │   │   │   │   ├── linear.rs
-│   │   │   │   │   ├── mod.rs
-│   │   │   │   │   ├── shared.rs
-│   │   │   │   │   └── zero.rs
-│   │   │   │   ├── aspace.rs
-│   │   │   │   ├── cow.rs
-│   │   │   │   └── lib.rs
-│   │   │   └── Cargo.toml
-│   │   ├── axnet/
-│   │   │   ├── src/
-│   │   │   │   ├── smoltcp_impl/
-│   │   │   │   │   ├── addr.rs
-│   │   │   │   │   ├── bench.rs
-│   │   │   │   │   ├── dns.rs
-│   │   │   │   │   ├── listen_table.rs
-│   │   │   │   │   ├── loopback.rs
-│   │   │   │   │   ├── mod.rs
-│   │   │   │   │   ├── tcp.rs
-│   │   │   │   │   └── udp.rs
-│   │   │   │   └── lib.rs
-│   │   │   └── Cargo.toml
-│   │   ├── axns/
-│   │   │   ├── src/
-│   │   │   │   ├── lib.rs
-│   │   │   │   └── link.rs
-│   │   │   ├── tests/
-│   │   │   │   ├── test_global.rs
-│   │   │   │   └── test_thread_local.rs
-│   │   │   └── Cargo.toml
-│   │   ├── axruntime/
-│   │   │   ├── src/
-│   │   │   │   ├── lang_items.rs
-│   │   │   │   ├── lib.rs
-│   │   │   │   └── mp.rs
-│   │   │   └── Cargo.toml
-│   │   ├── axsync/
-│   │   │   ├── src/
-│   │   │   │   ├── lib.rs
-│   │   │   │   └── mutex.rs
-│   │   │   └── Cargo.toml
-│   │   └── axtask/
-│   │       ├── src/
-│   │       │   ├── api.rs
-│   │       │   ├── api_s.rs
-│   │       │   ├── cfs.rs
-│   │       │   ├── lib.rs
-│   │       │   ├── pcb.rs
-│   │       │   ├── run_queue.rs
-│   │       │   ├── scheduler.rs
-│   │       │   ├── signal.rs
-│   │       │   ├── task.rs
-│   │       │   ├── task_ext.rs
-│   │       │   ├── tests.rs
-│   │       │   ├── timers.rs
-│   │       │   └── wait_queue.rs
-│   │       └── Cargo.toml
-│   ├── scripts/
-│   │   ├── make/
-│   │   │   ├── bsta1000b-fada.mk
-│   │   │   ├── build.mk
-│   │   │   ├── build_c.mk
-│   │   │   ├── cargo.mk
-│   │   │   ├── config.mk
-│   │   │   ├── deps.mk
-│   │   │   ├── features.mk
-│   │   │   ├── platform.mk
-│   │   │   ├── qemu.mk
-│   │   │   ├── raspi4.mk
-│   │   │   └── utils.mk
-│   │   └── net/
-│   │       ├── create-bridge.sh
-│   │       ├── del-iface.sh
-│   │       ├── pci-bind.sh
-│   │       ├── qemu-ifup.sh
-│   │       ├── set-ip-forward.sh
-│   │       └── unset-ip-forward.sh
-│   ├── tools/
-│   │   ├── bsta1000b/
-│   │   │   ├── bsta1000b-fada-arceos.its
-│   │   │   └── bsta1000b-fada.dtb
-│   │   ├── bwbench_client/
-│   │   │   ├── src/
-│   │   │   │   ├── device.rs
-│   │   │   │   └── main.rs
-│   │   │   ├── Cargo.toml
-│   │   │   └── README.md
-│   │   ├── deptool/
-│   │   │   ├── src/
-│   │   │   │   ├── cmd_builder.rs
-│   │   │   │   ├── cmd_parser.rs
-│   │   │   │   ├── d2_generator.rs
-│   │   │   │   ├── lib.rs
-│   │   │   │   ├── main.rs
-│   │   │   │   └── mermaid_generator.rs
-│   │   │   ├── Cargo.toml
-│   │   │   ├── Makefile
-│   │   │   └── README.md
-│   │   ├── phytium_pi/
-│   │   │   ├── phytium.dts
-│   │   │   └── phytiumpi_firefly.dtb
-│   │   ├── raspi4/
-│   │   │   ├── chainloader/
-│   │   │   │   ├── .vscode/
-│   │   │   │   │   └── settings.json
-│   │   │   │   ├── src/
-│   │   │   │   │   ├── _arch/
-│   │   │   │   │   │   └── aarch64/
-│   │   │   │   │   │       ├── cpu/
-│   │   │   │   │   │       │   ├── boot.rs
-│   │   │   │   │   │       │   └── boot.s
-│   │   │   │   │   │       └── cpu.rs
-│   │   │   │   │   ├── bsp/
-│   │   │   │   │   │   ├── device_driver/
-│   │   │   │   │   │   │   ├── bcm/
-│   │   │   │   │   │   │   │   ├── bcm2xxx_gpio.rs
-│   │   │   │   │   │   │   │   └── bcm2xxx_pl011_uart.rs
-│   │   │   │   │   │   │   ├── bcm.rs
-│   │   │   │   │   │   │   └── common.rs
-│   │   │   │   │   │   ├── raspberrypi/
-│   │   │   │   │   │   │   ├── cpu.rs
-│   │   │   │   │   │   │   ├── driver.rs
-│   │   │   │   │   │   │   ├── kernel.ld
-│   │   │   │   │   │   │   └── memory.rs
-│   │   │   │   │   │   ├── device_driver.rs
-│   │   │   │   │   │   └── raspberrypi.rs
-│   │   │   │   │   ├── console/
-│   │   │   │   │   │   └── null_console.rs
-│   │   │   │   │   ├── cpu/
-│   │   │   │   │   │   └── boot.rs
-│   │   │   │   │   ├── bsp.rs
-│   │   │   │   │   ├── console.rs
-│   │   │   │   │   ├── cpu.rs
-│   │   │   │   │   ├── driver.rs
-│   │   │   │   │   ├── main.rs
-│   │   │   │   │   ├── panic_wait.rs
-│   │   │   │   │   ├── print.rs
-│   │   │   │   │   └── synchronization.rs
-│   │   │   │   ├── tests/
-│   │   │   │   │   └── chainboot_test.rb
-│   │   │   │   ├── .gitignore
-│   │   │   │   ├── Cargo.lock
-│   │   │   │   ├── Cargo.toml
-│   │   │   │   ├── Makefile
-│   │   │   │   ├── README.CN.md
-│   │   │   │   ├── README.md
-│   │   │   │   ├── build.rs
-│   │   │   │   └── update.sh
-│   │   │   └── common/
-│   │   │       ├── serial/
-│   │   │       │   ├── minipush/
-│   │   │       │   │   └── progressbar_patch.rb
-│   │   │       │   ├── minipush.rb
-│   │   │       │   └── miniterm.rb
-│   │   │       ├── docker.mk
-│   │   │       ├── format.mk
-│   │   │       └── operating_system.mk
-│   │   └── .gitignore
-│   ├── ulib/
-│   │   ├── axlibc/
-│   │   │   ├── c/
-│   │   │   │   ├── assert.c
-│   │   │   │   ├── ctype.c
-│   │   │   │   ├── dirent.c
-│   │   │   │   ├── dlfcn.c
-│   │   │   │   ├── env.c
-│   │   │   │   ├── fcntl.c
-│   │   │   │   ├── flock.c
-│   │   │   │   ├── fnmatch.c
-│   │   │   │   ├── glob.c
-│   │   │   │   ├── ioctl.c
-│   │   │   │   ├── libgen.c
-│   │   │   │   ├── libm.c
-│   │   │   │   ├── libm.h
-│   │   │   │   ├── locale.c
-│   │   │   │   ├── log.c
-│   │   │   │   ├── math.c
-│   │   │   │   ├── mmap.c
-│   │   │   │   ├── network.c
-│   │   │   │   ├── poll.c
-│   │   │   │   ├── pow.c
-│   │   │   │   ├── printf.c
-│   │   │   │   ├── printf.h
-│   │   │   │   ├── printf_config.h
-│   │   │   │   ├── pthread.c
-│   │   │   │   ├── pwd.c
-│   │   │   │   ├── resource.c
-│   │   │   │   ├── sched.c
-│   │   │   │   ├── select.c
-│   │   │   │   ├── signal.c
-│   │   │   │   ├── socket.c
-│   │   │   │   ├── stat.c
-│   │   │   │   ├── stdio.c
-│   │   │   │   ├── stdlib.c
-│   │   │   │   ├── string.c
-│   │   │   │   ├── syslog.c
-│   │   │   │   ├── time.c
-│   │   │   │   ├── unistd.c
-│   │   │   │   ├── utsname.c
-│   │   │   │   └── wait.c
-│   │   │   ├── include/
-│   │   │   │   ├── arpa/
-│   │   │   │   │   └── inet.h
-│   │   │   │   ├── netinet/
-│   │   │   │   │   ├── in.h
-│   │   │   │   │   └── tcp.h
-│   │   │   │   ├── sys/
-│   │   │   │   │   ├── epoll.h
-│   │   │   │   │   ├── file.h
-│   │   │   │   │   ├── ioctl.h
-│   │   │   │   │   ├── mman.h
-│   │   │   │   │   ├── param.h
-│   │   │   │   │   ├── prctl.h
-│   │   │   │   │   ├── resource.h
-│   │   │   │   │   ├── select.h
-│   │   │   │   │   ├── socket.h
-│   │   │   │   │   ├── stat.h
-│   │   │   │   │   ├── time.h
-│   │   │   │   │   ├── types.h
-│   │   │   │   │   ├── uio.h
-│   │   │   │   │   ├── un.h
-│   │   │   │   │   ├── utsname.h
-│   │   │   │   │   └── wait.h
-│   │   │   │   ├── assert.h
-│   │   │   │   ├── ctype.h
-│   │   │   │   ├── dirent.h
-│   │   │   │   ├── dlfcn.h
-│   │   │   │   ├── endian.h
-│   │   │   │   ├── errno.h
-│   │   │   │   ├── fcntl.h
-│   │   │   │   ├── features.h
-│   │   │   │   ├── float.h
-│   │   │   │   ├── fnmatch.h
-│   │   │   │   ├── glob.h
-│   │   │   │   ├── inttypes.h
-│   │   │   │   ├── langinfo.h
-│   │   │   │   ├── libgen.h
-│   │   │   │   ├── limits.h
-│   │   │   │   ├── locale.h
-│   │   │   │   ├── math.h
-│   │   │   │   ├── memory.h
-│   │   │   │   ├── netdb.h
-│   │   │   │   ├── poll.h
-│   │   │   │   ├── pthread.h
-│   │   │   │   ├── pwd.h
-│   │   │   │   ├── regex.h
-│   │   │   │   ├── sched.h
-│   │   │   │   ├── setjmp.h
-│   │   │   │   ├── signal.h
-│   │   │   │   ├── stdarg.h
-│   │   │   │   ├── stdbool.h
-│   │   │   │   ├── stddef.h
-│   │   │   │   ├── stdint.h
-│   │   │   │   ├── stdio.h
-│   │   │   │   ├── stdlib.h
-│   │   │   │   ├── string.h
-│   │   │   │   ├── strings.h
-│   │   │   │   ├── syslog.h
-│   │   │   │   ├── termios.h
-│   │   │   │   ├── time.h
-│   │   │   │   └── unistd.h
-│   │   │   ├── src/
-│   │   │   │   ├── errno.rs
-│   │   │   │   ├── fd_ops.rs
-│   │   │   │   ├── fs.rs
-│   │   │   │   ├── io.rs
-│   │   │   │   ├── io_mpx.rs
-│   │   │   │   ├── lib.rs
-│   │   │   │   ├── malloc.rs
-│   │   │   │   ├── mktime.rs
-│   │   │   │   ├── net.rs
-│   │   │   │   ├── pipe.rs
-│   │   │   │   ├── pthread.rs
-│   │   │   │   ├── rand.rs
-│   │   │   │   ├── resource.rs
-│   │   │   │   ├── setjmp.rs
-│   │   │   │   ├── signal.rs
-│   │   │   │   ├── strftime.rs
-│   │   │   │   ├── strtod.rs
-│   │   │   │   ├── sys.rs
-│   │   │   │   ├── time.rs
-│   │   │   │   ├── unistd.rs
-│   │   │   │   └── utils.rs
-│   │   │   ├── .gitignore
-│   │   │   ├── Cargo.toml
-│   │   │   ├── build.rs
-│   │   │   └── ctypes.h
-│   │   └── axstd/
-│   │       ├── src/
-│   │       │   ├── fs/
-│   │       │   │   ├── dir.rs
-│   │       │   │   ├── file.rs
-│   │       │   │   └── mod.rs
-│   │       │   ├── io/
-│   │       │   │   ├── mod.rs
-│   │       │   │   └── stdio.rs
-│   │       │   ├── net/
-│   │       │   │   ├── mod.rs
-│   │       │   │   ├── socket_addr.rs
-│   │       │   │   ├── tcp.rs
-│   │       │   │   └── udp.rs
-│   │       │   ├── sync/
-│   │       │   │   ├── mod.rs
-│   │       │   │   └── mutex.rs
-│   │       │   ├── thread/
-│   │       │   │   ├── mod.rs
-│   │       │   │   └── multi.rs
-│   │       │   ├── env.rs
-│   │       │   ├── lib.rs
-│   │       │   ├── macros.rs
-│   │       │   ├── os.rs
-│   │       │   ├── process.rs
-│   │       │   └── time.rs
-│   │       └── Cargo.toml
-│   ├── .clang-format
-│   ├── .gitattributes
-│   ├── .gitignore
-│   ├── Cargo.lock
-│   ├── Cargo.toml
-│   ├── Dockerfile
-│   ├── LICENSE.Apache2
-│   ├── LICENSE.GPLv3
-│   ├── LICENSE.MulanPSL2
-│   ├── LICENSE.MulanPubL2
-│   ├── Makefile
-│   ├── README.md
-│   └── rust-toolchain.toml
-├── compat/   # Linux 兼容层与本地依赖
-│   ├── ext4_view/
-│   │   ├── src/
-│   │   │   ├── iters/
-│   │   │   │   ├── file_blocks/
-│   │   │   │   │   ├── block_map.rs
-│   │   │   │   │   └── extents_blocks.rs
-│   │   │   │   ├── extents.rs
-│   │   │   │   ├── file_blocks.rs
-│   │   │   │   └── read_dir.rs
-│   │   │   ├── journal/
-│   │   │   │   ├── block_header.rs
-│   │   │   │   ├── block_map.rs
-│   │   │   │   ├── commit_block.rs
-│   │   │   │   ├── descriptor_block.rs
-│   │   │   │   ├── revocation_block.rs
-│   │   │   │   └── superblock.rs
-│   │   │   ├── block_cache.rs
-│   │   │   ├── block_group.rs
-│   │   │   ├── block_index.rs
-│   │   │   ├── block_size.rs
-│   │   │   ├── checksum.rs
-│   │   │   ├── dir.rs
-│   │   │   ├── dir_block.rs
-│   │   │   ├── dir_entry.rs
-│   │   │   ├── dir_entry_hash.rs
-│   │   │   ├── dir_htree.rs
-│   │   │   ├── error.rs
-│   │   │   ├── extent.rs
-│   │   │   ├── features.rs
-│   │   │   ├── file.rs
-│   │   │   ├── file_type.rs
-│   │   │   ├── format.rs
-│   │   │   ├── inode.rs
-│   │   │   ├── iters.rs
-│   │   │   ├── journal.rs
-│   │   │   ├── label.rs
-│   │   │   ├── lib.rs
-│   │   │   ├── metadata.rs
-│   │   │   ├── path.rs
-│   │   │   ├── reader.rs
-│   │   │   ├── resolve.rs
-│   │   │   ├── superblock.rs
-│   │   │   ├── test_util.rs
-│   │   │   ├── util.rs
-│   │   │   └── uuid.rs
-│   │   ├── .cargo_vcs_info.json
-│   │   ├── Cargo.lock
-│   │   ├── Cargo.toml
-│   │   ├── Cargo.toml.orig
-│   │   ├── LICENSE-APACHE
-│   │   ├── LICENSE-MIT
-│   │   └── README.md
-│   ├── oscomp-runner/
-│   │   ├── docs/
-│   │   │   └── dual-arch.md
-│   │   ├── src/   # 用户程序装载与系统调用
-│   │   │   ├── board/
-│   │   │   │   ├── mod.rs
-│   │   │   │   └── qemu.rs
-│   │   │   ├── drivers/
-│   │   │   │   ├── block_sysfs.rs
-│   │   │   │   ├── blockdev.rs
-│   │   │   │   ├── chardev.rs
-│   │   │   │   ├── cpu_latency.rs
-│   │   │   │   ├── diskstats.rs
-│   │   │   │   ├── irqstat.rs
-│   │   │   │   ├── loopdev.rs
-│   │   │   │   ├── mod.rs
-│   │   │   │   └── rtc.rs
-│   │   │   ├── elf_loader/
-│   │   │   │   └── lazy_reloc.rs
-│   │   │   ├── syscall/
-│   │   │   │   ├── loop_ioctl.rs
-│   │   │   │   ├── memory_order.rs
-│   │   │   │   ├── robust.rs
-│   │   │   │   └── splice.rs
-│   │   │   ├── trap/
-│   │   │   │   ├── context.rs
-│   │   │   │   ├── mod.rs
-│   │   │   │   └── trap.S
-│   │   │   ├── trap_la64/
-│   │   │   │   ├── context.rs
-│   │   │   │   ├── mod.rs
-│   │   │   │   └── trap.S
-│   │   │   ├── arch_contract.rs
-│   │   │   ├── config.rs   # 运行器配置
-│   │   │   ├── core_dump.rs
-│   │   │   ├── cred.rs
-│   │   │   ├── elf_loader.rs
-│   │   │   ├── epoll.rs
-│   │   │   ├── ext2.rs
-│   │   │   ├── ext4_vfs.rs
-│   │   │   ├── file_leases.rs
-│   │   │   ├── ipc.rs
-│   │   │   ├── irq.rs
-│   │   │   ├── irq_la.rs
-│   │   │   ├── main.rs   # 运行器入口
-│   │   │   ├── memfs.rs
-│   │   │   ├── myfs.rs
-│   │   │   ├── net.rs
-│   │   │   ├── plic.rs
-│   │   │   ├── process.rs
-│   │   │   ├── procfs.rs
-│   │   │   ├── record_locks.rs
-│   │   │   ├── rv64_signal.rs
-│   │   │   ├── sbi.rs
-│   │   │   ├── shared_file_maps.rs
-│   │   │   ├── syscall.rs
-│   │   │   ├── sysv_msg.rs
-│   │   │   ├── sysv_sem.rs
-│   │   │   ├── sysv_shm.rs
-│   │   │   ├── task.rs
-│   │   │   ├── test_elf_runner.rs
-│   │   │   ├── test_runner.rs
-│   │   │   ├── timer.rs
-│   │   │   ├── trace.rs
-│   │   │   ├── trap_stub.rs
-│   │   │   ├── uaccess.rs
-│   │   │   ├── uart_rx.rs
-│   │   │   ├── unix_dgram.rs
-│   │   │   └── vfat.rs
-│   │   ├── Cargo.lock
-│   │   ├── Cargo.toml
-│   │   └── build.rs
-│   ├── tools/   # 构建、运行和测试脚本
-│   │   ├── probes/
-│   │   │   ├── basics_ok.c
-│   │   │   ├── compressed_pressure.c
-│   │   │   ├── compressed_readback.c
-│   │   │   ├── fork_breaks.c
-│   │   │   ├── fork_fanout.c
-│   │   │   ├── fs_sync.c
-│   │   │   ├── lazy_elf_reloc.c
-│   │   │   ├── madvise_populate.c
-│   │   │   ├── memory_order.c
-│   │   │   ├── min_fork.c
-│   │   │   ├── mmap_boundaries.c
-│   │   │   ├── mmap_populate.c
-│   │   │   ├── positioned_iov.c
-│   │   │   ├── shared_anon.c
-│   │   │   ├── socket_vector.c
-│   │   │   ├── sparse_fork.c
-│   │   │   ├── sysv_shm.c
-│   │   │   └── zero_page_pressure.c
-│   │   ├── arch-baseline.tsv
-│   │   ├── build_runner.sh
-│   │   ├── check-dual-arch.sh
-│   │   ├── make_suite_disk.sh
-│   │   ├── probe_kernel.sh
-│   │   ├── run-suite.sh
-│   │   ├── run-system-qemu.sh
-│   │   ├── run_probe_1g.sh
-│   │   ├── rv64-suite-inventory.py
-│   │   └── rv64-suite-report.py
-│   ├── vendor/
-│   │   ├── fatfs/
-│   │   │   ├── src/
-│   │   │   │   ├── boot_sector.rs
-│   │   │   │   ├── dir.rs
-│   │   │   │   ├── dir_entry.rs
-│   │   │   │   ├── error.rs
-│   │   │   │   ├── file.rs
-│   │   │   │   ├── fs.rs
-│   │   │   │   ├── io.rs
-│   │   │   │   ├── lib.rs
-│   │   │   │   ├── log_macros.rs
-│   │   │   │   ├── table.rs
-│   │   │   │   └── time.rs
-│   │   │   ├── Cargo.toml
-│   │   │   ├── LICENSE.txt
-│   │   │   └── README.md
-│   │   ├── glibc-locale/
-│   │   │   ├── C.utf8/
-│   │   │   │   ├── LC_MESSAGES/
-│   │   │   │   │   └── SYS_LC_MESSAGES
-│   │   │   │   ├── LC_ADDRESS
-│   │   │   │   ├── LC_COLLATE
-│   │   │   │   ├── LC_CTYPE
-│   │   │   │   ├── LC_IDENTIFICATION
-│   │   │   │   ├── LC_MEASUREMENT
-│   │   │   │   ├── LC_MONETARY
-│   │   │   │   ├── LC_NAME
-│   │   │   │   ├── LC_NUMERIC
-│   │   │   │   ├── LC_PAPER
-│   │   │   │   ├── LC_TELEPHONE
-│   │   │   │   └── LC_TIME
-│   │   │   ├── COPYING.LIB
-│   │   │   ├── COPYRIGHT
-│   │   │   └── README.md
-│   │   ├── libgcc/
-│   │   │   ├── COPYING.RUNTIME
-│   │   │   ├── COPYING3
-│   │   │   ├── README.md
-│   │   │   └── prepare-riscv64.sh
-│   │   └── musl/
-│   │       ├── README.md
-│   │       ├── build-riscv64.sh
-│   │       ├── musl-1.2.5.tar.gz
-│   │       └── scheduler-abi.patch
-│   └── virtio-drivers/
-│       ├── .github/
-│       │   └── workflows/
-│       │       └── main.yml
-│       ├── src/
-│       │   ├── device/
-│       │   │   ├── net/
-│       │   │   │   ├── dev.rs
-│       │   │   │   ├── dev_raw.rs
-│       │   │   │   ├── mod.rs
-│       │   │   │   └── net_buf.rs
-│       │   │   ├── socket/
-│       │   │   │   ├── connectionmanager.rs
-│       │   │   │   ├── error.rs
-│       │   │   │   ├── mod.rs
-│       │   │   │   ├── protocol.rs
-│       │   │   │   └── vsock.rs
-│       │   │   ├── sound/
-│       │   │   │   └── fake.rs
-│       │   │   ├── blk.rs
-│       │   │   ├── common.rs
-│       │   │   ├── console.rs
-│       │   │   ├── gpu.rs
-│       │   │   ├── input.rs
-│       │   │   ├── mod.rs
-│       │   │   └── sound.rs
-│       │   ├── hal/
-│       │   │   └── fake.rs
-│       │   ├── queue/
-│       │   │   └── owning.rs
-│       │   ├── transport/
-│       │   │   ├── pci/
-│       │   │   │   └── bus.rs
-│       │   │   ├── fake.rs
-│       │   │   ├── mmio.rs
-│       │   │   ├── mod.rs
-│       │   │   └── pci.rs
-│       │   ├── hal.rs
-│       │   ├── lib.rs
-│       │   ├── queue.rs
-│       │   └── volatile.rs
-│       ├── .cargo-ok
-│       ├── .cargo_vcs_info.json
-│       ├── .gitignore
-│       ├── Cargo.toml
-│       ├── Cargo.toml.orig
-│       ├── LICENSE
-│       ├── README.md
-│       └── rust-toolchain.toml
-├── docs/
-│   ├── contest/   # 报告、答辩稿与实测记录
-│   │   ├── assets/
-│   │   │   ├── AlvenXOS-Design-preview.png
-│   │   │   ├── AlvenXOS-experiments.png
-│   │   │   ├── AlvenXOS-icon.png
-│   │   │   ├── AlvenXOS-icon.svg
-│   │   │   └── hdu.png
-│   │   ├── evidence/
-│   │   │   ├── integration/
-│   │   │   │   ├── README.md
-│   │   │   │   ├── baseline-1.txt
-│   │   │   │   ├── candidate-1.txt
-│   │   │   │   ├── candidate-2.txt
-│   │   │   │   ├── ext4-1.txt
-│   │   │   │   ├── ext4-2.txt
-│   │   │   │   ├── kernel-update.patch
-│   │   │   │   ├── network-update.patch
-│   │   │   │   ├── perf.c
-│   │   │   │   ├── pread-after-1.txt
-│   │   │   │   ├── pread-after-2.txt
-│   │   │   │   ├── pread-after-3.txt
-│   │   │   │   ├── pread-before-1.txt
-│   │   │   │   ├── pread-before-2.txt
-│   │   │   │   ├── pread-before-3.txt
-│   │   │   │   ├── pread-unwritten.txt
-│   │   │   │   └── runs.json
-│   │   │   ├── mm-retire/
-│   │   │   │   ├── helper.c
-│   │   │   │   ├── probe.c
-│   │   │   │   ├── raw.h
-│   │   │   │   └── strict.patch
-│   │   │   ├── applications.txt
-│   │   │   ├── excerpts.tsv
-│   │   │   ├── io-baseline-1.txt
-│   │   │   ├── io-baseline-2.txt
-│   │   │   ├── io-candidate-1.txt
-│   │   │   ├── io-candidate-2.txt
-│   │   │   ├── la-basic.txt
-│   │   │   ├── la-first.txt
-│   │   │   ├── la-ltp.txt
-│   │   │   ├── la-net-musl.txt
-│   │   │   ├── la-net.txt
-│   │   │   ├── la-period.txt
-│   │   │   ├── la-rearm.txt
-│   │   │   ├── la-rebuilt-2.txt
-│   │   │   ├── la-rebuilt-3.txt
-│   │   │   ├── la-rebuilt.txt
-│   │   │   ├── runs.tsv
-│   │   │   ├── rv-basic.txt
-│   │   │   ├── rv-ltp-net.txt
-│   │   │   ├── rv-period.txt
-│   │   │   ├── timer-stop.txt
-│   │   │   └── vm-wait.txt
-│   │   ├── figures/
-│   │   │   ├── 01.svg
-│   │   │   ├── 02.svg
-│   │   │   ├── 03.svg
-│   │   │   ├── 04.svg
-│   │   │   ├── 05.svg
-│   │   │   ├── 06.svg
-│   │   │   ├── 07.svg
-│   │   │   ├── 08.svg
-│   │   │   ├── 09.svg
-│   │   │   ├── 10.svg
-│   │   │   ├── 11.svg
-│   │   │   ├── 12.svg
-│   │   │   ├── README.md
-│   │   │   ├── architecture.png
-│   │   │   ├── core.png
-│   │   │   ├── cow.png
-│   │   │   ├── deadlines.png
-│   │   │   ├── fd.png
-│   │   │   ├── git-io.png
-│   │   │   ├── iozone.png
-│   │   │   ├── late-irq.png
-│   │   │   ├── lifetime.png
-│   │   │   ├── pinned.png
-│   │   │   ├── pipe.png
-│   │   │   ├── sleep-overrun.png
-│   │   │   ├── traps.png
-│   │   │   └── wakeup.png
-│   │   ├── history/
-│   │   │   └── design-report-4528038.pdf
-│   │   ├── p0/
-│   │   │   ├── la/
-│   │   │   │   ├── build.exit
-│   │   │   │   ├── compiled-env.txt
-│   │   │   │   ├── context.txt
-│   │   │   │   ├── host-status.txt
-│   │   │   │   ├── input.sha256
-│   │   │   │   ├── output.sha256
-│   │   │   │   ├── qemu-effective-argv.txt
-│   │   │   │   └── serial.log
-│   │   │   ├── rebuild/
-│   │   │   │   ├── la/
-│   │   │   │   │   ├── build.exit
-│   │   │   │   │   ├── compiled-env.txt
-│   │   │   │   │   ├── context.txt
-│   │   │   │   │   ├── host-status.txt
-│   │   │   │   │   ├── input.sha256
-│   │   │   │   │   ├── output.sha256
-│   │   │   │   │   ├── qemu-effective-argv.txt
-│   │   │   │   │   └── serial.log
-│   │   │   │   ├── rv/
-│   │   │   │   │   ├── build.exit
-│   │   │   │   │   ├── compiled-env.txt
-│   │   │   │   │   ├── context.txt
-│   │   │   │   │   ├── host-status.txt
-│   │   │   │   │   ├── input.sha256
-│   │   │   │   │   ├── output.sha256
-│   │   │   │   │   ├── qemu-effective-argv.txt
-│   │   │   │   │   └── serial.log
-│   │   │   │   ├── defaults.sha256
-│   │   │   │   └── runs.tsv
-│   │   │   ├── rv/
-│   │   │   │   ├── build.exit
-│   │   │   │   ├── compiled-env.txt
-│   │   │   │   ├── context.txt
-│   │   │   │   ├── host-status.txt
-│   │   │   │   ├── input.sha256
-│   │   │   │   ├── output.sha256
-│   │   │   │   ├── qemu-effective-argv.txt
-│   │   │   │   └── serial.log
-│   │   │   ├── .gitattributes
-│   │   │   ├── README.md
-│   │   │   ├── defaults.sha256
-│   │   │   ├── la.txt
-│   │   │   ├── reproduce.sh
-│   │   │   ├── runs.tsv
-│   │   │   ├── rv.txt
-│   │   │   └── verify.py
-│   │   ├── report/
-│   │   │   ├── README.md
-│   │   │   ├── build.py
-│   │   │   ├── contents.json
-│   │   │   ├── pages.json
-│   │   │   └── vector_figures.py
-│   │   ├── .gitattributes
-│   │   ├── AlvenXOS-evidence.zip
-│   │   ├── README.md
-│   │   ├── SHA256SUMS
-│   │   ├── appendix.md
-│   │   ├── build_report.py
-│   │   ├── compose_media.py
-│   │   ├── defense.pdf
-│   │   ├── defense.pptx
-│   │   ├── design-brief.pdf
-│   │   ├── design-report.md
-│   │   ├── design-report.pdf
-│   │   ├── draw_figures.py
-│   │   ├── review-4528038.md
-│   │   ├── test_verifier.py
-│   │   └── verify_evidence.py
-│   ├── ACCEPTANCE.md
-│   ├── kernel-internals.docx
-│   └── kernel-internals.md
-├── platconfig/   # 平台配置
-│   ├── loongarch64-qemu-virt.toml
-│   └── riscv64-qemu-virt.toml
-├── tools/   # 项目工具
-│   ├── Dockerfile
-│   ├── gen_kernel_doc.py
-│   └── md_to_docx.py
-├── .axconfig-loongarch64.toml
-├── .axconfig-riscv64.toml
-├── .dockerignore
-├── .gitattributes
-├── .gitignore
-├── Makefile   # 构建入口
-├── QUICK_START.md
-├── README.md
-├── combine_la.py
-├── patch_elf.py
-├── patch_elf_la.py
-├── rust-toolchain.toml
-├── trampoline.S
-├── trampoline.ld
-└── trampoline_to_0x80000000.S
+AlvenXOS/                         # 双架构内核项目
+├── Makefile                      # 内核构建与 QEMU 运行入口
+├── rust-toolchain.toml           # Rust 工具链版本与编译目标
+├── platconfig/                   # RV64 与龙芯平台的内存和设备配置
+├── arceos/                       # 内核框架
+│   └── modules/                  # 内核核心模块
+│       ├── axhal/                # 硬件抽象与平台接口
+│       ├── axtask/               # 任务调度与定时器
+│       ├── axmm/                 # 地址空间、缺页与写时复制
+│       ├── axfs/                 # 文件系统抽象
+│       ├── axnet/                # 网络协议栈接口
+│       └── axdriver/             # 设备驱动管理
+├── compat/                       # Linux 兼容层及依赖
+│   ├── oscomp-runner/src/        # 用户程序运行环境
+│   │   ├── main.rs               # 运行器入口与初始化
+│   │   ├── elf_loader.rs         # ELF 装载与用户栈初始化
+│   │   ├── syscall.rs            # Linux 系统调用分派
+│   │   ├── process.rs            # 进程创建、等待与退出
+│   │   ├── trap/                 # RV64 陷入处理
+│   │   └── trap_la64/            # LoongArch64 陷入处理
+│   ├── ext4_view/                # EXT4 文件读取
+│   ├── virtio-drivers/           # VirtIO 设备驱动
+│   └── tools/                    # 镜像制作、QEMU 启动与测试探针
+├── docs/contest/                 # 设计报告、答辩稿与实验记录
+└── tools/                        # 构建环境与文档工具
 ```

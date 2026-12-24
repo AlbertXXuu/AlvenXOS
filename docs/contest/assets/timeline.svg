@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 660" width="1160" height="660" role="img" aria-labelledby="title">
+<title id="title">AlvenXOS 2026 年开发时间线（按 Git 提交日期）</title>
+<rect width="1160" height="660" rx="18" fill="#f4f7fb"/>
+<g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<text x="34" y="44" font-size="25" font-weight="bold" fill="#123665">AlvenXOS　开发历程</text>
+<text x="1120" y="43" text-anchor="end" font-size="17" fill="#47617d">2026 年 · Git 提交日期</text>
+<path d="M127 88V608" stroke="#bccde1" stroke-width="3"/>
+<g transform="translate(0 88)">
+<circle cx="127" r="8" fill="#2858b5" stroke="white" stroke-width="3"/>
+<text x="36" y="7" font-size="20" fill="#455e79">11.24</text>
+<text x="156" y="7" font-size="21" font-weight="bold" fill="#133869">多进程运行时</text>
+<text x="400" y="7" font-size="19" fill="#243e57">在 ArceOS 上建立用户程序运行环境</text>
+</g>
+<g transform="translate(0 140)">
+<circle cx="127" r="8" fill="#2858b5" stroke="white" stroke-width="3"/>
+<text x="36" y="7" font-size="20" fill="#455e79">11.29</text>
+<text x="156" y="7" font-size="21" font-weight="bold" fill="#133869">设备与内存</text>
+<text x="400" y="7" font-size="19" fill="#243e57">接入驱动、中断和龙芯陷入处理，集成共享零页与压缩页回读</text>
+</g>
+<g transform="translate(0 192)">
+<circle cx="127" r="8" fill="#2858b5" stroke="white" stroke-width="3"/>
+<text x="36" y="7" font-size="20" fill="#455e79">11.30</text>
+<text x="156" y="7" font-size="21" font-weight="bold" fill="#133869">RV64 集成</text>
+<text x="400" y="7" font-size="19" fill="#243e57">合并团队模块，支持可写 VFAT 文件系统</text>
+</g>
+<g transform="translate(0 244)">
+<circle cx="127" r="8" fill="#007d78" stroke="white" stroke-width="3"/>
+<text x="36" y="7" font-size="20" fill="#455e79">12.02</text>
+<text x="156" y="7" font-size="21" font-weight="bold" fill="#133869">进程间通信</text>
+<text x="400" y="7" font-size="19" fill="#243e57">实现 System V 共享内存，完善 TCP 关闭后的发送队列处理</text>
+</g>
+<g transform="translate(0 296)">
+<circle cx="127" r="8" fill="#007d78" stroke="white" stroke-width="3"/>
+<text x="36" y="7" font-size="20" fill="#455e79">12.03</text>
+<text x="156" y="7" font-size="21" font-weight="bold" fill="#133869">进程与文件描述符</text>
+<text x="400" y="7" font-size="19" fill="#243e57">完善 vfork 等待语义，在 procfs 中公开文件描述符链接</text>
+</g>
+<g transform="translate(0 348)">
+<circle cx="127" r="8" fill="#007d78" stroke="white" stroke-width="3"/>
+<text x="36" y="7" font-size="20" fill="#455e79">12.04</text>
+<text x="156" y="7" font-size="21" font-weight="bold" fill="#133869">双架构移植</text>
+<text x="400" y="7" font-size="19" fill="#243e57">接入 LoongArch64，按任务子树分摊唤醒补偿，支持锁定映射迁移</text>
+</g>
+<g transform="translate(0 400)">
+<circle cx="127" r="8" fill="#007d78" stroke="white" stroke-width="3"/>
+<text x="36" y="7" font-size="20" fill="#455e79">12.10</text>
+<text x="156" y="7" font-size="21" font-weight="bold" fill="#133869">RV64 每核计时</text>
+<text x="400" y="7" font-size="19" fill="#243e57">初始化各核定时期限，保存返回用户态所需的硬件线程状态</text>
+</g>
+<g transform="translate(0 452)">
+<circle cx="127" r="8" fill="#007d78" stroke="white" stroke-width="3"/>
+<text x="36" y="7" font-size="20" fill="#455e79">12.16</text>
+<text x="156" y="7" font-size="21" font-weight="bold" fill="#133869">龙芯定时与转储</text>
+<text x="400" y="7" font-size="19" fill="#243e57">支持 ELF 核心转储，按最近睡眠期限唤醒并恢复空闲时的定时器</text>
+</g>
+<g transform="translate(0 504)">
+<circle cx="127" r="8" fill="#a64e16" stroke="white" stroke-width="3"/>
+<text x="36" y="7" font-size="20" fill="#455e79">12.21</text>
+<text x="156" y="7" font-size="21" font-weight="bold" fill="#133869">网络与磁盘读取</text>
+<text x="400" y="7" font-size="19" fill="#243e57">处理阻塞调用中的定时事件和 TCP 短写，按需读取 EXT4 文件区间</text>
+</g>
+<g transform="translate(0 556)">
+<circle cx="127" r="8" fill="#a64e16" stroke="white" stroke-width="3"/>
+<text x="36" y="7" font-size="20" fill="#455e79">12.22</text>
+<text x="156" y="7" font-size="21" font-weight="bold" fill="#133869">构建与复测</text>
+<text x="400" y="7" font-size="19" fill="#243e57">从新目录重新构建内核，归档两种架构的串口日志和复核脚本</text>
+</g>
+<g transform="translate(0 608)">
+<circle cx="127" r="8" fill="#a64e16" stroke="white" stroke-width="3"/>
+<text x="36" y="7" font-size="20" fill="#455e79">12.23</text>
+<text x="156" y="7" font-size="21" font-weight="bold" fill="#133869">设计资料发布</text>
+<text x="400" y="7" font-size="19" fill="#243e57">更新 167 页设计报告与 43 页答辩稿，补充 12 张内核技术图</text>
+</g>
+</g>
+</svg>
