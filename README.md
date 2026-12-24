@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/contest/assets/hdu.png" alt="杭州电子科技大学" width="1000"></p>
+<p align="center"><img src="docs/contest/assets/hdu.png" alt="杭州电子科技大学" width="1100"></p>
 
 # AlvenXOS
 
