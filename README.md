@@ -6,7 +6,11 @@
 
 AlvenXOS 是杭州电子科技大学团队基于 Rust 和 ArceOS 开发的双架构操作系统内核。它在 RISC-V 64 和 LoongArch64 上运行面向各自架构编译的 Linux 用户程序，共用一套进程、内存、文件和网络接口。
 
-**[设计报告 · 167 页](docs/contest/design-report.pdf)** · [答辩预览 · 43 页](docs/contest/defense.pdf) · [下载 PPTX](docs/contest/defense.pptx) · [技术图解](docs/contest/figures/README.md) · [离线证据包](docs/contest/AlvenXOS-evidence.zip)
+## 项目文档
+
+- [AlvenXOS 操作系统内核设计报告（PDF）](docs/contest/design-report.pdf)
+- [AlvenXOS 双架构操作系统内核答辩稿（PPTX）](docs/contest/defense.pptx)
+- [AlvenXOS 内核演示视频（MP4）](docs/contest/demo.mp4)
 
 ## 功能介绍
 

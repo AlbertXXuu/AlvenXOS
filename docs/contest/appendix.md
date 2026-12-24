@@ -1,6 +1,8 @@
 # AlvenXOS 实测附录与历史证据索引
 
-[完整设计报告（167 页）](design-report.pdf) · [离线证据包](AlvenXOS-evidence.zip) · [答辩讲解稿（28 页）](design-brief.pdf) · [讲解稿正文](design-report.md) · [当前验收](p0/README.md) · [运行清单](p0/runs.tsv) · [当前复核程序](p0/verify.py)
+> 本页的报告和答辩页码对应历史版本。[查看当前项目文档](README.md)
+
+[完整设计报告（167 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/53a9e21e7e1be947a6a821d0198a5626a6714bd5/docs/contest/design-report.pdf) · [离线证据包](AlvenXOS-evidence.zip) · [答辩讲解稿（28 页）](design-brief.pdf) · [讲解稿正文](design-report.md) · [当前验收](p0/README.md) · [运行清单](p0/runs.tsv) · [当前复核程序](p0/verify.py)
 
 ## 从哪一批数据查起
 
@@ -31,7 +33,7 @@ python3 -B docs/contest/test_verifier.py -v
 | 交付内容 | 在收件版本中查什么 |
 |---|---|
 | 完整工程与环境 | 从[工程说明](../../README.md)进入 `arceos/` 和 `compat/` 源码、[构建目标](../../Makefile)、[编译脚本](../../compat/tools/build_runner.sh)及[本批环境与命令](p0/README.md)。 |
-| 设计与答辩 | [答辩预览](defense.pdf)与[可编辑答辩稿](defense.pptx)按页脚对应[完整报告](design-report.pdf)。第 8–9 页列源码目录，第 39–41 页列验收与复核步骤。[讲解稿](design-brief.pdf)单独按章节组织。 |
+| 设计与答辩 | [答辩预览](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/53a9e21e7e1be947a6a821d0198a5626a6714bd5/docs/contest/defense.pdf)与[可编辑答辩稿](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/53a9e21e7e1be947a6a821d0198a5626a6714bd5/docs/contest/defense.pptx)按页脚对应[完整报告](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/53a9e21e7e1be947a6a821d0198a5626a6714bd5/docs/contest/design-report.pdf)。第 8–9 页列源码目录，第 39–41 页列验收与复核步骤。[讲解稿](design-brief.pdf)单独按章节组织。 |
 | 过程与验收 | 从[代码历史](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commits/8c7db1957dd056c141322cb84e442fb6de1c8753)和[运行清单](p0/runs.tsv)核对提交、内核、镜像与各组结果，再按下表追溯关键变化。 |
 
 组长从登记的项目入口，以符合赛方要求的读者权限检查首页、源码、文档、复核程序及串口能否访问。记录实际收件提交、下载的 PDF 摘要、核验时间和平台回执。内核提交用于复现实验，含阅读版的交付提交用于核对 PDF。两者分别记录。

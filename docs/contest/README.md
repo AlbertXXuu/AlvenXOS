@@ -1,8 +1,16 @@
-# AlvenXOS 设计报告与实验材料
+# AlvenXOS 项目文档
 
-**[完整报告（167 页）](design-report.pdf)** · [离线证据包](AlvenXOS-evidence.zip) · [预览答辩稿（43 页）](defense.pdf) · [可编辑 PPTX](defense.pptx)
+- [AlvenXOS 操作系统内核设计报告（PDF）](design-report.pdf)
+- [AlvenXOS 双架构操作系统内核答辩稿（PPTX）](defense.pptx)
+- [AlvenXOS 内核演示视频（MP4）](demo.mp4)
 
-[![设计报告封面与第 25 页的线程共享条件](assets/AlvenXOS-Design-preview.png)](design-report.pdf)
+## 历史版本与实验材料
+
+以下页码和图解对应旧版 167 页报告与 43 页答辩稿。
+
+**[完整报告（167 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/53a9e21e7e1be947a6a821d0198a5626a6714bd5/docs/contest/design-report.pdf)** · [离线证据包](AlvenXOS-evidence.zip) · [预览答辩稿（43 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/53a9e21e7e1be947a6a821d0198a5626a6714bd5/docs/contest/defense.pdf) · [可编辑 PPTX](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/53a9e21e7e1be947a6a821d0198a5626a6714bd5/docs/contest/defense.pptx)
+
+[![设计报告封面与第 25 页的线程共享条件](assets/AlvenXOS-Design-preview.png)](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/53a9e21e7e1be947a6a821d0198a5626a6714bd5/docs/contest/design-report.pdf)
 
 报告中的 125 页源码讲解和 203 项系统调用索引链接到[代码快照 3cd4c60](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/tree/3cd4c60f1c665bcb65ccc341052efd2074377171)。这份快照的内核与[双架构实测版本 8c7db19](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/8c7db1957dd056c141322cb84e442fb6de1c8753)一致。历史实验采用各自记录的源码、内核和测试盘。
 
@@ -21,7 +29,7 @@
 | 147、152–154 | 四种组合是否在重新构建后仍能跑完？ | [首批](p0/runs.tsv) · [复跑](p0/rebuild/runs.tsv) · [验收与复现](p0/README.md) |
 | 163、166–167 | 如何离线检查，如何核对组件来源及授权？ | [实测附录与过程记录](appendix.md) |
 
-[![第 31 页短睡眠测量与第 59 页压缩回收对照](assets/AlvenXOS-experiments.png)](design-report.pdf)
+[![第 31 页短睡眠测量与第 59 页压缩回收对照](assets/AlvenXOS-experiments.png)](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/53a9e21e7e1be947a6a821d0198a5626a6714bd5/docs/contest/design-report.pdf)
 
 ## 离线检查
 
@@ -31,7 +39,7 @@
 
 ## 答辩与维护
 
-- [答辩演示（43 页）](defense.pdf)与[可编辑 PPTX](defense.pptx)同版。第 7 页概括四项设计，第 8–9 页列源码目录，第 19、22、27 页分别讲解计时、管道与 EXT4 实验，第 39–41 页核对断言、进程清理与复跑。PPTX 每页含讲者备注，[图号索引](figures/README.md)列出插图在两份材料中的位置。
+- [答辩演示（43 页）](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/53a9e21e7e1be947a6a821d0198a5626a6714bd5/docs/contest/defense.pdf)与[可编辑 PPTX](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/blob/53a9e21e7e1be947a6a821d0198a5626a6714bd5/docs/contest/defense.pptx)同版。第 7 页概括四项设计，第 8–9 页列源码目录，第 19、22、27 页分别讲解计时、管道与 EXT4 实验，第 39–41 页核对断言、进程清理与复跑。PPTX 每页含讲者备注，[图号索引](figures/README.md)列出插图在两份材料中的位置。
 - [28 页讲解稿](design-brief.pdf)沿用原有章节顺序，可查阅[讲解稿正文](design-report.md)。完整报告第 10 章说明 AI 工具使用情况，第 166–167 页列出组件与许可。
 - [完整报告排版源码](report/README.md)包含正文、插图、实验表和源码引用。28 页讲解稿由 [build_report.py](build_report.py) 单独生成。[上阶段 52 页原稿](history/design-report-4528038.pdf)及[历史正文](review-4528038.md)保留当时的版本说明。
 - 正式标志为 N2，采用 P6 晚霞渐变。[SVG 矢量母版](assets/AlvenXOS-icon.svg)适用于排版和缩放，[透明 PNG](assets/AlvenXOS-icon.png)为 1024 × 1024 像素，供报告封面和仓库首页使用。
