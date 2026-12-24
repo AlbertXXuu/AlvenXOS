@@ -1,36 +1,37 @@
+<p align="center"><img src="docs/contest/assets/hdu.png" alt="杭州电子科技大学" width="340"></p>
+
 # AlvenXOS
-## [阅读华东区域赛设计报告（PDF，167 页）](docs/contest/design-report.pdf)
-[离线证据包（ZIP）](docs/contest/AlvenXOS-evidence.zip) · [预览答辩稿（43 页）](docs/contest/defense.pdf) · [可编辑答辩稿（PPTX）](docs/contest/defense.pptx) · [配套讲解稿（PDF，28 页）](docs/contest/design-brief.pdf) · [双架构验收](docs/contest/p0/README.md)
 
-<img src="docs/contest/assets/AlvenXOS-icon.png" alt="AlvenXOS" width="80" align="right"> AlvenXOS 面向操作系统设计赛的内核实现方向，支持 RV64 与 LoongArch64。ArceOS 提供平台初始化、页表、调度和 VirtIO 支撑，`compat/oscomp-runner` 负责装载用户 ELF、适配 Linux ABI，并实现进程管理和 I/O。 [报告导读与实验索引](docs/contest/README.md) · [12 张技术图与答辩页码](docs/contest/figures/README.md)
+<img src="docs/contest/assets/AlvenXOS-icon.png" alt="AlvenXOS" width="76" align="right">
 
-[![AlvenXOS 内核整体架构，七个子系统与 RISC-V 64、LoongArch64 两条平台路径](docs/contest/figures/01.svg)](docs/contest/figures/01.svg)
+AlvenXOS 是杭州电子科技大学团队基于 Rust 和 ArceOS 开发的双架构操作系统内核。它在 RISC-V 64 和 LoongArch64 上运行面向各自架构编译的 Linux 用户程序，共用一套进程、内存、文件和网络接口。
 
-**双架构验收通过。** 首批使用[实测源码 `8c7db19`](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/8c7db1957dd056c141322cb84e442fb6de1c8753) 在 QEMU 10.0.2 上按架构各冷启动一次，均为单核、1 GiB。两种架构的 glibc 和 musl 各完成 basic 32/32、定向 LTP 5/5、netperf 5/5。152 次清场均零残留，两个 netperf 会话各需终止一个后台任务。两次宿主退出均为 0，终场均只余 init。[脚本复跑](docs/contest/p0/rebuild/runs.tsv)重新构建后四组再次通过，仅龙芯 glibc 的 netperf 需要补杀一个后台任务。
+**[设计报告 · 167 页](docs/contest/design-report.pdf)** · [答辩预览 · 43 页](docs/contest/defense.pdf) · [下载 PPTX](docs/contest/defense.pptx) · [技术图解](docs/contest/figures/README.md) · [离线证据包](docs/contest/AlvenXOS-evidence.zip)
 
-**离线复核。** 解压证据包后，在 `AlvenXOS-evidence` 目录执行 `python3 -B verify.py`（Python 3.10 及以上）。如已检出完整仓库，按[实测附录](docs/contest/appendix.md)复核两批记录、历史实验及校验程序。实际启动所需的两份测试盘和工具链见[复现说明](docs/contest/p0/README.md)。
+## 功能介绍
 
-## 从启动到用户态
-RV64 通过 OpenSBI 进入内核。LoongArch64 使用 RAM 跳板进入内核。ArceOS 初始化内存、设备和调度后，runner 经 VirtIO 块设备读取 EXT4，并通过 ELF 装载器准备地址空间、用户栈与陷入上下文。RV64 的 `ecall` 和 LoongArch64 的 `syscall` 进入各自的陷入入口，再交给 Linux 系统调用分派。
-
-| 路径 | 实现边界 |
+| 子系统 | 已实现的功能 |
 | --- | --- |
-| [ELF 装载](compat/oscomp-runner/src/elf_loader.rs)、[trap](compat/oscomp-runner/src/trap/)、[系统调用](compat/oscomp-runner/src/syscall.rs) | ELF 映射和初始栈，用户与内核现场的保存和恢复，Linux 调用号、架构相关参数、用户地址拷贝及 errno。 |
-| [地址空间](arceos/modules/axmm/src/aspace.rs)、[进程](compat/oscomp-runner/src/process.rs)、[任务](compat/oscomp-runner/src/task.rs) | `fork/clone` 分别处理独立与共享地址空间，私有映射由缺页路径处理写时复制。任务退出进入 `on_process_exit` 发布等待状态。退出时交还 FD 表、共享表最后持有者释放和父进程先读到管道 EOF 再 `wait4` 属于候选验收条件。 |
-| [块盘入口](compat/oscomp-runner/src/myfs.rs)、[EXT4 VFS](compat/oscomp-runner/src/ext4_vfs.rs)、[内存文件](compat/oscomp-runner/src/memfs.rs) | 只读 EXT4 根盘与挂载点、可写内存文件、`/proc` 和设备节点。描述符读写经打开对象分派到文件、管道、设备或套接字。 |
-| [设备模块](compat/oscomp-runner/src/drivers/)、[IRQ](compat/oscomp-runner/src/irq.rs)、[PLIC](compat/oscomp-runner/src/plic.rs) | 跟随平台注册块设备和网卡。串口接收中断进入字符设备队列，控制台输出经 HAL。 |
-| [网络 ABI](compat/oscomp-runner/src/net.rs)、[axnet](arceos/modules/axnet/) | `axnet` 与 smoltcp 提供协议栈，runner 提供 IPv4 TCP/UDP socket、绑定、连接、监听、收发与就绪通知的 Linux 接口。 |
+| [文件系统](compat/oscomp-runner/src/memfs.rs) | 通过 VFS 管理路径、挂载点和打开文件。只读 [EXT4 根盘](compat/oscomp-runner/src/ext4_vfs.rs)支持按偏移读取，可写内存覆盖层的修改不会自动写回原盘。另有 EXT2、VFAT、tmpfs、procfs 和设备节点。 |
+| [内存管理](arceos/modules/axmm/src/aspace.rs) | 缺页时按需分配物理页，支持共享零页、写时复制、共享映射、页面锁定和映射迁移。匿名页压缩仍处于实验阶段。 |
+| [进程与调度](compat/oscomp-runner/src/process.rs) | 支持 fork、clone、exec、退出与等待。普通任务按派生关系分层调度，实时任务支持 FIFO 和 RR。 |
+| [程序装载](compat/oscomp-runner/src/elf_loader.rs) | 装载 ELF 与动态解释器，建立初始用户栈。两种架构分别进入陷入处理，再交给[公共系统调用入口](compat/oscomp-runner/src/syscall.rs)。 |
+| [通信与网络](compat/oscomp-runner/src/net.rs) | 支持信号、管道、System V 共享内存、消息队列和信号量，以及 IPv4、TCP、UDP、回环通信和 epoll。 |
+| [设备与中断](compat/oscomp-runner/src/drivers/) | 支持串口、时钟、VirtIO 块设备与网卡。RV64 使用 VirtIO MMIO，LoongArch64 使用 VirtIO PCI。 |
 
-AlbertXXuu 负责 VFS、设备驱动与网络。进程、龙芯适配及内存分工与待核事项见[配套讲解稿第 11 章](docs/contest/design-report.md)。
+[![AlvenXOS 内核架构及双架构平台入口](docs/contest/figures/01.svg)](docs/contest/figures/01.svg)
 
-## 仓库入口与构建
-| 路径 | 内容 |
-| --- | --- |
-| [Makefile](Makefile)、[平台配置](platconfig/)、[Rust 工具链](rust-toolchain.toml) | 根目录是构建入口。平台配置定义 RV64 和 LoongArch64 的内存、CPU 和设备布局。 |
-| [ArceOS](arceos/)、[EXT4 读取](compat/ext4_view/)、[VirtIO 支撑](compat/virtio-drivers/)、[FAT 文件系统](compat/vendor/fatfs/) | 仓库内的平台、调度、内存和驱动代码，以及 Cargo 使用的本地依赖。外部 Rust 依赖的版本记录在 `arceos/Cargo.lock` 与 `compat/oscomp-runner/Cargo.lock`。 |
-| [runner](compat/oscomp-runner/)、[工具](compat/tools/)、[C 探针](compat/tools/probes/) | 用户态装载和测例入口、构建与 QEMU 包装、内存和进程专项探针。 |
+## 运行方式概览
 
-Linux 或 WSL 需 Git、GNU Make、GNU tar、Python 3.10 及以上、Rustup、Bash 与 binutils。RV64 另需 Linux 交叉 GCC 和同前缀的 `objcopy`。请先按[历史实测记录第 6.2 节](docs/contest/review-4528038.md)核对交叉工具及 glibc 的 `libgcc_s.so.1`。根 Makefile 使用固定的 Rust `nightly-2025-05-20`，并关闭 Rustup 自动安装。第一次构建时，从仓库根目录联网准备工具链和锁定的依赖。
+只想核对已发布的结果，可直接跳到[验收结果](#验收结果)。要启动内核，请在 Linux 或 WSL2 中克隆本仓库，在仓库根目录完成构建，再为目标架构准备测试盘副本。
+
+### 环境要求
+
+- 构建工具包括 Bash、Git、GNU Make、GNU tar、binutils、Python 3.10 及以上版本和 Rustup。
+- RV64 还需要 `riscv64-linux-gnu-gcc`、同前缀的 `objcopy` 和目标架构的 `libgcc_s.so.1`，详见[交叉工具检查第 6.2 节](docs/contest/review-4528038.md)。
+- 整机运行需要对应的 QEMU 系统模拟器和固件。验收使用 QEMU 10.0.2、virt、单核、1 GiB 内存。
+
+### 构建内核
 
 ```bash
 rustup toolchain install nightly-2025-05-20 --profile minimal
@@ -43,25 +44,106 @@ cargo +nightly-2025-05-20 fetch --locked --manifest-path compat/oscomp-runner/Ca
 make all
 ```
 
-`make` 和 `make all` 都在根目录生成 `kernel-rv` 和 `kernel-la`。单架构构建使用 `make kernel-rv` 或 `make kernel-la`。依赖缓存齐全后可以设置 `CARGO_NET_OFFLINE=true`。整机启动依赖相应架构的 QEMU 和测试盘。
+首次构建需联网准备依赖。`make all` 在根目录生成 `kernel-rv` 和 `kernel-la`，也可用 `make kernel-rv` 或 `make kernel-la` 单独构建。
+
+### 启动 QEMU
+
+> 测试盘需另行准备。请将下方路径替换为对应架构的镜像副本。建议把原盘放在仓库外，`make clean` 会删除根目录中的默认镜像。
 
 ```bash
+# RISC-V 64
 FS_IMG=/path/to/sdcard-rv.img MEM=1G SMP=1 make run-system arch=riscv64
+
+# LoongArch64
 FS_IMG=/path/to/sdcard-la.img MEM=1G SMP=1 make run-system arch=loongarch64
 ```
 
-未设置 `FS_IMG` 时使用根目录对应架构的 `sdcard-rv.img` 或 `sdcard-la.img`。`AUX_IMG` 指定可选附加盘，缺省分别检查 `disk.img` 和 `disk-la-extra.img`。RV64 使用 VirtIO MMIO，LoongArch64 使用 VirtIO PCI。专项 C 探针可独立编成静态 RV64 ELF，再放入测试镜像副本。现有 `compat/tools/run_probe_1g.sh` 会改写所指定镜像的 `/glibc/basic/brk`，只对专用副本使用。
+[启动脚本](compat/tools/run-system-qemu.sh)将串口输出显示在当前终端。未设置 `FS_IMG` 时，脚本从仓库根目录读取同名测试盘。RV64 经 OpenSBI 启动，LoongArch64 经 RAM 跳板进入内核。两条路径都从 VirtIO 块设备读取用户程序。
 
-LoongArch64 的 QEMU 入口按 QEMU 10.0.2 virt 与 1 GiB 内存验证。`make kernel-la` 将跳板放在内核已加载段之后的 RAM，避免和 QEMU 固件闪存冲突。
+默认内核与专项验收内核启用的测例不同。复现下表请按[整机复现说明](docs/contest/p0/README.md)准备镜像并运行专项脚本。`make suite` 使用宿主机的用户态 QEMU，无法验证本内核的启动过程。
 
-整机验收使用上面的 `run-system` 入口，并读取串口中的来宾结果。`make suite` 和 `make suite-all` 通过宿主机的用户态 QEMU 运行外部测例。它们以及本地测例盘的构建需要另备根目录下的 `testsuits-for-oskernel/` 源码树。固定测试盘保存在仓库外，`FS_IMG` 指向本次运行副本。`make clean` 会清理仓库根目录中的默认镜像。
+## 验收结果
 
-## 验收范围与历史结果
+[实测版本 8c7db19](https://gitlab.eduxiji.net/T2026103369913254/project3331746-426499/-/commit/8c7db1957dd056c141322cb84e442fb6de1c8753) 按架构各冷启动一次，依次运行 glibc 和 musl 程序。点击组合名称可查看原始串口记录。
 
-[本轮原始串口及复核程序](docs/contest/p0/)随仓库保存。默认构建产物与启用三组测试的专项内核分别登记。同一版的四组合十二套整盘、多核长稳和实板运行仍待验证。更多测试入口见[运行验收](docs/ACCEPTANCE.md)。
+| 架构与 C 库 | Basic 程序 | 定向 LTP 用例 | Netperf 有效测项 | 清理后残留任务 |
+| --- | ---: | ---: | ---: | ---: |
+| [RV64 · glibc](docs/contest/p0/rv.txt#L161) | 32/32 | 5/5 | 5/5 | 0 |
+| [RV64 · musl](docs/contest/p0/rv.txt#L706) | 32/32 | 5/5 | 5/5 | 0 |
+| [LoongArch64 · glibc](docs/contest/p0/la.txt#L95) | 32/32 | 5/5 | 5/5 | 0 |
+| [LoongArch64 · musl](docs/contest/p0/la.txt#L648) | 32/32 | 5/5 | 5/5 | 0 |
 
-[12 月 21 日联调](docs/contest/evidence/integration/README.md)保留龙芯网络和 RV64 EXT4 的 12 份记录。[早期 17 批记录](docs/contest/evidence/runs.tsv)和[历史设计文档](docs/contest/history/design-report-4528038.pdf)沿用各自的源码与运行条件，含已知失败。执行 `python3 -B docs/contest/verify_evidence.py` 可复核历史归档一致性。
+首批共清理 152 次会话，其中两次网络测试由运行器额外终止并回收后台任务。两次启动结束均只剩 `init`。本批仅覆盖所列测例，完整 LTP、多核长稳和实板运行仍待验证。
 
-## 历史 syscall 测例说明
+在完整仓库中执行以下命令即可离线复核。第二条检查重新构建后归档的记录，两条命令都不会启动 QEMU。
 
-下列路径来自旧版 syscall 测例工作树。使用那份工作树时，将 RISC-V 交叉工具链加入 `PATH`，例如 `export PATH=$PATH:/path/to/kendryte-toolchain/bin`。全部测例从 `user` 目录执行 `./build-oscomp.sh`，单个测例使用 `src/oscomp/build-single-testcase.sh`。产物位于 `user/build/riscv64`，供待测内核的 EXT4 文件系统使用。当前内核和探针从上面的仓库入口构建。
+```bash
+python3 -B docs/contest/p0/verify.py
+python3 -B docs/contest/p0/verify.py --rebuild
+```
+
+## 内核设计与性能分析方法
+
+### 大量子任务同时唤醒时，如何分配 CPU？
+
+[调度器](arceos/modules/axtask/src/cfs.rs#L312)把每棵活跃子树作为一个实体放入父级队列，执行时间沿祖先路径累计。阻塞任务唤醒时，每层按同级实体数分摊一个节拍的虚拟时间补偿上限。计数包含仍在睡眠的同级实体，避免先醒来的任务独占补偿。调度树深度上限为 8。
+
+要检验这一策略，可固定单核、相同 nice 值和测量时长，让一个分支持续计算，另一个分支逐步增加子任务数量。分别比较持续运行和集中唤醒时的分支 CPU 份额、P99 等待时间与总吞吐量。该专项尚无归档结果。
+
+### 已有实验如何测量？
+
+以下实验使用各自的版本和环境。复测时应固定内核配置、镜像与 QEMU 参数，先校验输出，再比较耗时或资源占用。
+
+| 问题 | 测量方法 | 已归档结果 |
+| --- | --- | --- |
+| [短睡眠是否多等一个节拍](arceos/modules/axtask/src/timers.rs) | LoongArch64 / musl 对比固定节拍与按最近期限设置定时器。运行七档 nanosleep，1 ms 档每版采样 500 次。 | 1 ms 档中位数由 9.999 ms 降至 1.203 ms，通过档数由 2/7 增至 7/7。 |
+| [EXT4 小读是否需要读取整个文件](docs/contest/evidence/integration/README.md) | RV64 / glibc 在 12 MiB 稀疏文件上读取 16 个 4 KiB 区间，取三轮虚拟耗时中位数。 | 915.1801 ms 降至 10.3417 ms。使用 QEMU 8.2.2 的 `icount shift=1`，不能推算实体磁盘速度。 |
+| [迁移映射后管道能否读到修改](docs/contest/evidence/vm-wait.txt#L11) | RV64 将 64 页分入 8 条管道，迁移后修改内容并退出写端。父进程通过 tee 和 splice 两条路径逐字节比较。 | 9 轮共 4,718,592 字节一致。首轮空闲页净差 2,048 页，原因待查。 |
+
+[页面引用管理](arceos/modules/axmm/src/cow.rs#L28)分别记录映射所有权和管道固定引用。前者参与写时复制判断，两类引用都归零才能回收物理帧。评估[匿名页压缩](arceos/modules/axmm/src/backend/compressed.rs)时还要统计内核堆占用，历史探针多占 260 KiB，未通过 8 KiB 阈值检查。详见[实验索引](docs/contest/README.md)。
+
+## 目录结构
+
+```text
+AlvenXOS/
+├── Makefile                     双架构构建与运行入口
+├── rust-toolchain.toml          Rust 工具链配置
+├── platconfig/                  两种 virt 平台的内存与设备布局
+├── arceos/modules/              axhal、axtask、axmm、axfs、axnet、axdriver
+├── compat/
+│   ├── oscomp-runner/src/
+│   │   ├── main.rs              运行器入口与初始化
+│   │   ├── config.rs            运行器配置
+│   │   ├── trap/、trap_la64/    RV64 与 LoongArch64 陷入处理
+│   │   ├── elf_loader.rs        ELF 装载与初始用户栈
+│   │   ├── syscall.rs           Linux 系统调用分派
+│   │   ├── process.rs、task.rs  进程资源与任务状态
+│   │   ├── ext4_vfs.rs          EXT4 读取与文件对象
+│   │   ├── memfs.rs             内存文件与挂载管理
+│   │   └── net.rs               套接字与网络操作
+│   ├── ext4_view/               EXT4 读取依赖
+│   ├── virtio-drivers/          VirtIO 驱动依赖
+│   ├── vendor/                  文件系统与用户态运行库依赖
+│   └── tools/                   构建、QEMU 启动和专项探针
+├── docs/contest/                报告、答辩稿、实验记录与复核脚本
+└── tools/                       文档与构建工具
+```
+
+## 开发历程
+
+| 时间 | 里程碑 | 关键提交 |
+| --- | --- | --- |
+| 2026 年 11 月 29 日 | 集成稀疏地址空间复制、匿名共享、零页与压缩页回读 | `9bf2827` |
+| 12 月 4 日 | 完成龙芯移植，加入任务子树调度、唤醒补偿分摊与锁定映射迁移 | `099b027` · `a6f24cd` · `e2a7650` |
+| 12 月 14 日 | EXT4 支持按请求区间读取和按 extent 定位，形成双架构验收基线 | `8c7db19` |
+| 12 月 22 日 | 归档四组串口记录，并从新目录重新构建、复跑和核验 | `688946f` · `e7cdcb8` |
+
+## 项目人员
+
+| 成员 | 主要分工 |
+| --- | --- |
+| 陈星宇（组长） | 进程管理、任务调度与龙芯移植 |
+| 方凯新 | 地址空间、物理页管理与内存回收 |
+| 徐栋锋 | 文件系统、设备驱动、网络与集成验收 |
+
+项目基于 [ArceOS](arceos/)，使用 axplat、smoltcp、[ext4-view](compat/ext4_view/)、[virtio-drivers](compat/virtio-drivers/) 和 [fatfs](compat/vendor/fatfs/) 等组件。依赖版本见 [ArceOS 锁文件](arceos/Cargo.lock)和 [runner 锁文件](compat/oscomp-runner/Cargo.lock)，各组件遵循其原有许可。
