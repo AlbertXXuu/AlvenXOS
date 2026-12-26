@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="810" viewBox="0 0 1440 810">
+<title>读 4 KiB 时，EXT4 如何避开整文件读取？</title>
+<desc>比较旧版未命中的整文件读取和新版范围定位，范围标记仅表示逻辑请求位置，未表示实际磁盘传输量。</desc>
+<rect x="0" y="0" width="1440" height="810" fill="#fff"/>
+<g id="heading">
+<text x="48" y="65" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="36" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">读 4 KiB 时，EXT4 如何避开整文件读取？</text>
+<text x="1392" y="60" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="700" fill="#435578" text-anchor="end" xml:space="preserve">AlvenXOS   /   07</text>
+<line x1="48" y1="94" x2="1392" y2="94" stroke="#dce3f3" stroke-width="2"/>
+</g>
+<g id="conclusion">
+<line x1="48" y1="740" x2="1392" y2="740" stroke="#dce3f3" stroke-width="2"/>
+<text x="48" y="784" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">同一稀疏文件的 16 次读取与逐字节核验，中位耗时从 915.1801 降至 10.3417 虚拟毫秒。</text>
+</g>
+<g id="workload">
+<text x="55" y="151" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">12 MiB 稀疏文件</text>
+<text x="1385" y="151" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" text-anchor="end" xml:space="preserve">16 个固定偏移，各读 4 KiB，合计 64 KiB</text>
+<rect x="62" y="181" width="1316" height="38" rx="1" fill="#f5f7fc" stroke="#dce3f3" stroke-width="2"/>
+<rect x="159" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="629" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="1098" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="252" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="721" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="1191" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="344" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="814" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="1283" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="437" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="906" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="62" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="530" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="999" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="153" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<rect x="622" y="181" width="4" height="38" rx="0" fill="#3156c9" stroke="#3156c9" stroke-width="0"/>
+<text x="62" y="254" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="start" xml:space="preserve">0</text>
+<text x="720" y="254" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">蓝线标记实际请求位置，线宽已放大</text>
+<text x="1378" y="254" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="end" xml:space="preserve">12 MiB</text>
+</g>
+<g id="read-path">
+<text x="64" y="339" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#6545b8" text-anchor="start" xml:space="preserve">原路径</text>
+<text x="64" y="375" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="start" xml:space="preserve">0adefbc</text>
+<rect x="245" y="310" width="348" height="95" rx="6" fill="#f4f1ff" stroke="#6545b8" stroke-width="2"/>
+<text x="419" y="367" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">缓存未命中时取整份内容</text>
+<polygon points="671,357 659,350.4 659,363.6" fill="#6545b8"/>
+<polyline points="595,357 660.8,357" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="673" y="310" width="342" height="95" rx="6" fill="#f4f1ff" stroke="#6545b8" stroke-width="2"/>
+<text x="844" y="367" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">从内存截取请求区间</text>
+<polygon points="1092,357 1080,350.4 1080,363.6" fill="#6545b8"/>
+<polyline points="1017,357 1081.8,357" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<text x="1234" y="348" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="36" font-weight="700" fill="#6545b8" text-anchor="middle" xml:space="preserve">915.1801</text>
+<text x="1234" y="386" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">虚拟毫秒</text>
+<text x="64" y="500" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#3156c9" text-anchor="start" xml:space="preserve">区间读</text>
+<text x="64" y="536" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="start" xml:space="preserve">8c7db19</text>
+<rect x="245" y="471" width="348" height="95" rx="6" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="419" y="528" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">按偏移定位文件区段</text>
+<polygon points="671,518 659,511.4 659,524.6" fill="#3156c9"/>
+<polyline points="595,518 660.8,518" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="673" y="471" width="342" height="95" rx="6" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="844" y="528" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">读到缓冲区满或文件尾</text>
+<polygon points="1092,518 1080,511.4 1080,524.6" fill="#3156c9"/>
+<polyline points="1017,518 1081.8,518" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<text x="1234" y="509" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="36" font-weight="700" fill="#3156c9" text-anchor="middle" xml:space="preserve">10.3417</text>
+<text x="1234" y="547" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">虚拟毫秒</text>
+</g>
+<g id="timing">
+<line x1="60" y1="601" x2="1380" y2="601" stroke="#dce3f3" stroke-width="2"/>
+<text x="62" y="649" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">测量条件</text>
+<text x="233" y="649" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" text-anchor="start" xml:space="preserve">RV64  /  glibc      QEMU 8.2.2      单核 1 GiB      固定指令计时      每版独立启动 3 次</text>
+<text x="62" y="694" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">统计范围</text>
+<text x="233" y="694" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" text-anchor="start" xml:space="preserve">取每版三次整组耗时的中位数。第七轮单独检查未写入区段，未计入耗时。</text>
+</g>
+</svg>

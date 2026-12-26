@@ -1,0 +1,34 @@
+# Original basic/run-all.sh case list, shared by glibc and musl on RV64 and LoongArch64.
+# The runtime gate requires one successful invocation of every case in each directory.
+brk
+chdir
+clone
+close
+dup2
+dup
+execve
+exit
+fork
+fstat
+getcwd
+getdents
+getpid
+getppid
+gettimeofday
+mkdir_
+mmap
+mount
+munmap
+openat
+open
+pipe
+read
+sleep
+times
+umount
+uname
+unlink
+wait
+waitpid
+write
+yield

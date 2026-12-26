@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="810" viewBox="0 0 1440 810">
+<title>两种架构如何处理 clone 触发的同步异常？</title>
+<desc>以普通 clone 调用的父线程返回为例，两侧对比陷入入口与返回现场，中央给出共享分派和参数次序。</desc>
+<rect x="0" y="0" width="1440" height="810" fill="#fff"/>
+<g id="heading">
+<text x="48" y="65" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="36" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">两种架构如何处理 clone 触发的同步异常？</text>
+<text x="1392" y="60" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="700" fill="#435578" text-anchor="end" xml:space="preserve">AlvenXOS   /   02</text>
+<line x1="48" y1="94" x2="1392" y2="94" stroke="#dce3f3" stroke-width="2"/>
+</g>
+<g id="conclusion">
+<line x1="48" y1="740" x2="1392" y2="740" stroke="#dce3f3" stroke-width="2"/>
+<text x="48" y="784" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">两端先保存各自的异常现场，在共享分派器中对齐参数顺序，最后用各自的返回指令恢复用户态。</text>
+</g>
+<g id="riscv64">
+<text x="376" y="150" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="30" font-weight="700" fill="#3156c9" text-anchor="middle" xml:space="preserve">RISC-V 64</text>
+<text x="376" y="191" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#142343" text-anchor="middle" xml:space="preserve">ecall     ·     调用号 220</text>
+<polygon points="376,231 382.6,219 369.4,219" fill="#3156c9"/>
+<polyline points="376,204 376,220.8" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="104" y="233" width="544" height="117" rx="6" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="376" y="269" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="700" fill="#3156c9" text-anchor="middle" xml:space="preserve">__alltraps</text>
+<text x="376" y="304" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#142343" text-anchor="middle" xml:space="preserve">scause 识别用户态 ecall</text>
+<text x="376" y="335" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">第 4 位  tls      第 5 位  child_tid</text>
+<polygon points="548,407 554.6,395 541.4,395" fill="#3156c9"/>
+<polyline points="376,350 376,378 548,378 548,396.8" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<polygon points="376,593 382.6,581 369.4,581" fill="#3156c9"/>
+<polyline points="548,531 548,562 376,562 376,582.8" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="104" y="595" width="544" height="62" rx="6" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="376" y="635" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#3156c9" text-anchor="middle" xml:space="preserve">恢复 satp 和 sepc     →     sret</text>
+<text x="376" y="699" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">父线程从 ecall 的下一条指令继续</text>
+</g>
+<g id="loongarch64">
+<text x="1064" y="150" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="30" font-weight="700" fill="#6545b8" text-anchor="middle" xml:space="preserve">LoongArch64</text>
+<text x="1064" y="191" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#142343" text-anchor="middle" xml:space="preserve">syscall 0     ·     调用号 220</text>
+<polygon points="1064,231 1070.6,219 1057.4,219" fill="#6545b8"/>
+<polyline points="1064,204 1064,220.8" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="792" y="233" width="544" height="117" rx="6" fill="#f4f1ff" stroke="#6545b8" stroke-width="2"/>
+<text x="1064" y="269" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="700" fill="#6545b8" text-anchor="middle" xml:space="preserve">oscomp_trap_entry</text>
+<text x="1064" y="304" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#142343" text-anchor="middle" xml:space="preserve">ESTAT 的 ECODE_SYS 分支</text>
+<text x="1064" y="335" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">第 4 位  child_tid      第 5 位  tls</text>
+<polygon points="892,407 898.6,395 885.4,395" fill="#6545b8"/>
+<polyline points="1064,350 1064,378 892,378 892,396.8" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<polygon points="1064,593 1070.6,581 1057.4,581" fill="#6545b8"/>
+<polyline points="892,531 892,562 1064,562 1064,582.8" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="792" y="595" width="544" height="62" rx="6" fill="#f4f1ff" stroke="#6545b8" stroke-width="2"/>
+<text x="1064" y="635" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#6545b8" text-anchor="middle" xml:space="preserve">恢复 PGDL 和 ERA     →     ertn</text>
+<text x="1064" y="699" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">父线程从 syscall 的下一条指令继续</text>
+</g>
+<g id="dispatch">
+<rect x="314" y="408" width="812" height="123" rx="6" fill="#fff" stroke="#142343" stroke-width="2.5"/>
+<text x="720" y="445" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">syscall_dispatch    /    SYS_CLONE</text>
+<text x="720" y="483" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#142343" text-anchor="middle" xml:space="preserve">按目标架构取出 tls 和 child_tid，统一传给 sys_clone</text>
+<text x="720" y="515" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">普通返回时将结果写入 a0，保存的返回地址已前移 4 字节</text>
+</g>
+</svg>

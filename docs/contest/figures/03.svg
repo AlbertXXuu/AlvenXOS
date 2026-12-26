@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="810" viewBox="0 0 1440 810" role="img" aria-labelledby="title desc">
+<title id="title">clone 创建任务时，哪些资源会共享？</title><desc id="desc">共享地址空间的两个任务可以属于不同线程组，各自保留独立的寄存器现场。</desc>
+<rect x="0" y="0" width="1440" height="810" rx="0" ry="0" fill="#fff" stroke="none" stroke-width="0"/>
+<g id="heading">
+<text x="48" y="65" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="36" font-weight="700" fill="#142343" xml:space="preserve">clone 创建任务时，哪些资源会共享？</text>
+<text x="1392" y="60" text-anchor="end" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="700" fill="#435578" xml:space="preserve">AlvenXOS   /   03</text>
+<line x1="48" y1="94" x2="1392" y2="94" stroke="#dce3f3" stroke-width="2"/>
+</g>
+<g id="conclusion">
+<line x1="48" y1="740" x2="1392" y2="740" stroke="#dce3f3" stroke-width="2"/>
+<text x="48" y="784" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#142343" xml:space="preserve">共享地址空间的两个任务可以属于不同线程组，各自保留独立的寄存器现场。</text>
+</g>
+<g id="flag-requirements">
+<rect x="48" y="128" width="348" height="100" rx="7" ry="7" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="222.0" y="172.0" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="700" fill="#3156c9" xml:space="preserve">CLONE_THREAD</text>
+<text x="222.0" y="207.0" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#142343" xml:space="preserve">加入调用者的线程组</text>
+<text x="471" y="163" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" xml:space="preserve">必须设置</text>
+<line x1="397" y1="182" x2="532.0" y2="182.0" stroke="#3156c9" stroke-width="3"/>
+<polygon points="544,182 531.00,188.89 531.00,175.11" fill="#3156c9"/>
+<rect x="546" y="128" width="348" height="100" rx="7" ry="7" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="720.0" y="172.0" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="700" fill="#3156c9" xml:space="preserve">CLONE_SIGHAND</text>
+<text x="720.0" y="207.0" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#142343" xml:space="preserve">共享信号处理表</text>
+<text x="969" y="163" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" xml:space="preserve">必须设置</text>
+<line x1="895" y1="182" x2="1030.0" y2="182.0" stroke="#3156c9" stroke-width="3"/>
+<polygon points="1042,182 1029.00,188.89 1029.00,175.11" fill="#3156c9"/>
+<rect x="1044" y="128" width="348" height="100" rx="7" ry="7" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="1218.0" y="172.0" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="700" fill="#3156c9" xml:space="preserve">CLONE_VM</text>
+<text x="1218.0" y="207.0" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#142343" xml:space="preserve">共享地址空间</text>
+</g>
+<g id="example">
+<text x="48" y="302" text-anchor="start" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#142343" xml:space="preserve">只设置 CLONE_VM 时</text>
+<line x1="365" y1="292" x2="1392" y2="292" stroke="#dce3f3" stroke-width="2"/>
+<g id="process-A">
+<rect x="49" y="338" width="432" height="262" rx="7" ry="7" fill="#fff" stroke="#aebfdf" stroke-width="2"/>
+<text x="265" y="382" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#142343" xml:space="preserve">父进程  ·  线程组 A</text>
+<line x1="73" y1="402" x2="457" y2="402" stroke="#dce3f3" stroke-width="2"/>
+<text x="265" y="444" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#6545b8" xml:space="preserve">寄存器现场 A</text>
+<text x="265" y="482" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">clone 返回子进程 ID</text>
+<line x1="73" y1="505" x2="457" y2="505" stroke="#dce3f3" stroke-width="2"/>
+<text x="265" y="543" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#142343" xml:space="preserve">文件描述符表 A</text>
+<text x="265" y="578" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#142343" xml:space="preserve">文件系统上下文 A</text>
+</g>
+<g id="process-B">
+<rect x="959" y="338" width="432" height="262" rx="7" ry="7" fill="#fff" stroke="#aebfdf" stroke-width="2"/>
+<text x="1175" y="382" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#142343" xml:space="preserve">子进程  ·  线程组 B</text>
+<line x1="983" y1="402" x2="1367" y2="402" stroke="#dce3f3" stroke-width="2"/>
+<text x="1175" y="444" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#6545b8" xml:space="preserve">寄存器现场 B</text>
+<text x="1175" y="482" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" xml:space="preserve">clone 返回 0</text>
+<line x1="983" y1="505" x2="1367" y2="505" stroke="#dce3f3" stroke-width="2"/>
+<text x="1175" y="543" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#142343" xml:space="preserve">文件描述符表 B</text>
+<text x="1175" y="578" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#142343" xml:space="preserve">文件系统上下文 B</text>
+</g>
+<rect x="564" y="409" width="312" height="119" rx="7" ry="7" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="720.0" y="462.5" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="30" font-weight="700" fill="#3156c9" xml:space="preserve">同一地址空间</text>
+<text x="720.0" y="497.5" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#142343" xml:space="preserve">共享页表根</text>
+<line x1="482" y1="469" x2="551.0" y2="469.0" stroke="#3156c9" stroke-width="3"/>
+<polygon points="563,469 550.00,475.89 550.00,462.11" fill="#3156c9"/>
+<line x1="958" y1="469" x2="889.0" y2="469.0" stroke="#3156c9" stroke-width="3"/>
+<polygon points="877,469 890.00,462.11 890.00,475.89" fill="#3156c9"/>
+</g>
+<g id="optional-sharing">
+<text x="720" y="677" text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#435578" xml:space="preserve">CLONE_FILES 控制文件描述符表的共享，CLONE_FS 控制文件系统上下文的共享。</text>
+</g>
+</svg>

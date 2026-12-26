@@ -1,0 +1,485 @@
+diff --git a/compat/ext4_view/src/file.rs b/compat/ext4_view/src/file.rs
+index c9e6b7c..d8bb6fb 100644
+--- a/compat/ext4_view/src/file.rs
++++ b/compat/ext4_view/src/file.rs
+@@ -206,17 +206,18 @@ impl File {
+     ///
+     /// Seeking past the end of the file is allowed.
+     pub fn seek_to(&mut self, position: u64) -> Result<(), Ext4Error> {
+-        // Reset iteration.
+-        self.file_blocks = FileBlocks::new(self.fs.clone(), &self.inode)?;
+-        self.block_index = None;
+-
+-        // Advance the block iterator by the number of whole blocks in
+-        // `position`.
+-        let num_blocks = position / self.fs.0.superblock.block_size.to_nz_u64();
+-        for _ in 0..num_blocks {
+-            self.file_blocks.next();
++        if position == self.position {
++            return Ok(());
+         }
+-
++        if position < self.inode.metadata.size_in_bytes {
++            // The inode stores its block count as a u32, and the target lies
++            // within the file.
++            let block = position / self.fs.0.superblock.block_size.to_nz_u64();
++            let mut blocks = FileBlocks::new(self.fs.clone(), &self.inode)?;
++            blocks.seek_to_block(u32::try_from(block).unwrap())?;
++            self.file_blocks = blocks;
++        }
++        self.block_index = None;
+         self.position = position;
+ 
+         Ok(())
+diff --git a/compat/ext4_view/src/iters/extents.rs b/compat/ext4_view/src/iters/extents.rs
+index 4236c8a..3f91302 100644
+--- a/compat/ext4_view/src/iters/extents.rs
++++ b/compat/ext4_view/src/iters/extents.rs
+@@ -7,6 +7,7 @@
+ // except according to those terms.
+ 
+ use crate::Ext4;
++use crate::block_index::FileBlockIndex;
+ use crate::checksum::Checksum;
+ use crate::error::{CorruptKind, Ext4Error};
+ use crate::extent::Extent;
+@@ -146,6 +147,24 @@ impl ToVisitItem {
+         let end = start.checked_add(ENTRY_SIZE_IN_BYTES).unwrap();
+         self.node.get(start..end)
+     }
++
++    /// Position the iterator to visit the last entry starting at or before
++    /// this block. Before the first entry, start at the first entry instead.
++    fn seek_to_block(&mut self, block: FileBlockIndex) {
++        let mut first = 1;
++        let mut end = self.node.len() / ENTRY_SIZE_IN_BYTES;
++        while first < end {
++            let middle = first + (end - first) / 2;
++            let start = read_u32le(&self.node, middle * ENTRY_SIZE_IN_BYTES);
++            if start <= block {
++                first = middle + 1;
++            } else {
++                end = middle;
++            }
++        }
++        // next_impl increments the entry index before reading it.
++        self.entry = u32::try_from(first.saturating_sub(2)).unwrap();
++    }
+ }
+ 
+ /// Iterator of an inode's extent tree.
+@@ -171,6 +190,19 @@ impl Extents {
+         })
+     }
+ 
++    /// Descend directly to the candidate leaf, retaining the traversal stack
++    /// so that reads can continue into later leaves.
++    pub(crate) fn seek_to_block(&mut self, block: FileBlockIndex) -> Result<(), Ext4Error> {
++        while let Some(item) = self.to_visit.last_mut() {
++            item.seek_to_block(block);
++            if item.depth == 0 || item.node.len() == ENTRY_SIZE_IN_BYTES {
++                break;
++            }
++            let _ = self.next_impl()?;
++        }
++        Ok(())
++    }
++
+     // Step to the next entry.
+     //
+     // This is factored out of `Iterator::next` for clarity and ease of
+@@ -207,19 +239,25 @@ impl Extents {
+             return Ok(None);
+         };
+ 
+-        if item.depth == 0 {
++        let depth = item.depth;
++        if depth == 0 {
+             let ee_block = read_u32le(entry, 0);
+             let ee_len = read_u16le(entry, 4);
+             let ee_start_hi = read_u16le(entry, 6);
+             let ee_start_low = read_u32le(entry, 8);
+ 
+-            let start_block =
+-                u64_from_hilo(u32::from(ee_start_hi), ee_start_low);
++            // Extents longer than the initialized limit encode an unwritten
++            // run. Reads from these allocated blocks return zeroes.
++            let (start_block, num_blocks) = if ee_len > 0x8000 {
++                (0, ee_len - 0x8000)
++            } else {
++                (u64_from_hilo(u32::from(ee_start_hi), ee_start_low), ee_len)
++            };
+ 
+             return Ok(Some(Extent {
+                 block_within_file: ee_block,
+                 start_block,
+-                num_blocks: ee_len,
++                num_blocks,
+             }));
+         } else {
+             let ei_leaf_lo = read_u32le(entry, 4);
+@@ -233,6 +271,9 @@ impl Extents {
+                 .read_from_block(child_block, 0, &mut child_header)?;
+             let child_header =
+                 NodeHeader::from_bytes(&child_header, self.inode)?;
++            if child_header.depth != depth - 1 {
++                return Err(CorruptKind::ExtentDepth(self.inode).into());
++            }
+ 
+             // The checksum is written in the four bytes directly after
+             // the node.
+diff --git a/compat/ext4_view/src/iters/file_blocks.rs b/compat/ext4_view/src/iters/file_blocks.rs
+index d7c3e43..3beda2b 100644
+--- a/compat/ext4_view/src/iters/file_blocks.rs
++++ b/compat/ext4_view/src/iters/file_blocks.rs
+@@ -9,7 +9,7 @@
+ mod block_map;
+ mod extents_blocks;
+ 
+-use crate::block_index::FsBlockIndex;
++use crate::block_index::{FileBlockIndex, FsBlockIndex};
+ use crate::inode::{Inode, InodeFlags};
+ use crate::{Ext4, Ext4Error};
+ use block_map::BlockMap;
+@@ -40,6 +40,18 @@ impl FileBlocks {
+             Ok(Self(FileBlocksInner::BlockMap(BlockMap::new(fs, inode))))
+         }
+     }
++
++    pub(crate) fn seek_to_block(&mut self, block: FileBlockIndex) -> Result<(), Ext4Error> {
++        match &mut self.0 {
++            FileBlocksInner::ExtentsBlocks(iter) => iter.seek_to_block(block),
++            FileBlocksInner::BlockMap(iter) => {
++                for next in iter.take(usize::try_from(block).unwrap()) {
++                    next?;
++                }
++                Ok(())
++            }
++        }
++    }
+ }
+ 
+ impl Iterator for FileBlocks {
+diff --git a/compat/ext4_view/src/iters/file_blocks/extents_blocks.rs b/compat/ext4_view/src/iters/file_blocks/extents_blocks.rs
+index fdee4f3..0c490d0 100644
+--- a/compat/ext4_view/src/iters/file_blocks/extents_blocks.rs
++++ b/compat/ext4_view/src/iters/file_blocks/extents_blocks.rs
+@@ -62,6 +62,24 @@ impl ExtentsBlocks {
+         })
+     }
+ 
++    pub(super) fn seek_to_block(&mut self, block: FileBlockIndex) -> Result<(), Ext4Error> {
++        self.extents.seek_to_block(block)?;
++        self.block_within_file = block;
++        for extent in self.extents.by_ref() {
++            let extent = extent?;
++            let end = u64::from(extent.block_within_file) + u64::from(extent.num_blocks);
++            if end <= u64::from(block) {
++                continue;
++            }
++            self.blocks_remaining_in_hole = extent.block_within_file.saturating_sub(block);
++            self.block_within_extent = u16::try_from(block.saturating_sub(extent.block_within_file))
++                .expect("target block lies before the end of the extent");
++            self.extent = Some(extent);
++            break;
++        }
++        Ok(())
++    }
++
+     fn next_impl(&mut self) -> Result<Option<FsBlockIndex>, Ext4Error> {
+         if self.block_within_file >= self.num_blocks_total {
+             self.is_done = true;
+@@ -146,10 +164,14 @@ impl ExtentsBlocks {
+             return Ok(None);
+         }
+ 
+-        let block = extent
+-            .start_block
+-            .checked_add(u64::from(self.block_within_extent))
+-            .ok_or(CorruptKind::ExtentBlock(self.inode))?;
++        let block = if extent.start_block == 0 {
++            0
++        } else {
++            extent
++                .start_block
++                .checked_add(u64::from(self.block_within_extent))
++                .ok_or(CorruptKind::ExtentBlock(self.inode))?
++        };
+ 
+         // OK to unwrap: `block_within_extent` is less than `num_blocks`
+         // (checked above) so adding `1` cannot fail.
+diff --git a/compat/oscomp-runner/src/ext4_vfs.rs b/compat/oscomp-runner/src/ext4_vfs.rs
+index 8030670..1d3101d 100644
+--- a/compat/oscomp-runner/src/ext4_vfs.rs
++++ b/compat/oscomp-runner/src/ext4_vfs.rs
+@@ -9,10 +9,13 @@ use alloc::string::{String, ToString};
+ use alloc::vec::Vec;
+ use axfs_vfs::{VfsDirEntry, VfsError, VfsNodeAttr, VfsNodeOps, VfsNodePerm, VfsNodeRef, VfsNodeType, VfsOps, VfsResult};
+ use axstd::sync::Mutex;
+-use ext4_view::{Ext4, Ext4Error, Ext4Read, FileType};
++use core::ops::RangeInclusive;
++use ext4_view::{Ext4, Ext4Error, Ext4Read, File, FileType};
+ use lazyinit::LazyInit;
+ 
+ const BLOCK_SIZE: u64 = 512;
++const MAX_READERS: usize = 8;
++const WHOLE_FILE_CACHE_SIZES: RangeInclusive<u64> = 32 * 1024..=4 * 1024 * 1024;
+ 
+ struct Ext4Volume {
+     fs: Ext4,
+@@ -20,24 +23,54 @@ struct Ext4Volume {
+     // Nodes are recreated on path lookup. Retain a few large immutable files
+     // across opens so concurrent executables do not reread the same disk blocks.
+     recent: VecDeque<(String, Arc<Vec<u8>>)>,
++    // File cursors retain extent traversal state across sequential reads.
++    // File data is shared through the ext4 block cache.
++    readers: VecDeque<(String, File)>,
+ }
+ 
+ impl Ext4Volume {
++    fn cached_contents(&mut self, path: &str) -> Option<Arc<Vec<u8>>> {
++        let index = self.recent.iter().position(|(name, _)| name == path)?;
++        let entry = self.recent.remove(index).unwrap();
++        let data = entry.1.clone();
++        self.recent.push_front(entry);
++        Some(data)
++    }
++
+     fn contents(&mut self, path: &str) -> VfsResult<Arc<Vec<u8>>> {
+-        if let Some(index) = self.recent.iter().position(|(name, _)| name == path) {
+-            let entry = self.recent.remove(index).unwrap();
+-            let data = entry.1.clone();
+-            self.recent.push_front(entry);
++        if let Some(data) = self.cached_contents(path) {
+             return Ok(data);
+         }
+         let data = Arc::new(self.fs.read(path).map_err(as_vfs_err)?);
+         // At most 16 MiB retained per mounted read-only EXT4 volume.
+-        if (32 * 1024..=4 * 1024 * 1024).contains(&data.len()) {
++        if WHOLE_FILE_CACHE_SIZES.contains(&(data.len() as u64)) {
+             if self.recent.len() == 4 { self.recent.pop_back(); }
+             self.recent.push_front((path.to_string(), data.clone()));
+         }
+         Ok(data)
+     }
++
++    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
++        let index = self.readers.iter().position(|(name, _)| name == path);
++        let (path, mut file) = match index {
++            Some(index) => self.readers.remove(index).unwrap(),
++            None => (path.to_string(), self.fs.open(path).map_err(as_vfs_err)?),
++        };
++        file.seek_to(offset).map_err(as_vfs_err)?;
++        let mut len = 0;
++        while len < buf.len() {
++            let count = file.read_bytes(&mut buf[len..]).map_err(as_vfs_err)?;
++            if count == 0 {
++                break;
++            }
++            len += count;
++        }
++        if self.readers.len() == MAX_READERS {
++            self.readers.pop_back();
++        }
++        self.readers.push_front((path, file));
++        Ok(len)
++    }
+ }
+ 
+ // The reader is Send and Ext4 is constructed inside this adapter. Its Rc
+@@ -77,7 +110,7 @@ impl Ext4FileSystem {
+         let mut volume = self.root_dir.volume.lock();
+         match advice {
+             // The volume caches whole immutable files in this size class.
+-            3 if (32 * 1024..=4 * 1024 * 1024).contains(&size) => {
++            3 if WHOLE_FILE_CACHE_SIZES.contains(&size) => {
+                 let _ = volume.contents(path);
+             }
+             4 if offset == 0 && (len == 0 || len >= size) => {
+@@ -109,7 +142,12 @@ impl Ext4FileSystem {
+     }
+ 
+     pub fn new(reader: impl Ext4Read + Send + 'static) -> Result<Self, Ext4Error> {
+-        let volume = Arc::new(Mutex::new(Ext4Volume { fs: Ext4::load(Box::new(reader))?, recent: VecDeque::new(), symlink_targets: BTreeMap::new() }));
++        let volume = Arc::new(Mutex::new(Ext4Volume {
++            fs: Ext4::load(Box::new(reader))?,
++            symlink_targets: BTreeMap::new(),
++            recent: VecDeque::new(),
++            readers: VecDeque::new(),
++        }));
+         let root_dir = Arc::new(Ext4DirNode {
+             path: String::from("/"),
+             volume,
+@@ -136,8 +174,6 @@ pub struct Ext4FileNode {
+     perm: VfsNodePerm,
+     size: u64,
+     volume: Arc<Mutex<Ext4Volume>>,
+-    /// Cached file content to avoid repeated slow ext4 reads.
+-    cache: Mutex<Option<Arc<Vec<u8>>>>,
+ }
+ 
+ fn as_vfs_err(e: ext4_view::Ext4Error) -> VfsError {
+@@ -234,7 +270,6 @@ impl VfsNodeOps for Ext4DirNode {
+                         size: meta.len(),
+                         perm: VfsNodePerm::from_bits_retain(meta.mode()),
+                         volume: self.volume.clone(),
+-                        cache: Mutex::new(None),
+                     })
+                 };
+ 
+@@ -322,19 +357,27 @@ impl VfsNodeOps for Ext4FileNode {
+     }
+ 
+     fn read_at(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
+-        let mut cache = self.cache.lock();
+-        if cache.is_none() {
+-            *cache = Some(self.volume.lock().contents(&self.path)?);
++        if buf.is_empty() || offset >= self.size {
++            return Ok(0);
+         }
+ 
+-        let data = cache.as_ref().unwrap();
+-        let start = offset as usize;
+-        if start >= data.len() {
+-            return Ok(0);
++        let mut volume = self.volume.lock();
++        let data = if offset == 0
++            && buf.len() as u64 >= self.size
++            && WHOLE_FILE_CACHE_SIZES.contains(&self.size)
++        {
++            Some(volume.contents(&self.path)?)
++        } else {
++            volume.cached_contents(&self.path)
++        };
++        if let Some(data) = data {
++            drop(volume);
++            let start = usize::try_from(offset).unwrap_or(usize::MAX);
++            let bytes = data.get(start..).unwrap_or_default();
++            let len = bytes.len().min(buf.len());
++            buf[..len].copy_from_slice(&bytes[..len]);
++            return Ok(len);
+         }
+-        let end = (start + buf.len()).min(data.len());
+-        let len = end - start;
+-        buf[..len].copy_from_slice(&data[start..end]);
+-        Ok(len)
++        volume.read_at(&self.path, offset, buf)
+     }
+ }
+diff --git a/compat/oscomp-runner/src/memfs.rs b/compat/oscomp-runner/src/memfs.rs
+index c970239..ded8eff 100644
+--- a/compat/oscomp-runner/src/memfs.rs
++++ b/compat/oscomp-runner/src/memfs.rs
+@@ -557,12 +557,26 @@ impl FileHandle {
+     }
+ 
+     pub fn read_at(&self, offset: u64, count: usize) -> AxResult<Vec<u8>> {
+-        match &self.0.lock().data {
++        let file = self.0.lock();
++        match &file.data {
+             FileData::Ext2(disk) => disk.read(offset, count),
+             FileData::Mapped(pages) => Ok(pages.file_bytes(usize::try_from(offset).unwrap_or(usize::MAX), count)?),
+             FileData::Ext4(path, _) => {
+-                let data = read_ext4(path).ok_or(AxError::NotFound)?;
+-                Self::copy_bytes(read_range(&data, offset, count))
++                use axstd::io::{Read, Seek, SeekFrom};
++
++                let remaining = file.meta.size.saturating_sub(offset);
++                let len = count.min(usize::try_from(remaining).unwrap_or(usize::MAX));
++                let mut bytes = Vec::new();
++                if len == 0 {
++                    return Ok(bytes);
++                }
++                bytes.try_reserve_exact(len).map_err(|_| AxError::NoMemory)?;
++                bytes.resize(len, 0);
++                let mut source = axstd::fs::File::open(path)?;
++                source.seek(SeekFrom::Start(offset))?;
++                let read = source.read(&mut bytes)?;
++                bytes.truncate(read);
++                Ok(bytes)
+             }
+             FileData::Ram(data) => Self::copy_bytes(read_range(data, offset, count)),
+         }
+diff --git a/compat/oscomp-runner/src/net.rs b/compat/oscomp-runner/src/net.rs
+index 951c151..59bc54a 100644
+--- a/compat/oscomp-runner/src/net.rs
++++ b/compat/oscomp-runner/src/net.rs
+@@ -431,13 +431,23 @@ impl TcpSocket {
+     }
+ 
+     fn send(&self, buf: &[u8], force_nonblocking: bool) -> AxResult<usize> {
++        let nonblocking = force_nonblocking || self.is_nonblocking();
+         let timeout = self.timeouts.lock().send;
+-        wait_for_socket(force_nonblocking || self.is_nonblocking(), timeout, || {
++        let mut sent = 0;
++        let result = wait_for_socket(nonblocking, timeout, || {
+             if self.full_shut.load(Ordering::Acquire) {
+                 return Err(AxError::BrokenPipe);
+             }
+-            api::ax_tcp_try_send(&self.handle, buf).map_err(AxError::from)
+-        })
++            sent += api::ax_tcp_try_send(&self.handle, &buf[sent..])?;
++            if nonblocking || sent == buf.len() {
++                Ok(sent)
++            } else {
++                // Keep the same deadline while waiting for buffer space.
++                Err(AxError::WouldBlock)
++            }
++        });
++        // Preserve progress if the socket times out, closes or is interrupted.
++        if sent != 0 { Ok(sent) } else { result }
+     }
+ 
+     fn recv(&self, buf: &mut [u8], force_nonblocking: bool) -> AxResult<usize> {
+diff --git a/compat/oscomp-runner/src/task.rs b/compat/oscomp-runner/src/task.rs
+index 78773b7..928eb00 100644
+--- a/compat/oscomp-runner/src/task.rs
++++ b/compat/oscomp-runner/src/task.rs
+@@ -233,8 +233,8 @@ pub fn current_trap_cx() -> &'static mut TrapContext {
+     }
+ }
+ 
+-/// Borrow the saved register image without reloading it from the trampoline.
+-#[cfg(target_arch = "riscv64")]
++/// Borrow the saved register image without reloading its backing page.
++#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+ pub(crate) fn cached_trap_cx_mut() -> &'static mut TrapContext {
+     let ext = current_task_ext_ptr();
+     // Only the running task accesses its own cache.
+diff --git a/compat/oscomp-runner/src/trap_la64/mod.rs b/compat/oscomp-runner/src/trap_la64/mod.rs
+index 3a7978b..27e08a6 100644
+--- a/compat/oscomp-runner/src/trap_la64/mod.rs
++++ b/compat/oscomp-runner/src/trap_la64/mod.rs
+@@ -322,17 +322,21 @@ pub fn trap_handler() -> ! {
+         let writeback_needed;
+         match ecode {
+             ECODE_SYS => {
+-                let (cx, syscall_pc, sys_num, args) = {
++                let (syscall_pc, sys_num, args) = {
+                     let cx = current_trap_cx();
+                     let syscall_pc = cx.sepc;
+                     cx.sepc += 4; // `syscall` is a 4-byte instruction
+                     let sys_num = cx.x[17];
+                     let args = [cx.x[10], cx.x[11], cx.x[12], cx.x[13], cx.x[14], cx.x[15]];
+-                    (cx, syscall_pc, sys_num, args)
++                    (syscall_pc, sys_num, args)
+                 };
+                 // Save the incoming a0 before the syscall replaces r4 with its return value.
+                 crate::task::record_core_trap(CoreTrap { orig_a0: args[0], badv: 0 });
++                // Let local deadlines wake tasks even when every runnable
++                // user task is inside a blocking syscall.
++                axhal::asm::enable_irqs();
+                 let result = syscall_dispatch(sys_num, args);
++                axhal::asm::disable_irqs();
+                 if matches!(sys_num, SYS_WAITPID | SYS_WAITID)
+                     && result == -(axerrno::LinuxError::EINTR.code() as isize)
+                 {
+@@ -344,7 +348,7 @@ pub fn trap_handler() -> ! {
+                     // before returning so it does not overwrite that frame.
+                     current_trap_cx();
+                 } else {
+-                    cx.x[10] = result as usize;
++                    crate::task::cached_trap_cx_mut().x[10] = result as usize;
+                 }
+                 writeback_needed = sys_num != SYS_RT_SIGRETURN;
+             }

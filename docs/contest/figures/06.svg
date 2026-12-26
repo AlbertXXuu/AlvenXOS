@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="810" viewBox="0 0 1440 810">
+<title>dup 和再次 open，哪两个描述符共享读偏移？</title>
+<desc>普通文件示例。fd 3 和其副本 fd 4 指向同一对偏移和状态引用。fd 5 再次打开同一个文件，读取位置独立。</desc>
+<rect x="0" y="0" width="1440" height="810" fill="#fff"/>
+<g id="heading">
+<text x="48" y="65" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="36" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">dup 和再次 open，哪两个描述符共享读偏移？</text>
+<text x="1392" y="60" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="700" fill="#435578" text-anchor="end" xml:space="preserve">AlvenXOS   /   06</text>
+<line x1="48" y1="94" x2="1392" y2="94" stroke="#dce3f3" stroke-width="2"/>
+</g>
+<g id="conclusion">
+<line x1="48" y1="740" x2="1392" y2="740" stroke="#dce3f3" stroke-width="2"/>
+<text x="48" y="784" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">dup 复制描述符表项，继续共享偏移和打开状态。再次 open 会分配新的偏移，即使路径完全相同。</text>
+</g>
+<g id="section-labels">
+<text x="62" y="152" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">进程描述符表  FdTable</text>
+<text x="520" y="152" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">每次打开持有的状态</text>
+<text x="1054" y="152" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">VFS 下的普通文件</text>
+<line x1="62" y1="174" x2="1376" y2="174" stroke="#dce3f3" stroke-width="2"/>
+</g>
+<g id="descriptors">
+<rect x="62" y="204" width="328" height="85" rx="6" fill="#fff" stroke="#3156c9" stroke-width="2"/>
+<text x="84" y="257" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#3156c9" text-anchor="start" xml:space="preserve">fd 3</text>
+<line x1="177" y1="216" x2="177" y2="277" stroke="#dce3f3" stroke-width="2"/>
+<text x="205" y="256" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#142343" text-anchor="start" xml:space="preserve">首次 open</text>
+<rect x="62" y="334" width="328" height="85" rx="6" fill="#fff" stroke="#3156c9" stroke-width="2"/>
+<text x="84" y="387" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#3156c9" text-anchor="start" xml:space="preserve">fd 4</text>
+<line x1="177" y1="346" x2="177" y2="407" stroke="#dce3f3" stroke-width="2"/>
+<text x="205" y="386" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#142343" text-anchor="start" xml:space="preserve">dup(3)</text>
+<rect x="62" y="499" width="328" height="85" rx="6" fill="#fff" stroke="#6545b8" stroke-width="2"/>
+<text x="84" y="552" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#6545b8" text-anchor="start" xml:space="preserve">fd 5</text>
+<line x1="177" y1="511" x2="177" y2="572" stroke="#dce3f3" stroke-width="2"/>
+<text x="205" y="551" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#142343" text-anchor="start" xml:space="preserve">再次 open</text>
+<text x="64" y="470" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="start" xml:space="preserve">每个 fd 单独保存 CLOEXEC</text>
+</g>
+<g id="shared-offset">
+<polygon points="514,279 502,272.4 502,285.6" fill="#3156c9"/>
+<polyline points="390,246 451,246 451,279 503.8,279" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<polygon points="514,346 502,339.4 502,352.6" fill="#3156c9"/>
+<polyline points="390,376 451,376 451,346 503.8,346" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="516" y="217" width="415" height="188" rx="6" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="723" y="261" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#3156c9" text-anchor="middle" xml:space="preserve">第一次打开</text>
+<text x="723" y="313" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">偏移量    0  →  4 字节</text>
+<text x="723" y="367" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">共享偏移量和打开状态两项引用</text>
+<polygon points="514,541 502,534.4 502,547.6" fill="#6545b8"/>
+<polyline points="390,541 503.8,541" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="516" y="464" width="415" height="150" rx="6" fill="#f4f1ff" stroke="#6545b8" stroke-width="2"/>
+<text x="723" y="506" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#6545b8" text-anchor="middle" xml:space="preserve">第二次打开</text>
+<text x="723" y="552" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">偏移量仍为 0</text>
+<text x="723" y="592" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">偏移量和打开状态均独立</text>
+</g>
+<g id="same-file">
+<polygon points="1050,359 1038,352.4 1038,365.6" fill="#3156c9"/>
+<polyline points="931,310 990,310 990,359 1039.8,359" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<polygon points="1050,454 1038,447.4 1038,460.6" fill="#6545b8"/>
+<polyline points="931,541 990,541 990,454 1039.8,454" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="1052" y="279" width="320" height="256" rx="6" fill="#fff" stroke="#435578" stroke-width="2"/>
+<text x="1212" y="324" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">同一个文件</text>
+<text x="1212" y="365" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">/data</text>
+<rect x="1072" y="399" width="35" height="53" rx="0" fill="#eef4ff" stroke="#dce3f3" stroke-width="1"/>
+<text x="1089.5" y="435" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">A</text>
+<rect x="1107" y="399" width="35" height="53" rx="0" fill="#eef4ff" stroke="#dce3f3" stroke-width="1"/>
+<text x="1124.5" y="435" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">B</text>
+<rect x="1142" y="399" width="35" height="53" rx="0" fill="#eef4ff" stroke="#dce3f3" stroke-width="1"/>
+<text x="1159.5" y="435" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">C</text>
+<rect x="1177" y="399" width="35" height="53" rx="0" fill="#eef4ff" stroke="#dce3f3" stroke-width="1"/>
+<text x="1194.5" y="435" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">D</text>
+<rect x="1212" y="399" width="35" height="53" rx="0" fill="#fff" stroke="#dce3f3" stroke-width="1"/>
+<text x="1229.5" y="435" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">E</text>
+<rect x="1247" y="399" width="35" height="53" rx="0" fill="#fff" stroke="#dce3f3" stroke-width="1"/>
+<text x="1264.5" y="435" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">F</text>
+<rect x="1282" y="399" width="35" height="53" rx="0" fill="#fff" stroke="#dce3f3" stroke-width="1"/>
+<text x="1299.5" y="435" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">G</text>
+<rect x="1317" y="399" width="35" height="53" rx="0" fill="#fff" stroke="#dce3f3" stroke-width="1"/>
+<text x="1334.5" y="435" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#142343" text-anchor="middle" xml:space="preserve">H</text>
+<text x="1212" y="496" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">内容保持不变</text>
+</g>
+<g id="example">
+<text x="63" y="690" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">示例</text>
+<text x="148" y="690" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="400" fill="#142343" text-anchor="start" xml:space="preserve">先用 fd 3 读出 ABCD</text>
+<polygon points="526,681 514,674.4 514,687.6" fill="#435578"/>
+<polyline points="445,681 515.8,681" fill="none" stroke="#435578" stroke-width="2.8" stroke-linejoin="round"/>
+<text x="558" y="690" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#3156c9" text-anchor="start" xml:space="preserve">fd 4 接着从 E 开始读</text>
+<text x="966" y="690" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#6545b8" text-anchor="start" xml:space="preserve">fd 5 仍从 A 开始读</text>
+</g>
+</svg>

@@ -1,0 +1,9 @@
+source=8c7db1957dd056c141322cb84e442fb6de1c8753
+tree=6b787fee8fbd446117d23feabab045bd870028bc
+arch=riscv64
+qemu=QEMU emulator version 10.0.2
+host_timeout_seconds=330
+started_utc=2026-12-22T11:53:49Z
+kernel=kernel-rv
+run_disk=rv64-competition-composite-pristine.img
+finished_utc=2026-12-22T11:54:34Z
