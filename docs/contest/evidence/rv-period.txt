@@ -1,0 +1,285 @@
+OpenSBI v1.5.1
+   ____                    _____ ____ _____
+  / __ \                  / ____|  _ \_   _|
+ | |  | |_ __   ___ _ __ | (___ | |_) || |
+ | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
+ | |__| | |_) |  __/ | | |____) | |_) || |_
+  \____/| .__/ \___|_| |_|_____/|____/_____|
+        | |
+        |_|
+
+Platform Name             : riscv-virtio,qemu
+Platform Features         : medeleg
+Platform HART Count       : 1
+Platform IPI Device       : aclint-mswi
+Platform Timer Device     : aclint-mtimer @ 10000000Hz
+Platform Console Device   : uart8250
+Platform HSM Device       : ---
+Platform PMU Device       : ---
+Platform Reboot Device    : syscon-reboot
+Platform Shutdown Device  : syscon-poweroff
+Platform Suspend Device   : ---
+Platform CPPC Device      : ---
+Firmware Base             : 0x80000000
+Firmware Size             : 327 KB
+Firmware RW Offset        : 0x40000
+Firmware RW Size          : 71 KB
+Firmware Heap Offset      : 0x49000
+Firmware Heap Size        : 35 KB (total), 2 KB (reserved), 11 KB (used), 21 KB (free)
+Firmware Scratch Size     : 4096 B (total), 416 B (used), 3680 B (free)
+Runtime SBI Version       : 2.0
+
+Domain0 Name              : root
+Domain0 Boot HART         : 0
+Domain0 HARTs             : 0*
+Domain0 Region00          : 0x0000000000100000-0x0000000000100fff M: (I,R,W) S/U: (R,W)
+Domain0 Region01          : 0x0000000010000000-0x0000000010000fff M: (I,R,W) S/U: (R,W)
+Domain0 Region02          : 0x0000000002000000-0x000000000200ffff M: (I,R,W) S/U: ()
+Domain0 Region03          : 0x0000000080040000-0x000000008005ffff M: (R,W) S/U: ()
+Domain0 Region04          : 0x0000000080000000-0x000000008003ffff M: (R,X) S/U: ()
+Domain0 Region05          : 0x000000000c400000-0x000000000c5fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region06          : 0x000000000c000000-0x000000000c3fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region07          : 0x0000000000000000-0xffffffffffffffff M: () S/U: (R,W,X)
+Domain0 Next Address      : 0x0000000080800000
+Domain0 Next Arg1         : 0x00000000bfe00000
+Domain0 Next Mode         : S-mode
+Domain0 SysReset          : yes
+Domain0 SysSuspend        : yes
+
+Boot HART ID              : 0
+Boot HART Domain          : root
+Boot HART Priv Version    : v1.12
+Boot HART Base ISA        : rv64imafdch
+Boot HART ISA Extensions  : sstc,zicntr,zihpm,zicboz,zicbom,sdtrig,svadu
+Boot HART PMP Count       : 16
+Boot HART PMP Granularity : 2 bits
+Boot HART PMP Address Bits: 54
+Boot HART MHPM Info       : 16 (0x0007fff8)
+Boot HART Debug Triggers  : 2 triggers
+Boot HART MIDELEG         : 0x0000000000001666
+Boot HART MEDELEG         : 0x0000000000f0b509
+
+       d8888                            .d88888b.   .d8888b.
+      d88888                           d88P" "Y88b d88P  Y88b
+     d88P888                           888     888 Y88b.
+    d88P 888 888d888  .d8888b  .d88b.  888     888  "Y888b.
+   d88P  888 888P"   d88P"    d8P  Y8b 888     888     "Y88b.
+  d88P   888 888     888      88888888 888     888       "888
+ d8888888888 888     Y88b.    Y8b.     Y88b. .d88P Y88b  d88P
+d88P     888 888      "Y8888P  "Y8888   "Y88888P"   "Y8888P"
+
+arch = riscv64
+platform = riscv64-qemu-virt
+target = riscv64gc-unknown-none-elf
+build_mode = release
+log_level = warn
+
+smp = 1
+[myfs] mounting ext4 (read-only) via ext4_view...
+[disk] miss #1 start=1024 need=1024 cache=0..0
+[myfs] trying EXT4 root on /dev/vda1
+[disk] miss #1 start=1024 need=1024 cache=0..0
+[myfs] ext4 mounted successfully
+[disk] miss #2 start=2232320 need=32768 cache=1024..33792
+[disk] miss #3 start=35786752 need=32768 cache=2232320..2265088
+==== oscomp-runner start ====
+[TRACE] verbose tracing = true (switch it in compat/oscomp-runner/src/trace.rs)
+Initializing trap handling...
+Trap handling initialized.
+[dev] net eth0 (10.0.2.15)
+[dev] 22 device(s) registered
+[dev] block    7:0   /dev/loop0 [vda] 0 bytes, 512 B/block
+[dev] block    7:1   /dev/loop1 [vda] 0 bytes, 512 B/block
+[dev] block    7:2   /dev/loop2 [vda] 0 bytes, 512 B/block
+[dev] block    7:3   /dev/loop3 [vda] 0 bytes, 512 B/block
+[dev] block    7:4   /dev/loop4 [vda] 0 bytes, 512 B/block
+[dev] block    7:5   /dev/loop5 [vda] 0 bytes, 512 B/block
+[dev] block    7:6   /dev/loop6 [vda] 0 bytes, 512 B/block
+[dev] block    7:7   /dev/loop7 [vda] 0 bytes, 512 B/block
+[dev] block  254:0   /dev/vda [vda] 4313841664 bytes, 512 B/block
+[dev] block  254:1   /dev/vda1 [vda] 4294967296 bytes, 512 B/block
+[dev] block  254:2   /dev/vda2 [vda] 16777216 bytes, 512 B/block
+[dev] char     1:3   /dev/null [null] data sink / 1:3 (mem)
+[dev] char     1:5   /dev/zero [zero] infinite zeroes / 1:5 (mem)
+[dev] char     1:7   /dev/full [full] write returns ENOSPC / 1:7 (mem)
+[dev] char     1:8   /dev/random [random] xorshift64* DRBG (not cryptographically secure) / 1:8 (random)
+[dev] char     1:9   /dev/urandom [urandom] xorshift64* DRBG (not cryptographically secure) / 1:9 (random)
+[dev] char     5:0   /dev/tty [tty] 16550-compatible serial console (RX via IRQ) / 5:0 (tty)
+[dev] char     5:1   /dev/console [console] 16550-compatible serial console (RX via IRQ) / 5:1 (tty)
+[dev] char    10:125 /dev/cpu_dma_latency [cpu_dma_latency] character device / 10:125 (cpu_dma_latency)
+[dev] char    10:237 /dev/loop-control [loop-control] character device / 10:237 (loop-control)
+[dev] char   254:0   /dev/rtc0 [rtc0] goldfish real-time clock / 254:0 (rtc)
+[dev] net      0:0   eth0 [virtio_net] mac 52:54:00:12:34:56, ip 10.0.2.15
+[  0.140738 0:2 oscomp_runner::process:2925] Process Heap Initialization: pid=1, heap_base=0x40000000, initial_brk=0x40000000, stack_base=0x3ef00000, stack_size=1048576
+[TRACE] init: pid1 created (kernel-resident reaper, no task)
+[init] PID 1 ready: ppid=0, exe=/init, reaper of orphans
+==================================================
+Starting automatic test suite execution...
+==================================================
+Filesystem loaded successfully.
+Filesystem ready (ext4 read-only via ext4_view).
+[disk] miss #4 start=35823616 need=32768 cache=35786752..35819520
+[TRACE] switch: main -> gc
+[TRACE] switch: gc -> main
+[disk] miss #5 start=141877248 need=32768 cache=35823616..35856384
+[disk] miss #6 start=141910016 need=32768 cache=141877248..141910016
+[disk] miss #7 start=141942784 need=32768 cache=141910016..141942784
+[disk] miss #8 start=141975552 need=32768 cache=141942784..141975552
+[disk] miss #9 start=142008320 need=32768 cache=141975552..142008320
+[disk] miss #10 start=142041088 need=32768 cache=142008320..142041088
+[disk] miss #11 start=142073856 need=32768 cache=142041088..142073856
+[disk] miss #12 start=142106624 need=32768 cache=142073856..142106624
+[disk] miss #13 start=142139392 need=32768 cache=142106624..142139392
+[disk] miss #14 start=142172160 need=32768 cache=142139392..142172160
+[disk] miss #15 start=142204928 need=32768 cache=142172160..142204928
+[disk] miss #16 start=142237696 need=32768 cache=142204928..142237696
+[disk] miss #17 start=142270464 need=32768 cache=142237696..142270464
+[disk] miss #18 start=142303232 need=32768 cache=142270464..142303232
+[disk] miss #19 start=142336000 need=32768 cache=142303232..142336000
+[disk] miss #20 start=142368768 need=32768 cache=142336000..142368768
+[disk] miss #21 start=142401536 need=32768 cache=142368768..142401536
+[disk] miss #22 start=142434304 need=32768 cache=142401536..142434304
+[disk] miss #23 start=142467072 need=32768 cache=142434304..142467072
+[disk] miss #24 start=142499840 need=32768 cache=142467072..142499840
+[disk] miss #25 start=142532608 need=32768 cache=142499840..142532608
+[disk] miss #26 start=142565376 need=32768 cache=142532608..142565376
+[disk] miss #27 start=142598144 need=32768 cache=142565376..142598144
+[disk] miss #28 start=142630912 need=32768 cache=142598144..142630912
+[disk] miss #29 start=142663680 need=32768 cache=142630912..142663680
+[disk] miss #30 start=142696448 need=32768 cache=142663680..142696448
+[disk] miss #31 start=142729216 need=32768 cache=142696448..142729216
+[disk] miss #32 start=142761984 need=32768 cache=142729216..142761984
+[disk] miss #33 start=142794752 need=32768 cache=142761984..142794752
+[disk] miss #34 start=2232320 need=32768 cache=142794752..142827520
+[disk] miss #35 start=35786752 need=32768 cache=2232320..2265088
+[disk] miss #36 start=35823616 need=32768 cache=35786752..35819520
+[disk] miss #37 start=2147614720 need=32768 cache=35823616..35856384
+[disk] miss #38 start=2181169152 need=32768 cache=2147614720..2147647488
+[disk] miss #39 start=136867840 need=32768 cache=2181169152..2181201920
+[disk] miss #40 start=136900608 need=32768 cache=136867840..136900608
+[test_runner] RV64 original disk suite ABI=musl filter=Some("ltp")
+#### OS COMP TEST GROUP START ltp-musl ####
+[SUITE-PLAN] clock_nanosleep04
+[SUITE-PLAN] setitimer01
+[SUITE-PLAN] nanosleep01
+[SUITE-CASE-START] clock_nanosleep04
+RUN LTP CASE clock_nanosleep04
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+clock_nanosleep04.c:33: TINFO: Testing variant: vDSO or syscall with libc spec
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_MONOTONIC
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_REALTIME
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+clock_nanosleep04.c:33: TINFO: Testing variant: syscall with old kernel spec
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_MONOTONIC
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_REALTIME
+
+Summary:
+passed   4
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] clock_nanosleep04: session=2 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] clock_nanosleep04 session=2 remaining=0
+FAIL LTP CASE clock_nanosleep04 : 0
+[SUITE-CASE] clock_nanosleep04 status=pass exit=0
+[SUITE-CASE-START] setitimer01
+RUN LTP CASE setitimer01
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+setitimer01.c:151: TINFO: clock low-resolution: 10000000ns, time step: 10000us
+setitimer01.c:62: TINFO: tc->which = ITIMER_REAL
+setitimer01.c:68: TINFO: Test begin time: 0.314510s
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=29607
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[  0.679474 0:10 oscomp_runner::task:1117] [kernel] pid 7 terminated by signal 14 (exit_code=142)
+setitimer01.c:124: TPASS: Child received signal: SIGALRM
+setitimer01.c:132: TINFO: Test end time: 0.680512s
+setitimer01.c:62: TINFO: tc->which = ITIMER_VIRTUAL
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=40000
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[  1.074049 0:11 oscomp_runner::task:1117] [kernel] pid 8 terminated by signal 26 (exit_code=154)
+setitimer01.c:124: TPASS: Child received signal: SIGVTALRM
+setitimer01.c:62: TINFO: tc->which = ITIMER_PROF
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=40000
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[  1.454057 0:12 oscomp_runner::task:1117] [kernel] pid 9 terminated by signal 27 (exit_code=155)
+setitimer01.c:124: TPASS: Child received signal: SIGPROF
+
+Summary:
+passed   18
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] setitimer01: session=5 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setitimer01 session=5 remaining=0
+FAIL LTP CASE setitimer01 : 0
+[SUITE-CASE] setitimer01 status=pass exit=0
+[SUITE-CASE-START] nanosleep01
+RUN LTP CASE nanosleep01
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+sh: systemd-detect-virt: not found
+tst_timer_test.c:357: TINFO: CLOCK_MONOTONIC resolution 1000ns
+tst_timer_test.c:369: TINFO: prctl(PR_GET_TIMERSLACK) = 50us
+tst_test.c:1625: TINFO: Updating max runtime to 0h 00m 09s
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 39s
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 1000us 500 iterations, threshold 452.01us
+tst_timer_test.c:305: TINFO: min 1100us, max 1621us, median 1147us, trunc mean 1154.91us (discarded 25)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 2000us 500 iterations, threshold 452.01us
+tst_timer_test.c:305: TINFO: min 2102us, max 2445us, median 2159us, trunc mean 2166.19us (discarded 25)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 5000us 300 iterations, threshold 452.04us
+tst_timer_test.c:305: TINFO: min 5112us, max 5448us, median 5168us, trunc mean 5172.73us (discarded 15)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 10000us 100 iterations, threshold 452.33us
+tst_timer_test.c:305: TINFO: min 10129us, max 10430us, median 10187us, trunc mean 10198.92us (discarded 5)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 25000us 50 iterations, threshold 453.29us
+tst_timer_test.c:305: TINFO: min 25161us, max 25442us, median 25210us, trunc mean 25222.00us (discarded 2)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 100000us 10 iterations, threshold 539.00us
+tst_timer_test.c:305: TINFO: min 100168us, max 100353us, median 100207us, trunc mean 100209.44us (discarded 1)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 1000000us 2 iterations, threshold 4402.00us
+tst_timer_test.c:305: TINFO: min 1000288us, max 1000517us, median 1000288us, trunc mean 1000288.00us (discarded 1)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+
+Summary:
+passed   7
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] nanosleep01: session=10 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] nanosleep01 session=10 remaining=0
+FAIL LTP CASE nanosleep01 : 0
+[SUITE-CASE] nanosleep01 status=pass exit=0
+#### OS COMP TEST GROUP END ltp-musl ####
+[test_runner] all suites completed.
+[reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+==================================================
+All test suites completed!
+==================================================

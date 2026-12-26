@@ -1,0 +1,211 @@
+VMLOCK baseline
+serial.sha256  849b718d58cf4042649f472d5fd5a9a35b230a977290cee36bf1994fa5df68ef
+host-status  0
+155  VMLOCK rlimit current=18446744073709551615 hard=18446744073709551615
+156  VMLOCK FAIL mremap fixed locked source errno=95 (Operation not supported)
+157  VMLOCK FAIL writer exits cleanly errno=0 (Success)
+159  [SUITE-CLEANUP] vm_lock session=2 remaining=0
+160  [SUITE-CASE] vm_lock status=fail exit=2
+163  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+
+VMLOCK cross
+serial.sha256  a11baeb102d554c3e0d034060968223537066a6f7cb822d8d2a92a7748634802
+host-status  0
+155  VMLOCK rlimit current=18446744073709551615 hard=18446744073709551615
+156  VMLOCK lock_kB before_move=2240 after_move=1984 after_unmap=1728
+157  VMLOCK round=0 payload_pages=64 free_before=255760 pinned=253648 drained=253712 closed=253712
+158  VMLOCK round=1 payload_pages=64 free_before=253712 pinned=253648 drained=253712 closed=253712
+159  VMLOCK round=2 payload_pages=64 free_before=253712 pinned=253648 drained=253712 closed=253712
+160  VMLOCK round=3 payload_pages=64 free_before=253712 pinned=253648 drained=253712 closed=253712
+161  VMLOCK round=4 payload_pages=64 free_before=253712 pinned=253648 drained=253712 closed=253712
+162  VMLOCK round=5 payload_pages=64 free_before=253712 pinned=253648 drained=253712 closed=253712
+163  VMLOCK round=6 payload_pages=64 free_before=253712 pinned=253648 drained=253712 closed=253712
+164  VMLOCK round=7 payload_pages=64 free_before=253712 pinned=253648 drained=253712 closed=253712
+165  VMLOCK round=8 payload_pages=64 free_before=253712 pinned=253648 drained=253712 closed=253712
+166  VMLOCK SUMMARY rounds=9 bytechecks=4718592 warm_closed=253712 last_closed=253712 min_closed=253712 max_closed=253712
+168  [SUITE-CLEANUP] vm_lock session=2 remaining=0
+169  [SUITE-CASE] vm_lock status=pass exit=0
+172  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+
+141fddc11bab31994f6fc14210633e8526327b24 glibc
+serial.sha256  603b572f54e256083b3ae8051dd9307222fc3ada7012fe48020f5e8c47605bf2
+host-status  0
+112380  waitid01.c:28: TFAIL: waitid(P_ALL, 0, infop, WEXITED) failed: ENOSYS (38)
+112381  waitid01.c:29: TFAIL: infop->si_pid (0) != pidchild (62)
+112382  waitid01.c:30: TFAIL: infop->si_status (0) != 123 (123)
+112383  waitid01.c:31: TFAIL: infop->si_signo (0) != SIGCHLD (17)
+112384  waitid01.c:32: TFAIL: infop->si_code (0) != CLD_EXITED (1)
+112395  [SUITE-CASE] waitid01 status=fail exit=3
+112584  waitid10.c:53: TBROK: Failed to open FILE '/proc/sys/kernel/core_pattern' for reading: ENOENT (2)
+112594  [SUITE-CASE] waitid10 status=fail exit=2
+112633  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112644  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112650  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112661  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112692  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112698  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112704  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112715  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112736  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112742  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112750  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112761  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112767  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112778  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112809  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112815  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112821  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112832  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112853  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112859  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112869  [SUITE-CASE] waitpid01 status=fail exit=1
+113271  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+
+141fddc11bab31994f6fc14210633e8526327b24 musl
+serial.sha256  264297ca10969c9b2f2f94b5ba6f730bbcadeb516f6d07595b799e28ecafe544
+host-status  0
+111685  waitid01.c:28: TFAIL: waitid(P_ALL, 0, infop, WEXITED) failed: ENOSYS (38)
+111686  waitid01.c:29: TFAIL: infop->si_pid (0) != pidchild (61)
+111687  waitid01.c:30: TFAIL: infop->si_status (0) != 123 (123)
+111688  waitid01.c:31: TFAIL: infop->si_signo (0) != SIGCHLD (17)
+111689  waitid01.c:32: TFAIL: infop->si_code (0) != CLD_EXITED (1)
+111700  [SUITE-CASE] waitid01 status=fail exit=3
+111889  waitid10.c:53: TBROK: Failed to open FILE '/proc/sys/kernel/core_pattern' for reading: ENOENT (2)
+111899  [SUITE-CASE] waitid10 status=fail exit=2
+111938  waitpid01.c:142: TFAIL: Child did not dump core when expected
+111949  waitpid01.c:142: TFAIL: Child did not dump core when expected
+111955  waitpid01.c:142: TFAIL: Child did not dump core when expected
+111966  waitpid01.c:142: TFAIL: Child did not dump core when expected
+111997  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112003  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112009  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112020  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112041  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112047  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112055  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112066  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112072  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112083  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112114  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112120  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112126  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112137  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112158  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112164  waitpid01.c:142: TFAIL: Child did not dump core when expected
+112174  [SUITE-CASE] waitpid01 status=fail exit=1
+112577  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+
+ee1184ff25bd127e8785c832f7b2233d45c35c78 glibc
+serial.sha256  7d689b631630ed557a3a230485f18b79b3dd611aae7cf18c1b11fcccb104643d
+host-status  0
+172  waitid01.c:28: TPASS: waitid(P_ALL, 0, infop, WEXITED) passed
+173  waitid01.c:29: TPASS: infop->si_pid == pidchild (4)
+174  waitid01.c:30: TPASS: infop->si_status == 123 (123)
+175  waitid01.c:31: TPASS: infop->si_signo == SIGCHLD (17)
+176  waitid01.c:32: TPASS: infop->si_code == CLD_EXITED (1)
+186  [SUITE-CASE] waitid01 status=pass exit=0
+364  waitid10.c:53: TBROK: Failed to open FILE '/proc/sys/kernel/core_pattern' for reading: ENOENT (2)
+374  [SUITE-CASE] waitid10 status=fail exit=2
+428  waitpid01.c:142: TFAIL: Child did not dump core when expected
+439  waitpid01.c:142: TFAIL: Child did not dump core when expected
+445  waitpid01.c:142: TFAIL: Child did not dump core when expected
+456  waitpid01.c:142: TFAIL: Child did not dump core when expected
+487  waitpid01.c:142: TFAIL: Child did not dump core when expected
+493  waitpid01.c:142: TFAIL: Child did not dump core when expected
+499  waitpid01.c:142: TFAIL: Child did not dump core when expected
+510  waitpid01.c:142: TFAIL: Child did not dump core when expected
+531  waitpid01.c:142: TFAIL: Child did not dump core when expected
+537  waitpid01.c:142: TFAIL: Child did not dump core when expected
+545  waitpid01.c:142: TFAIL: Child did not dump core when expected
+556  waitpid01.c:142: TFAIL: Child did not dump core when expected
+562  waitpid01.c:142: TFAIL: Child did not dump core when expected
+573  waitpid01.c:142: TFAIL: Child did not dump core when expected
+604  waitpid01.c:142: TFAIL: Child did not dump core when expected
+610  waitpid01.c:142: TFAIL: Child did not dump core when expected
+616  waitpid01.c:142: TFAIL: Child did not dump core when expected
+627  waitpid01.c:142: TFAIL: Child did not dump core when expected
+648  waitpid01.c:142: TFAIL: Child did not dump core when expected
+654  waitpid01.c:142: TFAIL: Child did not dump core when expected
+664  [SUITE-CASE] waitpid01 status=fail exit=1
+752  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+
+ee1184ff25bd127e8785c832f7b2233d45c35c78 musl
+serial.sha256  af2ddb8f3decac37988c9dbcbcd4efdc789158b5b38fff29108ca927afcd61dd
+host-status  0
+172  waitid01.c:28: TPASS: waitid(P_ALL, 0, infop, WEXITED) passed
+173  waitid01.c:29: TPASS: infop->si_pid == pidchild (4)
+174  waitid01.c:30: TPASS: infop->si_status == 123 (123)
+175  waitid01.c:31: TPASS: infop->si_signo == SIGCHLD (17)
+176  waitid01.c:32: TPASS: infop->si_code == CLD_EXITED (1)
+186  [SUITE-CASE] waitid01 status=pass exit=0
+364  waitid10.c:53: TBROK: Failed to open FILE '/proc/sys/kernel/core_pattern' for reading: ENOENT (2)
+374  [SUITE-CASE] waitid10 status=fail exit=2
+428  waitpid01.c:142: TFAIL: Child did not dump core when expected
+439  waitpid01.c:142: TFAIL: Child did not dump core when expected
+445  waitpid01.c:142: TFAIL: Child did not dump core when expected
+456  waitpid01.c:142: TFAIL: Child did not dump core when expected
+487  waitpid01.c:142: TFAIL: Child did not dump core when expected
+493  waitpid01.c:142: TFAIL: Child did not dump core when expected
+499  waitpid01.c:142: TFAIL: Child did not dump core when expected
+510  waitpid01.c:142: TFAIL: Child did not dump core when expected
+531  waitpid01.c:142: TFAIL: Child did not dump core when expected
+537  waitpid01.c:142: TFAIL: Child did not dump core when expected
+545  waitpid01.c:142: TFAIL: Child did not dump core when expected
+556  waitpid01.c:142: TFAIL: Child did not dump core when expected
+562  waitpid01.c:142: TFAIL: Child did not dump core when expected
+573  waitpid01.c:142: TFAIL: Child did not dump core when expected
+604  waitpid01.c:142: TFAIL: Child did not dump core when expected
+610  waitpid01.c:142: TFAIL: Child did not dump core when expected
+616  waitpid01.c:142: TFAIL: Child did not dump core when expected
+627  waitpid01.c:142: TFAIL: Child did not dump core when expected
+648  waitpid01.c:142: TFAIL: Child did not dump core when expected
+654  waitpid01.c:142: TFAIL: Child did not dump core when expected
+664  [SUITE-CASE] waitpid01 status=fail exit=1
+752  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+
+5712cb10a7abcddc0fd71e87857a1fbdfd74b7d4 / RV64 / heap
+serial.sha256  aa82dca40ba0f1ef0e2805597d051d4801bbb45e9a5e9c1dcbd41c97eaba2185
+host-status  0
+kernel.sha256  8cf106faf93c3e38aa3a8ca799c11a92765081a4fec96c2ee361e3704e43e4a1
+disk.sha256  6497e3ba72689c8c17acea49cc694320b76b417f88f5c08fd674f207160901ee
+mm_retire.sha256  70ed7b1bd4b8b2596209adf94b08a2e147f78a07886f2de852d6e1e1bf019f5a
+mm_exec_helper.sha256  b6162c4937a3103878fa8ef707a160b84cec122fd10fdeb664bb389d9be11223
+probe-heap-strict.c.sha256  73eec880d609aabae57b309c92e035490c0c51fbafe15ce500754da455938e23
+160  MM_RETIRE_FREE before=1048199168 live=1047093248 after=1048199168
+161  MM_RETIRE_HEAP_KIB before=5833 live=6312 after=6093
+162  MM_RETIRE_FAILURE heap_after < heap_live && heap_after <= heap_before + 8
+163  [test_runner] mm_retire: session=2 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+164  [SUITE-CLEANUP] mm_retire session=2 remaining=0
+165  [SUITE-CASE] mm_retire status=fail exit=1
+166  #### OS COMP TEST GROUP END ltp-glibc ####
+167  [test_runner] all suites completed.
+168  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+
+5712cb10a7abcddc0fd71e87857a1fbdfd74b7d4 / RV64 / heap-settled
+serial.sha256  8fc21fdef97194a1e28daf4d9badd10a69d2d11023712ae2c44d7e662be0e39a
+host-status  0
+kernel.sha256  8cf106faf93c3e38aa3a8ca799c11a92765081a4fec96c2ee361e3704e43e4a1
+disk.sha256  dc038d2365cd42fb9be128c8a886c4d19fbdee2bf2c054d66ebb46cdfd075777
+mm_retire.sha256  7852b457281963e732daae97218ce24aeada635727e8a8bbdac078da9920bb69
+mm_exec_helper.sha256  b6162c4937a3103878fa8ef707a160b84cec122fd10fdeb664bb389d9be11223
+probe.c.sha256  f4be91f6c217ec1cc0368f704114e08ad5b4d652865d7f03ded4a6ae31c493a0
+160  MM_RETIRE_FREE before=1048199168 live=1047093248 after=1048199168
+161  MM_RETIRE_HEAP_KIB before=5833 live=6312 after=6093
+162  MM_RETIRE_HEAP_SETTLED_KIB value=5831
+163  MM_RETIRE_FREE before=1048199168 live=1047093248 after=1048199168
+164  MM_RETIRE_HEAP_KIB before=5833 live=6312 after=6093
+165  MM_RETIRE_HEAP_SETTLED_KIB value=5831
+166  MM_RETIRE_FREE before=1048199168 live=1047093248 after=1048199168
+167  MM_RETIRE_HEAP_KIB before=5833 live=6312 after=6093
+168  MM_RETIRE_HEAP_SETTLED_KIB value=5831
+169  MM_RETIRE_FREE before=1048199168 live=1047093248 after=1048199168
+170  MM_RETIRE_HEAP_KIB before=5833 live=6312 after=6093
+171  MM_RETIRE_HEAP_SETTLED_KIB value=5831
+172  MM_FIXED_FORK_COMPRESSED_AND_RESIDENT_EXIT_RECLAIM_OK
+173  MM_RETIRE_ALL_OK
+174  [test_runner] mm_retire: session=2 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+175  [SUITE-CLEANUP] mm_retire session=2 remaining=0
+176  [SUITE-CASE] mm_retire status=pass exit=0
+177  #### OS COMP TEST GROUP END ltp-glibc ####
+178  [test_runner] all suites completed.
+179  [reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)

@@ -1,0 +1,227 @@
+[
+  {
+    "name": "baseline-1",
+    "kind": "loongarch64",
+    "commit": "ec337ec65654613f74b878e4ce6de443497b25e6",
+    "kernel_sha256": "19fc07a6ab0ec09d218ce8ecd123db57da1c15b290a0e914118210e95aa03b83",
+    "disk_sha256": "ae3d452759d3b79453dcc90766b473291ccac6fa77925b3b7c07e24b28624f30",
+    "serial_sha256": "7f9fe0fb410c22617981fa1b569c3ac3956051fb018f0eeb21d5ef9d2685ca00",
+    "raw_serial_sha256": "c0a9509fb85a484785e05232300812b0c4c50eb29001856749d3e299b40e0c2f",
+    "exit": 124,
+    "complete": false,
+    "connection_refused": 0,
+    "basic": [
+      32,
+      0
+    ],
+    "netperf": [
+      0,
+      0
+    ],
+    "stream_mbps": [
+      null,
+      null
+    ]
+  },
+  {
+    "name": "candidate-1",
+    "kind": "loongarch64",
+    "commit": "0adefbc8d0de19aa330e5fb8bd21e80ff759613d",
+    "kernel_sha256": "e7f743deea3c2121c7df56ac6ca39b730a1c4caf661a0bfbaf375b32a1a1553c",
+    "disk_sha256": "ae3d452759d3b79453dcc90766b473291ccac6fa77925b3b7c07e24b28624f30",
+    "serial_sha256": "0e1dab416808df1529e159bec3b95022c2c65b3d6dbea98cb0336ce3b4ef2122",
+    "raw_serial_sha256": "c9e137580c99468d16d683ffcbff0955dd4be2e64934949ac3be29cefac579c9",
+    "exit": 0,
+    "complete": true,
+    "connection_refused": 0,
+    "basic": [
+      32,
+      32
+    ],
+    "netperf": [
+      5,
+      5
+    ],
+    "stream_mbps": [
+      "39.74",
+      "26.75"
+    ]
+  },
+  {
+    "name": "candidate-2",
+    "kind": "loongarch64",
+    "commit": "0adefbc8d0de19aa330e5fb8bd21e80ff759613d",
+    "kernel_sha256": "e7f743deea3c2121c7df56ac6ca39b730a1c4caf661a0bfbaf375b32a1a1553c",
+    "disk_sha256": "ae3d452759d3b79453dcc90766b473291ccac6fa77925b3b7c07e24b28624f30",
+    "serial_sha256": "4d6ad84a5c39a036b56dad451e6e8ebb0d890e236f6dd77e315a4eb63bb60829",
+    "raw_serial_sha256": "3fb07317aa8eda8452504ad147861e6d0c2d233912c01d3964cd036bde5223d4",
+    "exit": 0,
+    "complete": true,
+    "connection_refused": 0,
+    "basic": [
+      32,
+      32
+    ],
+    "netperf": [
+      5,
+      5
+    ],
+    "stream_mbps": [
+      "24.04",
+      "29.48"
+    ]
+  },
+  {
+    "name": "ext4-1",
+    "kind": "loongarch64",
+    "commit": "8c7db1957dd056c141322cb84e442fb6de1c8753",
+    "kernel_sha256": "e345889dcfdb91d42949785621da066b381d876ab4c7f7c2bc3e5d454005b604",
+    "disk_sha256": "ae3d452759d3b79453dcc90766b473291ccac6fa77925b3b7c07e24b28624f30",
+    "serial_sha256": "0898ffe111cc5f1dafd0efb475615ab9d1f088ab2f93793ec5f76ca403abecf4",
+    "raw_serial_sha256": "8c690e0998a2abaa72c61fbc79b3970f7e764e00489213acf66ad92572732107",
+    "exit": 0,
+    "complete": true,
+    "connection_refused": 0,
+    "basic": [
+      32,
+      32
+    ],
+    "netperf": [
+      5,
+      5
+    ],
+    "stream_mbps": [
+      "5.20",
+      "19.81"
+    ]
+  },
+  {
+    "name": "ext4-2",
+    "kind": "loongarch64",
+    "commit": "8c7db1957dd056c141322cb84e442fb6de1c8753",
+    "kernel_sha256": "e345889dcfdb91d42949785621da066b381d876ab4c7f7c2bc3e5d454005b604",
+    "disk_sha256": "ae3d452759d3b79453dcc90766b473291ccac6fa77925b3b7c07e24b28624f30",
+    "serial_sha256": "752c09b0421f739395948aa7ec674205eabbac65c95920f5c107fcda0a6ed78d",
+    "raw_serial_sha256": "85b665cff811ecf47fac9d7a6c9c84342d0634f8d3babac3d806c5805ed3bd54",
+    "exit": 0,
+    "complete": true,
+    "connection_refused": 0,
+    "basic": [
+      32,
+      32
+    ],
+    "netperf": [
+      5,
+      5
+    ],
+    "stream_mbps": [
+      "33.50",
+      "19.67"
+    ]
+  },
+  {
+    "name": "pread-before-1",
+    "kind": "riscv64",
+    "commit": "0adefbc8d0de19aa330e5fb8bd21e80ff759613d",
+    "kernel_sha256": "0c7f113059521f1430b752f48a41449c4ed20168d09780bf19cddfa2f7dc3684",
+    "disk_sha256": "8bce2651cc4c04fcc40a98792434bbdfd3019b833dbe868f0237889cad96283e",
+    "serial_sha256": "68461a0410d5165a4dc47c2aa767a4db957cee753b305ca28e7e461a60b5fe9b",
+    "raw_serial_sha256": "dbaac2251808e948109397c36042923cb0a56f43acdc12e98d1980b5e589ea8a",
+    "exit": 0,
+    "complete": true,
+    "pread_ns": [
+      915180100
+    ],
+    "probe_pass": true
+  },
+  {
+    "name": "pread-before-2",
+    "kind": "riscv64",
+    "commit": "0adefbc8d0de19aa330e5fb8bd21e80ff759613d",
+    "kernel_sha256": "0c7f113059521f1430b752f48a41449c4ed20168d09780bf19cddfa2f7dc3684",
+    "disk_sha256": "8bce2651cc4c04fcc40a98792434bbdfd3019b833dbe868f0237889cad96283e",
+    "serial_sha256": "796d0eefaf0d8f2233af01f4f7702010c8f86989203d1f33f25ec4e3f6265880",
+    "raw_serial_sha256": "e2a0d18a328c43caad5570b6c7468697ee53f3010c0174dd6d6c86bf9a6c33ba",
+    "exit": 0,
+    "complete": true,
+    "pread_ns": [
+      918068200
+    ],
+    "probe_pass": true
+  },
+  {
+    "name": "pread-before-3",
+    "kind": "riscv64",
+    "commit": "0adefbc8d0de19aa330e5fb8bd21e80ff759613d",
+    "kernel_sha256": "0c7f113059521f1430b752f48a41449c4ed20168d09780bf19cddfa2f7dc3684",
+    "disk_sha256": "8bce2651cc4c04fcc40a98792434bbdfd3019b833dbe868f0237889cad96283e",
+    "serial_sha256": "8b5f3072930e6c1cc590a7652a18b5fd2cba139e877d17287f4ec63d9fbaa6d8",
+    "raw_serial_sha256": "fe167cea4ebb0b6fad77c14004ee68ad3e07c22797bb9971f0a54d8a5745b88e",
+    "exit": 0,
+    "complete": true,
+    "pread_ns": [
+      906209200
+    ],
+    "probe_pass": true
+  },
+  {
+    "name": "pread-after-1",
+    "kind": "riscv64",
+    "commit": "8c7db1957dd056c141322cb84e442fb6de1c8753",
+    "kernel_sha256": "4c8e2c8d6900bf2e83aae0c20bb535ae97722436eac8cc5f130b3f635f53c5f3",
+    "disk_sha256": "8bce2651cc4c04fcc40a98792434bbdfd3019b833dbe868f0237889cad96283e",
+    "serial_sha256": "15b2c3eaf96d42be654aaec752bb1214a88d5129cfd61a89ba342d4dc7866965",
+    "raw_serial_sha256": "adb30c770ff68287bef267aec67018b103c50613288f0fcb4b588c5b5e1afb35",
+    "exit": 0,
+    "complete": true,
+    "pread_ns": [
+      10348600
+    ],
+    "probe_pass": true
+  },
+  {
+    "name": "pread-after-2",
+    "kind": "riscv64",
+    "commit": "8c7db1957dd056c141322cb84e442fb6de1c8753",
+    "kernel_sha256": "4c8e2c8d6900bf2e83aae0c20bb535ae97722436eac8cc5f130b3f635f53c5f3",
+    "disk_sha256": "8bce2651cc4c04fcc40a98792434bbdfd3019b833dbe868f0237889cad96283e",
+    "serial_sha256": "fa4982459078519b9ca4212f6dcfc789054064908e2d37358d8dd0a004ad8390",
+    "raw_serial_sha256": "cea788ee7ac405db642ea665b1cb68ac4c774e008daa2ad4e1d5330139fbe29c",
+    "exit": 0,
+    "complete": true,
+    "pread_ns": [
+      10341700
+    ],
+    "probe_pass": true
+  },
+  {
+    "name": "pread-after-3",
+    "kind": "riscv64",
+    "commit": "8c7db1957dd056c141322cb84e442fb6de1c8753",
+    "kernel_sha256": "4c8e2c8d6900bf2e83aae0c20bb535ae97722436eac8cc5f130b3f635f53c5f3",
+    "disk_sha256": "8bce2651cc4c04fcc40a98792434bbdfd3019b833dbe868f0237889cad96283e",
+    "serial_sha256": "d0fb06aa8f163540aec6cbbf99bef4fb5345cb33db38d894c3e173dce0280177",
+    "raw_serial_sha256": "a28834924870e71057336f71d04f9e340963fbb6238b4912a2215636bb9388a0",
+    "exit": 0,
+    "complete": true,
+    "pread_ns": [
+      10269800
+    ],
+    "probe_pass": true
+  },
+  {
+    "name": "pread-unwritten",
+    "kind": "riscv64",
+    "commit": "8c7db1957dd056c141322cb84e442fb6de1c8753",
+    "kernel_sha256": "4c8e2c8d6900bf2e83aae0c20bb535ae97722436eac8cc5f130b3f635f53c5f3",
+    "disk_sha256": "64fc832e9d86afeb377eed7e93502a6de027e3d5a2a20447d91602ac6c5b72dc",
+    "serial_sha256": "6bf2c53b6b8c5ab02e467312545157a92f65397ddc31a6f091ca538445b92455",
+    "raw_serial_sha256": "fd9d31111a88317c0da29d8a1e24607992f1a05b4d4f1464ab536e70952c891b",
+    "exit": 0,
+    "complete": true,
+    "pread_ns": [
+      14249000
+    ],
+    "probe_pass": true
+  }
+]

@@ -1,0 +1,13 @@
+--- probe.c
++++ probe.c
+@@ -310,9 +310,7 @@
+         print("MM_RETIRE_HEAP_KIB before="); number(heap_before);
+         print(" live="); number(heap_live);
+         print(" after="); number(heap_after); print("\n");
+-        long delay[] = {0, 20000000};
+-        CHECK(sys(101, (long)delay, 0, 0, 0, 0, 0) == 0);
+-        print("MM_RETIRE_HEAP_SETTLED_KIB value="); number(kernel_heap_kib()); print("\n");
++        CHECK(heap_after < heap_live && heap_after <= heap_before + 8);
+         CHECK(after >= live + HALF_SIZE / 2);
+         CHECK(after + HALF_SIZE / 4 >= before);
+         CHECK(*(volatile u8 *)source == 91 && *(volatile u8 *)target == 36);

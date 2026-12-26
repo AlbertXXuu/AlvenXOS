@@ -1,0 +1,72 @@
+<svg width="1440" height="810" viewBox="0 0 1440 810" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="t12 d12">
+<title id="t12">每批启动两次，如何核对四组验收结果？</title><desc id="d12">每批按架构分别启动，顺序执行 glibc、musl，四组逐一对照串口与清场记录。首批和复建分开验。</desc>
+<rect x="0" y="0" width="1440" height="810" rx="0" fill="#ffffff" stroke="none" stroke-width="1.6"/>
+<g id="heading">
+<text xml:space="preserve" x="48" y="65" font-size="36" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="start">每批启动两次，如何核对四组验收结果？</text>
+<text xml:space="preserve" x="1392" y="60" font-size="22" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="end">AlvenXOS   /   12</text>
+<path d="M48 94L1392 94" fill="none" stroke="#dce3f3" stroke-linejoin="round" stroke-width="2"/>
+</g>
+<g id="p0-setup">
+<text xml:space="preserve" x="48" y="144" font-size="25" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="start">每批输入</text>
+<text xml:space="preserve" x="252" y="144" font-size="27" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="start">实测源码  8c7db19</text>
+<text xml:space="preserve" x="678" y="144" font-size="25" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="start">QEMU 10.0.2   ·   virt   ·   单核   ·   1 GiB   ·   磁盘快照</text>
+<path d="M720 164V184M342 201V184H1098V201" fill="none" stroke="#435578" stroke-linejoin="round" stroke-width="2.5"/>
+<circle cx="720" cy="184" r="4" fill="#435578"/>
+</g>
+<g id="boot0">
+<rect x="48" y="202" width="588" height="174" rx="10" fill="#ffffff" stroke="#93acea" stroke-width="2"/>
+<text xml:space="preserve" x="342" y="243" font-size="29" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="middle">RISC-V 64     /     kernel-rv</text>
+<rect x="76" y="262" width="228" height="54" rx="8" fill="#eef4ff" stroke="#93acea" stroke-width="1.6"/>
+<text xml:space="preserve" x="190.0" y="297.75" font-size="25" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="middle">先运行 glibc</text>
+<rect x="380" y="262" width="228" height="54" rx="8" fill="#eef4ff" stroke="#93acea" stroke-width="1.6"/>
+<text xml:space="preserve" x="494.0" y="297.75" font-size="25" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="middle">再运行 musl</text>
+<path d="M304 289L370 289" fill="none" stroke="#3156c9" stroke-linejoin="round" stroke-width="2.5"/>
+<polygon points="379,289 367,282 367,296" fill="#3156c9"/>
+<text xml:space="preserve" x="342" y="354" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="middle">启动 1 次   ·   用时 45 s   ·   宿主退出码 0</text>
+<path d="M342 377L342 402" fill="none" stroke="#435578" stroke-linejoin="round" stroke-width="2.5"/>
+</g>
+<g id="boot1">
+<rect x="804" y="202" width="588" height="174" rx="10" fill="#ffffff" stroke="#ad9ce1" stroke-width="2"/>
+<text xml:space="preserve" x="1098" y="243" font-size="29" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#6545b8" text-anchor="middle">LoongArch64     /     kernel-la</text>
+<rect x="832" y="262" width="228" height="54" rx="8" fill="#f4f1ff" stroke="#ad9ce1" stroke-width="1.6"/>
+<text xml:space="preserve" x="946.0" y="297.75" font-size="25" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#6545b8" text-anchor="middle">先运行 glibc</text>
+<rect x="1136" y="262" width="228" height="54" rx="8" fill="#f4f1ff" stroke="#ad9ce1" stroke-width="1.6"/>
+<text xml:space="preserve" x="1250.0" y="297.75" font-size="25" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#6545b8" text-anchor="middle">再运行 musl</text>
+<path d="M1060 289L1126 289" fill="none" stroke="#6545b8" stroke-linejoin="round" stroke-width="2.5"/>
+<polygon points="1135,289 1123,282 1123,296" fill="#6545b8"/>
+<text xml:space="preserve" x="1098" y="354" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="middle">启动 1 次   ·   用时 45 s   ·   宿主退出码 0</text>
+<path d="M1098 377L1098 402" fill="none" stroke="#435578" stroke-linejoin="round" stroke-width="2.5"/>
+</g>
+<g id="criteria">
+<path d="M342 402H1098M720 402V422" fill="none" stroke="#435578" stroke-linejoin="round" stroke-width="2.5"/>
+<polygon points="720,429 714,419 726,419" fill="#435578"/>
+<rect x="48" y="430" width="1344" height="102" rx="9" fill="#f6f8ff" stroke="#b0c1eb" stroke-width="1.6"/>
+<text xml:space="preserve" x="78" y="490" font-size="26" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="start">四组分别核对</text>
+<path d="M322 447L322 515" fill="none" stroke="#c8d4eb" stroke-linejoin="round" stroke-width="1.6"/>
+<text xml:space="preserve" x="455" y="467" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="middle">basic 程序</text>
+<text xml:space="preserve" x="455" y="511" font-size="32" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="middle">32 / 32</text>
+<path d="M588 447L588 515" fill="none" stroke="#c8d4eb" stroke-linejoin="round" stroke-width="1.6"/>
+<text xml:space="preserve" x="721" y="467" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="middle">定向 LTP</text>
+<text xml:space="preserve" x="721" y="511" font-size="32" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="middle">5 / 5</text>
+<path d="M855 447L855 515" fill="none" stroke="#c8d4eb" stroke-linejoin="round" stroke-width="1.6"/>
+<text xml:space="preserve" x="988" y="467" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="middle">netperf 测点</text>
+<text xml:space="preserve" x="988" y="511" font-size="32" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="middle">5 / 5</text>
+<path d="M1119 447L1119 515" fill="none" stroke="#c8d4eb" stroke-linejoin="round" stroke-width="1.6"/>
+<text xml:space="preserve" x="1252" y="467" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="middle">清场后残留</text>
+<text xml:space="preserve" x="1252" y="511" font-size="32" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#6545b8" text-anchor="middle">0</text>
+</g>
+<g id="verification">
+<text xml:space="preserve" x="48" y="580" font-size="25" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="start">首批</text>
+<text xml:space="preserve" x="202" y="580" font-size="24" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="start">RV64 musl、龙芯 glibc 各有 1 个 netperf 后台任务由运行器补收。</text>
+<text xml:space="preserve" x="48" y="624" font-size="25" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#6545b8" text-anchor="start">重新构建</text>
+<text xml:space="preserve" x="202" y="624" font-size="24" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="start">复跑仅龙芯 glibc 补收 1 个后台任务。两批用盘相同，内核文件摘要不同。</text>
+<rect x="48" y="649" width="1344" height="64" rx="7" fill="#ffffff" stroke="#dce3f3" stroke-width="2"/>
+<text xml:space="preserve" x="72" y="691" font-size="24" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="start">离线复核</text>
+<text xml:space="preserve" x="233" y="691" font-size="24" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#3156c9" text-anchor="start">python3 -B docs/contest/p0/verify.py</text>
+<text xml:space="preserve" x="800" y="691" font-size="23" font-weight="400" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#435578" text-anchor="start">核对第二批时，在命令末尾加 --rebuild</text>
+</g>
+<g id="conclusion">
+<path d="M48 740L1392 740" fill="none" stroke="#dce3f3" stroke-linejoin="round" stroke-width="2"/>
+<text xml:space="preserve" x="48" y="784" font-size="24" font-weight="700" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#142343" text-anchor="start">两批各完成 152 次清场，每次启动结束时仅余 init。结果覆盖定向用例，多核与实板须另行验证。</text>
+</g>
+</svg>

@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="810" viewBox="0 0 1440 810">
+<title>发给 127.0.0.1 的数据报会经过网卡吗？</title>
+<desc>左侧从 netperf 发送端下行，经 axnet 和 smoltcp 进入本地回环队列，右侧从队列上行至 netserver。</desc>
+<rect x="0" y="0" width="1440" height="810" fill="#fff"/>
+<g id="heading">
+<text x="48" y="65" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="36" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">发给 127.0.0.1 的数据报会经过网卡吗？</text>
+<text x="1392" y="60" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="700" fill="#435578" text-anchor="end" xml:space="preserve">AlvenXOS   /   09</text>
+<line x1="48" y1="94" x2="1392" y2="94" stroke="#dce3f3" stroke-width="2"/>
+</g>
+<g id="conclusion">
+<line x1="48" y1="740" x2="1392" y2="740" stroke="#dce3f3" stroke-width="2"/>
+<text x="48" y="784" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">源和目的均为 127.0.0.1 时，数据帧在来宾内部回送。本次收发速率不能用来推算网卡吞吐或丢包率。</text>
+</g>
+<g id="endpoints">
+<text x="58" y="158" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">用户程序</text>
+<text x="58" y="278" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">兼容层</text>
+<text x="58" y="405" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">协议栈</text>
+<text x="58" y="534" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">帧转发</text>
+<line x1="195" y1="129" x2="195" y2="572" stroke="#dce3f3" stroke-width="2"/>
+<text x="490" y="158" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#3156c9" text-anchor="middle" xml:space="preserve">netperf 发送端</text>
+<rect x="251" y="221" width="478" height="93" rx="6" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="490" y="258" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#3156c9" text-anchor="middle" xml:space="preserve">发送套接字</text>
+<text x="490" y="292" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">检查 fd、阻塞方式与超时</text>
+<rect x="251" y="356" width="478" height="93" rx="6" fill="#f4f1ff" stroke="#6545b8" stroke-width="2"/>
+<text x="490" y="393" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#6545b8" text-anchor="middle" xml:space="preserve">axnet  /  smoltcp</text>
+<text x="490" y="428" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">UDP 封装与 IPv4 发送</text>
+<polygon points="490,219 496.6,207 483.4,207" fill="#3156c9"/>
+<polyline points="490,175 490,208.8" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<polygon points="490,354 496.6,342 483.4,342" fill="#3156c9"/>
+<polyline points="490,314 490,343.8" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<text x="1124" y="158" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#3156c9" text-anchor="middle" xml:space="preserve">netserver 接收端</text>
+<rect x="885" y="221" width="478" height="93" rx="6" fill="#eef4ff" stroke="#3156c9" stroke-width="2"/>
+<text x="1124" y="258" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#3156c9" text-anchor="middle" xml:space="preserve">接收套接字</text>
+<text x="1124" y="292" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">读取数据报并写回用户缓冲区</text>
+<rect x="885" y="356" width="478" height="93" rx="6" fill="#f4f1ff" stroke="#6545b8" stroke-width="2"/>
+<text x="1124" y="393" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="700" fill="#6545b8" text-anchor="middle" xml:space="preserve">axnet  /  smoltcp</text>
+<text x="1124" y="428" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">IPv4 解析与 UDP 分派</text>
+<polygon points="1124,174 1117.4,186 1130.6,186" fill="#3156c9"/>
+<polyline points="1124,221 1124,184.2" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+<polygon points="1124,316 1117.4,328 1130.6,328" fill="#3156c9"/>
+<polyline points="1124,356 1124,326.2" fill="none" stroke="#3156c9" stroke-width="2.8" stroke-linejoin="round"/>
+</g>
+<g id="local-route">
+<text x="807" y="158" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#435578" text-anchor="middle" xml:space="preserve">同一来宾</text>
+<text x="807" y="269" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">net.rs</text>
+<text x="807" y="410" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">UDP</text>
+<polygon points="642,524 630,517.4 630,530.6" fill="#6545b8"/>
+<polyline points="490,449 490,524 631.8,524" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="644" y="483" width="328" height="81" rx="6" fill="#fff" stroke="#6545b8" stroke-width="2"/>
+<text x="808" y="517" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#6545b8" text-anchor="middle" xml:space="preserve">本地回环队列</text>
+<text x="808" y="548" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">数据帧排队等待读取</text>
+<polygon points="1124,451 1117.4,463 1130.6,463" fill="#6545b8"/>
+<polyline points="972,524 1124,524 1124,461.2" fill="none" stroke="#6545b8" stroke-width="2.8" stroke-linejoin="round"/>
+<text x="346" y="516" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">识别回环地址</text>
+<text x="1243" y="516" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="middle" xml:space="preserve">轮询取帧</text>
+</g>
+<g id="observation">
+<line x1="54" y1="599" x2="1386" y2="599" stroke="#dce3f3" stroke-width="2"/>
+<text x="56" y="646" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="700" fill="#142343" text-anchor="start" xml:space="preserve">实测</text>
+<text x="185" y="646" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="400" fill="#435578" text-anchor="start" xml:space="preserve">LoongArch64  /  glibc     ·     UDP_STREAM     ·     1 秒</text>
+<text x="185" y="694" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="700" fill="#3156c9" text-anchor="start" xml:space="preserve">发送端  50.60 Mbit/s</text>
+<text x="685" y="694" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="700" fill="#6545b8" text-anchor="start" xml:space="preserve">接收端  14.94 Mbit/s</text>
+<text x="1383" y="694" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#435578" text-anchor="end" xml:space="preserve">首批  8c7db19</text>
+</g>
+</svg>

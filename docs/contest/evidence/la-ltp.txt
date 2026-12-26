@@ -1,0 +1,441 @@
+d8888                            .d88888b.   .d8888b.
+      d88888                           d88P" "Y88b d88P  Y88b
+     d88P888                           888     888 Y88b.
+    d88P 888 888d888  .d8888b  .d88b.  888     888  "Y888b.
+   d88P  888 888P"   d88P"    d8P  Y8b 888     888     "Y88b.
+  d88P   888 888     888      88888888 888     888       "888
+ d8888888888 888     Y88b.    Y8b.     Y88b. .d88P Y88b  d88P
+d88P     888 888      "Y8888P  "Y8888   "Y88888P"   "Y8888P"
+
+arch = loongarch64
+platform = loongarch64-qemu-virt
+target = loongarch64-unknown-none-softfloat
+build_mode = release
+log_level = warn
+
+smp = 1
+[myfs] mounting ext4 (read-only) via ext4_view...
+[disk] miss #1 start=1024 need=1024 cache=0..0
+[myfs] trying EXT4 root on /dev/vda1
+[disk] miss #1 start=1024 need=1024 cache=0..0
+[myfs] ext4 mounted successfully
+[disk] miss #2 start=2232320 need=32768 cache=1024..33792
+[disk] miss #3 start=35786752 need=32768 cache=2232320..2265088
+==== oscomp-runner start ====
+[TRACE] verbose tracing = false (switch it in compat/oscomp-runner/src/trace.rs)
+Initializing trap handling...
+Trap handling initialized.
+[dev] net eth0 (10.0.2.15)
+[dev] 20 device(s) registered
+[dev] block    7:0   /dev/loop0 [vda] 0 bytes, 512 B/block
+[dev] block    7:1   /dev/loop1 [vda] 0 bytes, 512 B/block
+[dev] block    7:2   /dev/loop2 [vda] 0 bytes, 512 B/block
+[dev] block    7:3   /dev/loop3 [vda] 0 bytes, 512 B/block
+[dev] block    7:4   /dev/loop4 [vda] 0 bytes, 512 B/block
+[dev] block    7:5   /dev/loop5 [vda] 0 bytes, 512 B/block
+[dev] block    7:6   /dev/loop6 [vda] 0 bytes, 512 B/block
+[dev] block    7:7   /dev/loop7 [vda] 0 bytes, 512 B/block
+[dev] block  254:0   /dev/vda [vda] 4313841664 bytes, 512 B/block
+[dev] block  254:1   /dev/vda1 [vda] 4294967296 bytes, 512 B/block
+[dev] block  254:2   /dev/vda2 [vda] 16777216 bytes, 512 B/block
+[dev] char     1:3   /dev/null [null] data sink / 1:3 (mem)
+[dev] char     1:5   /dev/zero [zero] infinite zeroes / 1:5 (mem)
+[dev] char     1:7   /dev/full [full] write returns ENOSPC / 1:7 (mem)
+[dev] char     1:8   /dev/random [random] xorshift64* DRBG (not cryptographically secure) / 1:8 (random)
+[dev] char     1:9   /dev/urandom [urandom] xorshift64* DRBG (not cryptographically secure) / 1:9 (random)
+[dev] char     5:0   /dev/tty [tty] 16550-compatible serial console (RX via IRQ) / 5:0 (tty)
+[dev] char     5:1   /dev/console [console] 16550-compatible serial console (RX via IRQ) / 5:1 (tty)
+[dev] char    10:237 /dev/loop-control [loop-control] character device / 10:237 (loop-control)
+[dev] net      0:0   eth0 [virtio_net] mac 52:54:00:12:34:56, ip 10.0.2.15
+[  0.071480 0:2 oscomp_runner::process:2925] Process Heap Initialization: pid=1, heap_base=0x40000000, initial_brk=0x40000000, stack_base=0x3ef00000, stack_size=1048576
+[init] PID 1 ready: ppid=0, exe=/init, reaper of orphans
+==================================================
+Starting automatic test suite execution...
+==================================================
+Filesystem loaded successfully.
+Filesystem ready (ext4 read-only via ext4_view).
+[disk] miss #4 start=2147614720 need=32768 cache=35786752..35819520
+[disk] miss #5 start=2181169152 need=32768 cache=2147614720..2147647488
+[disk] miss #6 start=2293649408 need=32768 cache=2181169152..2181201920
+[disk] miss #7 start=2293682176 need=32768 cache=2293649408..2293682176
+[disk] miss #8 start=2293714944 need=32768 cache=2293682176..2293714944
+[disk] miss #9 start=2293747712 need=32768 cache=2293714944..2293747712
+[disk] miss #10 start=2293780480 need=32768 cache=2293747712..2293780480
+[disk] miss #11 start=2293813248 need=32768 cache=2293780480..2293813248
+[disk] miss #12 start=2293846016 need=32768 cache=2293813248..2293846016
+[disk] miss #13 start=2293878784 need=32768 cache=2293846016..2293878784
+[disk] miss #14 start=2293911552 need=32768 cache=2293878784..2293911552
+[disk] miss #15 start=2293944320 need=32768 cache=2293911552..2293944320
+[disk] miss #16 start=2293977088 need=32768 cache=2293944320..2293977088
+[disk] miss #17 start=2294009856 need=32768 cache=2293977088..2294009856
+[disk] miss #18 start=2294042624 need=32768 cache=2294009856..2294042624
+[disk] miss #19 start=2294075392 need=32768 cache=2294042624..2294075392
+[disk] miss #20 start=2294108160 need=32768 cache=2294075392..2294108160
+[disk] miss #21 start=2294140928 need=32768 cache=2294108160..2294140928
+[disk] miss #22 start=2294173696 need=32768 cache=2294140928..2294173696
+[disk] miss #23 start=2294206464 need=32768 cache=2294173696..2294206464
+[disk] miss #24 start=2294239232 need=32768 cache=2294206464..2294239232
+[disk] miss #25 start=2294272000 need=32768 cache=2294239232..2294272000
+[disk] miss #26 start=2294304768 need=32768 cache=2294272000..2294304768
+[disk] miss #27 start=2294337536 need=32768 cache=2294304768..2294337536
+[disk] miss #28 start=2294370304 need=32768 cache=2294337536..2294370304
+[disk] miss #29 start=2294403072 need=32768 cache=2294370304..2294403072
+[disk] miss #30 start=2294435840 need=32768 cache=2294403072..2294435840
+[disk] miss #31 start=2294468608 need=32768 cache=2294435840..2294468608
+[disk] miss #32 start=2294501376 need=32768 cache=2294468608..2294501376
+[disk] miss #33 start=2294534144 need=32768 cache=2294501376..2294534144
+[disk] miss #34 start=2294566912 need=32768 cache=2294534144..2294566912
+[disk] miss #35 start=2294599680 need=32768 cache=2294566912..2294599680
+[disk] miss #36 start=2294632448 need=32768 cache=2294599680..2294632448
+[disk] miss #37 start=2294665216 need=32768 cache=2294632448..2294665216
+[disk] miss #38 start=2294697984 need=32768 cache=2294665216..2294697984
+[disk] miss #39 start=2294730752 need=32768 cache=2294697984..2294730752
+[disk] miss #40 start=2294763520 need=32768 cache=2294730752..2294763520
+[test_runner] LoongArch64 original disk suite ABI=glibc filter=Some("ltp")
+#### OS COMP TEST GROUP START ltp-glibc ####
+[SUITE-PLAN] fork01
+[SUITE-PLAN] waitid10
+[SUITE-PLAN] clock_nanosleep04
+[SUITE-PLAN] setitimer01
+[SUITE-PLAN] nanosleep01
+[SUITE-CASE-START] fork01
+RUN LTP CASE fork01
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+fork01.c:47: TPASS: correct child status returned 42
+fork01.c:50: TPASS: child_pid == pid (4)
+
+Summary:
+passed   2
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] fork01: session=2 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] fork01 session=2 remaining=0
+FAIL LTP CASE fork01 : 0
+[SUITE-CASE] fork01 status=pass exit=0
+[SUITE-CASE-START] waitid10
+RUN LTP CASE waitid10
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+[  0.649597 0:10 oscomp_runner::trap:376] [kernel] Fatal signal 8 for pid 7
+[  0.649768 0:10 oscomp_runner::task:1117] [kernel] pid 7 terminated by signal 8 (exit_code=136)
+waitid10.c:36: TPASS: waitid(P_ALL, 0, infop, WEXITED) passed
+waitid10.c:37: TPASS: infop->si_pid == pidchild (7)
+waitid10.c:38: TPASS: infop->si_status == SIGFPE (8)
+waitid10.c:39: TPASS: infop->si_signo == SIGCHLD (17)
+waitid10.c:42: TPASS: infop->si_code == CLD_DUMPED (3)
+
+Summary:
+passed   5
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] waitid10: session=5 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] waitid10 session=5 remaining=0
+FAIL LTP CASE waitid10 : 0
+[SUITE-CASE] waitid10 status=pass exit=0
+[SUITE-CASE-START] clock_nanosleep04
+RUN LTP CASE clock_nanosleep04
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+clock_nanosleep04.c:33: TINFO: Testing variant: vDSO or syscall with libc spec
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_MONOTONIC
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_REALTIME
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+clock_nanosleep04.c:33: TINFO: Testing variant: syscall with old kernel spec
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_MONOTONIC
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_REALTIME
+
+Summary:
+passed   4
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] clock_nanosleep04: session=8 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] clock_nanosleep04 session=8 remaining=0
+FAIL LTP CASE clock_nanosleep04 : 0
+[SUITE-CASE] clock_nanosleep04 status=pass exit=0
+[SUITE-CASE-START] setitimer01
+RUN LTP CASE setitimer01
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+setitimer01.c:151: TINFO: clock low-resolution: 10000000ns, time step: 10000us
+setitimer01.c:62: TINFO: tc->which = ITIMER_REAL
+setitimer01.c:68: TINFO: Test begin time: 1.111465s
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=29399
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[  1.480370 0:16 oscomp_runner::trap:376] [kernel] Fatal signal 14 for pid 13
+[  1.480552 0:16 oscomp_runner::task:1117] [kernel] pid 13 terminated by signal 14 (exit_code=142)
+setitimer01.c:124: TPASS: Child received signal: SIGALRM
+setitimer01.c:132: TINFO: Test end time: 1.482188s
+setitimer01.c:62: TINFO: tc->which = ITIMER_VIRTUAL
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=30000
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[  1.855306 0:17 oscomp_runner::trap:376] [kernel] Fatal signal 26 for pid 14
+[  1.855486 0:17 oscomp_runner::task:1117] [kernel] pid 14 terminated by signal 26 (exit_code=154)
+setitimer01.c:124: TPASS: Child received signal: SIGVTALRM
+setitimer01.c:62: TINFO: tc->which = ITIMER_PROF
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=40000
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[  2.225180 0:18 oscomp_runner::trap:376] [kernel] Fatal signal 27 for pid 15
+[  2.225531 0:18 oscomp_runner::task:1117] [kernel] pid 15 terminated by signal 27 (exit_code=155)
+setitimer01.c:124: TPASS: Child received signal: SIGPROF
+
+Summary:
+passed   18
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] setitimer01: session=11 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setitimer01 session=11 remaining=0
+FAIL LTP CASE setitimer01 : 0
+[SUITE-CASE] setitimer01 status=pass exit=0
+[SUITE-CASE-START] nanosleep01
+RUN LTP CASE nanosleep01
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+[  2.414840 0:20 oscomp_runner::syscall:624] Unimplemented syscall: 435 (args: [1056962176, 88, 269312016, 1056962264, 18446744073709551615, 0])
+sh: can't execute 'systemd-detect-virt': No such file or directory
+tst_timer_test.c:357: TINFO: CLOCK_MONOTONIC resolution 1000ns
+tst_timer_test.c:369: TINFO: prctl(PR_GET_TIMERSLACK) = 50us
+tst_test.c:1625: TINFO: Updating max runtime to 0h 00m 09s
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 39s
+tst_timer_test.c:379: TINFO: Failed to set zero latency constraint: No such file or directory
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 1000us 500 iterations, threshold 452.01us
+tst_timer_test.c:305: TINFO: min 1101us, max 1451us, median 1148us, trunc mean 1153.60us (discarded 25)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 2000us 500 iterations, threshold 452.01us
+tst_timer_test.c:305: TINFO: min 2103us, max 2514us, median 2164us, trunc mean 2164.69us (discarded 25)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 5000us 300 iterations, threshold 452.04us
+tst_timer_test.c:305: TINFO: min 5101us, max 5318us, median 5157us, trunc mean 5161.41us (discarded 15)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 10000us 100 iterations, threshold 452.33us
+tst_timer_test.c:305: TINFO: min 10110us, max 10398us, median 10149us, trunc mean 10152.28us (discarded 5)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 25000us 50 iterations, threshold 453.29us
+tst_timer_test.c:305: TINFO: min 25130us, max 25654us, median 25172us, trunc mean 25181.10us (discarded 2)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 100000us 10 iterations, threshold 539.00us
+tst_timer_test.c:305: TINFO: min 100174us, max 100287us, median 100182us, trunc mean 100199.22us (discarded 1)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 1000000us 2 iterations, threshold 4402.00us
+tst_timer_test.c:305: TINFO: min 1000211us, max 1000247us, median 1000211us, trunc mean 1000211.00us (discarded 1)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+
+Summary:
+passed   7
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] nanosleep01: session=16 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] nanosleep01 session=16 remaining=0
+FAIL LTP CASE nanosleep01 : 0
+[SUITE-CASE] nanosleep01 status=pass exit=0
+#### OS COMP TEST GROUP END ltp-glibc ####
+[test_runner] LoongArch64 original disk suite ABI=musl filter=Some("ltp")
+#### OS COMP TEST GROUP START ltp-musl ####
+[SUITE-PLAN] fork01
+[SUITE-PLAN] waitid10
+[SUITE-PLAN] clock_nanosleep04
+[SUITE-PLAN] setitimer01
+[SUITE-PLAN] nanosleep01
+[SUITE-CASE-START] fork01
+RUN LTP CASE fork01
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+fork01.c:47: TPASS: correct child status returned 42
+fork01.c:50: TPASS: child_pid == pid (22)
+
+Summary:
+passed   2
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] fork01: session=20 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] fork01 session=20 remaining=0
+FAIL LTP CASE fork01 : 0
+[SUITE-CASE] fork01 status=pass exit=0
+[SUITE-CASE-START] waitid10
+RUN LTP CASE waitid10
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+[ 11.132434 0:28 oscomp_runner::trap:376] [kernel] Fatal signal 8 for pid 25
+[ 11.132549 0:28 oscomp_runner::task:1117] [kernel] pid 25 terminated by signal 8 (exit_code=136)
+waitid10.c:36: TPASS: waitid(P_ALL, 0, infop, WEXITED) passed
+waitid10.c:37: TPASS: infop->si_pid == pidchild (25)
+waitid10.c:38: TPASS: infop->si_status == SIGFPE (8)
+waitid10.c:39: TPASS: infop->si_signo == SIGCHLD (17)
+waitid10.c:42: TPASS: infop->si_code == CLD_DUMPED (3)
+
+Summary:
+passed   5
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] waitid10: session=23 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] waitid10 session=23 remaining=0
+FAIL LTP CASE waitid10 : 0
+[SUITE-CASE] waitid10 status=pass exit=0
+[SUITE-CASE-START] clock_nanosleep04
+RUN LTP CASE clock_nanosleep04
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+clock_nanosleep04.c:33: TINFO: Testing variant: vDSO or syscall with libc spec
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_MONOTONIC
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_REALTIME
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+clock_nanosleep04.c:33: TINFO: Testing variant: syscall with old kernel spec
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_MONOTONIC
+clock_nanosleep04.c:57: TPASS: clock_nanosleep(2) passed for clock CLOCK_REALTIME
+
+Summary:
+passed   4
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] clock_nanosleep04: session=26 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] clock_nanosleep04 session=26 remaining=0
+FAIL LTP CASE clock_nanosleep04 : 0
+[SUITE-CASE] clock_nanosleep04 status=pass exit=0
+[SUITE-CASE-START] setitimer01
+RUN LTP CASE setitimer01
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+setitimer01.c:151: TINFO: clock low-resolution: 10000000ns, time step: 10000us
+setitimer01.c:62: TINFO: tc->which = ITIMER_REAL
+setitimer01.c:68: TINFO: Test begin time: 11.243390s
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=29526
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[ 11.610540 0:34 oscomp_runner::trap:376] [kernel] Fatal signal 14 for pid 31
+[ 11.610702 0:34 oscomp_runner::task:1117] [kernel] pid 31 terminated by signal 14 (exit_code=142)
+setitimer01.c:124: TPASS: Child received signal: SIGALRM
+setitimer01.c:132: TINFO: Test end time: 11.611606s
+setitimer01.c:62: TINFO: tc->which = ITIMER_VIRTUAL
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=40000
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[ 11.975181 0:35 oscomp_runner::trap:376] [kernel] Fatal signal 26 for pid 32
+[ 11.975390 0:35 oscomp_runner::task:1117] [kernel] pid 32 terminated by signal 26 (exit_code=154)
+setitimer01.c:124: TPASS: Child received signal: SIGVTALRM
+setitimer01.c:62: TINFO: tc->which = ITIMER_PROF
+setitimer01.c:77: TPASS: sys_setitimer(tc->which, value, NULL) passed
+setitimer01.c:80: TPASS: sys_setitimer(tc->which, value, ovalue) passed
+setitimer01.c:82: TPASS: ovalue->it_interval.tv_sec == time_sec (19)
+setitimer01.c:83: TPASS: ovalue->it_interval.tv_usec == time_usec (30000)
+setitimer01.c:85: TINFO: ovalue->it_value.tv_sec=19, ovalue->it_value.tv_usec=40000
+setitimer01.c:110: TPASS: sys_setitimer(tc->which, value, NULL) passed
+[ 12.345188 0:36 oscomp_runner::trap:376] [kernel] Fatal signal 27 for pid 33
+[ 12.345348 0:36 oscomp_runner::task:1117] [kernel] pid 33 terminated by signal 27 (exit_code=155)
+setitimer01.c:124: TPASS: Child received signal: SIGPROF
+
+Summary:
+passed   18
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] setitimer01: session=29 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] setitimer01 session=29 remaining=0
+FAIL LTP CASE setitimer01 : 0
+[SUITE-CASE] setitimer01 status=pass exit=0
+[SUITE-CASE-START] nanosleep01
+RUN LTP CASE nanosleep01
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+tst_test.c:1733: TINFO: LTP version: 20240524
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 30s
+tst_memutils.c:152: TINFO: oom_score_adj does not exist, skipping the adjustment
+sh: can't execute 'systemd-detect-virt': No such file or directory
+tst_timer_test.c:357: TINFO: CLOCK_MONOTONIC resolution 1000ns
+tst_timer_test.c:369: TINFO: prctl(PR_GET_TIMERSLACK) = 50us
+tst_test.c:1625: TINFO: Updating max runtime to 0h 00m 09s
+tst_test.c:1617: TINFO: Timeout per run is 0h 00m 39s
+tst_timer_test.c:379: TINFO: Failed to set zero latency constraint: No such file or directory
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 1000us 500 iterations, threshold 452.01us
+tst_timer_test.c:305: TINFO: min 1112us, max 1510us, median 1166us, trunc mean 1166.52us (discarded 25)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 2000us 500 iterations, threshold 452.01us
+tst_timer_test.c:305: TINFO: min 2107us, max 2446us, median 2161us, trunc mean 2165.82us (discarded 25)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 5000us 300 iterations, threshold 452.04us
+tst_timer_test.c:305: TINFO: min 5113us, max 5425us, median 5167us, trunc mean 5172.64us (discarded 15)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 10000us 100 iterations, threshold 452.33us
+tst_timer_test.c:305: TINFO: min 10118us, max 10292us, median 10159us, trunc mean 10167.94us (discarded 5)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 25000us 50 iterations, threshold 453.29us
+tst_timer_test.c:305: TINFO: min 25133us, max 25454us, median 25188us, trunc mean 25190.81us (discarded 2)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 100000us 10 iterations, threshold 539.00us
+tst_timer_test.c:305: TINFO: min 100166us, max 100416us, median 100207us, trunc mean 100224.33us (discarded 1)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+tst_timer_test.c:263: TINFO: nanosleep() sleeping for 1000000us 2 iterations, threshold 4402.00us
+tst_timer_test.c:305: TINFO: min 1000187us, max 1000193us, median 1000187us, trunc mean 1000187.00us (discarded 1)
+tst_timer_test.c:326: TPASS: Measured times are within thresholds
+
+Summary:
+passed   7
+failed   0
+broken   0
+skipped  0
+warnings 0
+[test_runner] nanosleep01: session=34 initial_live_tasks=0 sigkill_queued=0 remaining_pcbs=0
+[SUITE-CLEANUP] nanosleep01 session=34 remaining=0
+FAIL LTP CASE nanosleep01 : 0
+[SUITE-CASE] nanosleep01 status=pass exit=0
+#### OS COMP TEST GROUP END ltp-musl ####
+[test_runner] all suites completed.
+[reaper] final sweep: reaped 0 zombie(s); 1 pcb(s) left in table (init included)
+==================================================
+All test suites completed!
+==================================================

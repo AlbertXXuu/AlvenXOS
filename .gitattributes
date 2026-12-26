@@ -1,6 +1,3 @@
-# Source-only archive boundary; this does not filter Git push/history.
-/AGENTS.md export-ignore
-/STAGE-*.md export-ignore
-/PARSER-FIX.md export-ignore
-/LEARNING.md export-ignore
-/results export-ignore
+*.sh text eol=lf
+*.S text eol=lf
+compat/vendor/musl/scheduler-abi.patch text eol=lf
